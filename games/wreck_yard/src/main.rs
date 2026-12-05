@@ -37,7 +37,11 @@ const GRENADE_THROW: f32 = 85.0;
 const TRACTOR_HALF: Vec3 = Vec3::new(13.0, 15.0, 23.0);
 /// The tractor rolls over anything lower than this instead of hitting it.
 const TRACTOR_CLEARANCE: f32 = 3.0;
-const TRACTOR_POWER: u8 = 2;
+/// Enough for wood and brick, and for earth: a tractor that has sunk into a grenade
+/// crater ploughs its way back out.
+const TRACTOR_POWER: u8 = 3;
+/// How fast the tractor rises onto higher ground.
+const TRACTOR_CLIMB: f32 = 20.0;
 /// Slower than this the tractor just bumps into things.
 const RAM_SPEED: f32 = 8.0;
 const TRACTOR_TOP_SPEED: f32 = 48.0;
@@ -265,7 +269,7 @@ impl WreckYard {
 
     /// Height of the ground under a point, looking no higher than the tractor can climb.
     fn ground_under(world: &World, at: Vec3) -> Option<f32> {
-        let top = (at.y + TRACTOR_CLEARANCE).floor() as i32;
+        let top = (at.y + TRACTOR_CLEARANCE).ceil() as i32 - 1;
         (0..=top)
             .rev()
             .find(|&y| world.is_solid(IVec3::new(at.x.floor() as i32, y, at.z.floor() as i32)))
@@ -312,7 +316,11 @@ impl WreckYard {
             .iter()
             .filter_map(|&w| Self::ground_under(&engine.world, new_pos + w))
             .fold(f32::NEG_INFINITY, f32::max);
-        new_pos.y = if ground >= new_pos.y { ground } else { ground.max(new_pos.y - 40.0 * dt) };
+        new_pos.y = if ground >= new_pos.y {
+            ground.min(new_pos.y + TRACTOR_CLIMB * dt)
+        } else {
+            ground.max(new_pos.y - 40.0 * dt)
+        };
         t.pos = new_pos;
 
         let mut removed = here.removed;
@@ -337,14 +345,17 @@ impl WreckYard {
             self.driving = true;
             return true;
         }
-        // Step out beside the cab; if both sides are walled in, climb out onto the roof.
+        // Step out beside the cab, or behind or in front if both sides are walled in.
+        // With no room anywhere, stay in.
         let t = &self.tractor;
         let beside = TRACTOR_HALF.x + PLAYER_HALF.x + 2.0;
+        let beyond = TRACTOR_HALF.z + PLAYER_HALF.z + 2.0;
         let up = Vec3::Y * (PLAYER_HALF.y + 0.5);
         let spots = [
             t.pos + t.right() * beside + up,
             t.pos - t.right() * beside + up,
-            t.pos + Vec3::Y * (TRACTOR_HALF.y * 2.0 + PLAYER_HALF.y + 0.5),
+            t.pos - t.forward() * beyond + up,
+            t.pos + t.forward() * beyond + up,
         ];
         let Some(&spot) = spots.iter().find(|&&s| !overlaps_solid(&engine.world, s, PLAYER_HALF)) else {
             return false;
@@ -376,7 +387,9 @@ impl WreckYard {
             self.player.vel.y = JUMP_SPEED;
         }
         step_body(&engine.world, &mut self.player, GRAVITY, dt);
-        self.keep_out_of_tractor();
+        self.keep_out_of_tractor(&engine.world);
+        // A parked tractor still settles onto the ground if it is blown away under it.
+        self.drive(engine, 0.0, 0.0, dt);
         if self.player.pos.y < -30.0 {
             self.player = new_player();
         }
@@ -395,7 +408,8 @@ impl WreckYard {
     }
 
     /// The tractor is not part of the world's cubes, so the walker is pushed out of it by hand.
-    fn keep_out_of_tractor(&mut self) {
+    /// Never into a wall: squeezed between the two, the walker stays where they are.
+    fn keep_out_of_tractor(&mut self, world: &World) {
         let t = &self.tractor;
         let d = self.player.pos - t.pos;
         if d.y - PLAYER_HALF.y > TRACTOR_HALF.y * 2.0 - 1.0 || d.y + PLAYER_HALF.y < 0.0 {
@@ -407,12 +421,13 @@ impl WreckYard {
         if deep_side <= 0.0 || deep_along <= 0.0 {
             return;
         }
-        let push = if deep_side < deep_along {
-            t.right() * deep_side * if side < 0.0 { -1.0 } else { 1.0 }
-        } else {
-            -t.forward() * deep_along * if along < 0.0 { -1.0 } else { 1.0 }
-        };
-        self.player.pos += push;
+        let sideways = t.right() * deep_side * if side < 0.0 { -1.0 } else { 1.0 };
+        let lengthways = -t.forward() * deep_along * if along < 0.0 { -1.0 } else { 1.0 };
+        let pushes = if deep_side < deep_along { [sideways, lengthways] } else { [lengthways, sideways] };
+        let from = self.player.pos;
+        if let Some(&push) = pushes.iter().find(|&&p| !overlaps_solid(world, from + p, PLAYER_HALF)) {
+            self.player.pos += push;
+        }
     }
 
     fn update_driving(&mut self, engine: &mut Engine, dt: f32) {
@@ -743,11 +758,60 @@ mod tests {
 
     #[test]
     fn walking_into_the_parked_tractor_is_not_possible() {
-        let (mut g, _e) = game();
+        let (mut g, mut e) = game();
         g.player.pos = g.tractor.pos + Vec3::new(5.0, 9.01, 0.0);
-        g.keep_out_of_tractor();
+        g.keep_out_of_tractor(&e.world);
         let side = (g.player.pos - g.tractor.pos).x;
         assert!(side >= TRACTOR_HALF.x + PLAYER_HALF.x - 0.01, "{side}");
+
+        // With a wall where the push would end, the walker is not shoved into it.
+        let wall_x = (g.tractor.pos.x + TRACTOR_HALF.x) as i32 + 2;
+        for y in FLOOR..FLOOR + 20 {
+            for z in 200..280 {
+                e.world.set(IVec3::new(wall_x, y, z), yard::STEEL);
+            }
+        }
+        g.player.pos = g.tractor.pos + Vec3::new(12.0, 9.01, 0.0);
+        g.keep_out_of_tractor(&e.world);
+        assert!(!overlaps_solid(&e.world, g.player.pos, PLAYER_HALF), "pushed into the wall at {}", g.player.pos);
+    }
+
+    #[test]
+    fn the_tractor_drives_out_of_grenade_craters() {
+        let (mut g, mut e) = game();
+        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 320.0);
+        for dx in [-13.0, 0.0, 13.0] {
+            for dz in [-13.0, 0.0, 13.0] {
+                g.explode(&mut e, g.tractor.pos + Vec3::new(dx, -2.0, dz));
+            }
+        }
+        for _ in 0..60 {
+            g.drive(&mut e, 0.0, 0.0, TICK);
+        }
+        assert!(g.tractor.pos.y < FLOOR as f32 - 2.0, "it should have sunk: {}", g.tractor.pos);
+        // Rock it back and forth the way a player would.
+        for round in 0..6 {
+            let throttle = if round % 2 == 0 { 1.0 } else { -1.0 };
+            for _ in 0..90 {
+                g.drive(&mut e, throttle, 0.0, TICK);
+            }
+        }
+        for _ in 0..240 {
+            g.drive(&mut e, 1.0, 0.0, TICK);
+        }
+        assert!(g.tractor.pos.z < 250.0, "still stuck at {}", g.tractor.pos);
+    }
+
+    #[test]
+    fn rebuilding_drops_wreckage_that_is_still_falling() {
+        let (mut g, mut e) = game();
+        for (x, z) in [(81.5, 141.5), (99.5, 141.5), (81.5, 159.5), (99.5, 159.5)] {
+            g.explode(&mut e, Vec3::new(x, FLOOR as f32 + 8.0, z));
+        }
+        assert!(e.loose_chunks() > 0);
+        g.restart(&mut e);
+        assert_eq!(e.loose_chunks(), 0);
+        assert!(e.debris.is_empty());
     }
 
     #[test]

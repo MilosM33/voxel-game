@@ -396,8 +396,13 @@ impl Engine {
 
     /// Swaps in a whole new world (a new level, a restart) and redraws all of it on the
     /// next frame, instead of a few chunks at a time as for ordinary edits.
+    /// Wreckage still falling in the old world and its debris are dropped, not carried over.
     /// Prefer this to assigning `world` directly.
     pub fn replace_world(&mut self, world: World) {
+        for chunk in std::mem::take(&mut self.chunks) {
+            self.models.remove(&chunk.model.0);
+        }
+        self.debris.clear();
         self.world = world;
         self.full_remesh = true;
     }

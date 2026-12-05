@@ -105,6 +105,11 @@ impl Debris {
         self.particles.retain(|p| p.life > 0.0 && p.pos.is_finite());
     }
 
+    /// Removes every particle at once.
+    pub fn clear(&mut self) {
+        self.particles.clear();
+    }
+
     pub fn particles(&self) -> &[Particle] {
         &self.particles
     }
