@@ -313,7 +313,11 @@ fn compute_atmosphere(raw_dir: vec3<f32>) -> vec3<f32> {
 // ---- shadow lookup ----
 
 fn sunlight(world: vec3<f32>, offset: vec2<f32>) -> f32 {
-    let clip = globals.light_view_proj * vec4<f32>(world, 1.0);
+    return sunlight_clip(globals.light_view_proj * vec4<f32>(world, 1.0), offset);
+}
+
+// Same, from a point already in the light's (orthographic) clip space.
+fn sunlight_clip(clip: vec4<f32>, offset: vec2<f32>) -> f32 {
     let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5) + offset;
     if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || clip.z <= 0.0 || clip.z >= 1.0) {
         return 1.0;
@@ -336,6 +340,23 @@ fn vs_screen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> 
     let x = f32((index << 1u) & 2u);
     let y = f32(index & 2u);
     return vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// Full-screen triangle on the far plane: resets depth to 1 inside a scissor rectangle.
+@vertex
+fn vs_far(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((index << 1u) & 2u);
+    let y = f32(index & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 1.0, 1.0);
+}
+
+// The terrain-only shadow map, copied texel for texel into the rectangles where models
+// moved or the terrain changed (a texture copy must cover the whole depth map).
+@group(0) @binding(1) var world_depth: texture_depth_2d;
+
+@fragment
+fn fs_copy_depth(@builtin(position) frag: vec4<f32>) -> @builtin(frag_depth) f32 {
+    return textureLoad(world_depth, vec2<i32>(frag.xy), 0);
 }
 
 // ---- pass 2: sky LUT ----
@@ -420,15 +441,20 @@ struct SurfaceIn {
     @location(0) packed: vec4<u32>,
 };
 
+// Terrain passes only what varies: the position, and the face direction unblended.
+struct WorldOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) @interpolate(flat) face: u32,
+};
+
 @vertex
-fn vs_world(in: SurfaceIn) -> VertexOut {
-    var out: VertexOut;
+fn vs_world(in: SurfaceIn) -> WorldOut {
+    var out: WorldOut;
     let pos = vec3<f32>(in.packed.xyz);
-    let normal = FACE_NORMAL[in.packed.w];
     out.clip = globals.view_proj * vec4<f32>(pos, 1.0);
     out.world_pos = pos;
-    out.normal = normal;
-    out.color = vec3<f32>(1.0);
+    out.face = in.packed.w;
     return out;
 }
 
@@ -438,8 +464,8 @@ fn vs_shadow_world(in: SurfaceIn) -> @builtin(position) vec4<f32> {
 }
 
 @fragment
-fn fs_world(in: VertexOut) -> @location(0) vec4<f32> {
-    let normal = normalize(in.normal);
+fn fs_world(in: WorldOut) -> @location(0) vec4<f32> {
+    let normal = FACE_NORMAL[in.face];
     // Half a voxel into the solid, so the sample stays on this cube at the face boundary.
     let ip = vec3<i32>(floor(in.world_pos - normal * 0.5));
     let voxel = load_voxel(ip);
@@ -617,12 +643,18 @@ fn fs_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
         var in_scatter = vec3<f32>(0.0);
         var transmittance = 1.0;
+        // The light's view is orthographic, so the march is a straight line in its clip
+        // space too; and the density falls off by the same factor every step.
+        let light_eye = globals.light_view_proj * vec4<f32>(eye, 1.0);
+        let light_dir = globals.light_view_proj * vec4<f32>(dir, 0.0);
+        let falloff = exp(-dt / range);
+        var sigma = haze * exp(-jitter * dt / range);
         for (var i = 0; i < HAZE_STEPS; i++) {
             let t = (f32(i) + jitter) * dt;
-            let sigma = haze * exp(-t / range);
             let step_tau = sigma * dt;
+            sigma *= falloff;
             let step_trans = exp(-step_tau);
-            let lit = sunlight(eye + dir * t, vec2<f32>(0.0));
+            let lit = sunlight_clip(light_eye + light_dir * t, vec2<f32>(0.0));
             let scatter = direct_scatter * lit + ambient_scatter;
             in_scatter += transmittance * scatter * (1.0 - step_trans);
             transmittance *= step_trans;

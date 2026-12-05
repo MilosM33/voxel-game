@@ -767,4 +767,139 @@ mod tests {
         assert!(game.toggle_tractor(&engine), "should climb out of tractor");
         assert!(!game.driving);
     }
+
+    /// A fingerprint of everything the simulation decides in one tick: the tractor's pose
+    /// and motion, every wheel, what is left of the world, which chunks need redrawing, and
+    /// every particle. Two builds that simulate identically print identical fingerprints.
+    fn tick_fingerprint(game: &MicroYard, engine: &mut Engine) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let t = &game.tractor;
+        let bits = |h: &mut std::collections::hash_map::DefaultHasher, v: &[f32]| {
+            for f in v {
+                f.to_bits().hash(h);
+            }
+        };
+        bits(&mut h, &t.pos.to_array());
+        bits(&mut h, &t.rot.to_array());
+        bits(&mut h, &t.vel.to_array());
+        bits(&mut h, &t.spin.to_array());
+        for i in 0..4 {
+            bits(&mut h, &t.wheel_matrix(i).to_cols_array());
+            t.wheel_grounded(i).hash(&mut h);
+        }
+        t.asleep().hash(&mut h);
+        bits(&mut h, &game.player.pos.to_array());
+        game.wrecked.hash(&mut h);
+        engine.world.solid_count().hash(&mut h);
+        engine.loose_chunks().hash(&mut h);
+        let mut dirty = engine.world.take_dirty(usize::MAX);
+        dirty.sort_by_key(|c| (c.x, c.y, c.z));
+        for c in dirty {
+            c.to_array().hash(&mut h);
+        }
+        for p in engine.debris.particles() {
+            bits(&mut h, &p.pos.to_array());
+            bits(&mut h, &p.vel.to_array());
+            bits(&mut h, &p.color);
+            p.life.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn print_times(name: &str, mut ms: Vec<f64>) {
+        let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = ms[((ms.len() as f64 * 0.95) as usize).min(ms.len() - 1)];
+        eprintln!("{name}: update ms mean {mean:.3} p95 {p95:.3} max {:.3}", ms[ms.len() - 1]);
+    }
+
+    /// The simulation of both profile scenes without the GPU: per-tick update times and,
+    /// with `SIM_TRACE=path`, a per-tick fingerprint file to compare two builds with.
+    /// `cargo test --release -p micro_yard sim_trace -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sim_trace() {
+        let dt = 1.0 / 60.0;
+        let mut trace = String::new();
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        engine.world.take_dirty(usize::MAX);
+        let mut times = Vec::new();
+        for tick in 0..240 {
+            let start = std::time::Instant::now();
+            game.update(&mut engine, dt);
+            engine.step_effects(dt);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            trace += &format!("idle {tick} {:016x}\n", tick_fingerprint(&game, &mut engine));
+        }
+        print_times("idle", times);
+
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        engine.world.take_dirty(usize::MAX);
+        game.driving = true;
+        let mut times = Vec::new();
+        for tick in 0..360 {
+            let start = std::time::Instant::now();
+            game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, dt);
+            game.update_grenades(&mut engine, dt);
+            game.place_models(&mut engine);
+            game.place_camera(&mut engine);
+            engine.step_effects(dt);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            trace += &format!("drive {tick} {:016x}\n", tick_fingerprint(&game, &mut engine));
+        }
+        print_times("driving", times);
+        if let Ok(path) = std::env::var("SIM_TRACE") {
+            std::fs::write(path, trace).unwrap();
+        }
+    }
+
+    /// Frame-time profile of the real yard: `cargo test --release -p micro_yard profile -- --ignored --nocapture`.
+    /// `PROFILE_SIZE=WxH` picks the picture size (default 2560x1440, the window on a Retina screen)
+    /// and `PROFILE_FRAMES=N` the number of frames per scene.
+    #[test]
+    #[ignore]
+    fn profile_frame_times() {
+        let (w, h) = std::env::var("PROFILE_SIZE")
+            .ok()
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((2560, 1440));
+        let frames = |default: usize| std::env::var("PROFILE_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+        let dt = 1.0 / 60.0;
+
+        // Standing at the spawn looking over the yard, clock running.
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        let Some(idle) = voxel_engine::profile(&mut engine, w, h, frames(120), |engine, _| {
+            game.update(engine, dt);
+            engine.step_effects(dt);
+        }) else {
+            eprintln!("no GPU available: skipping");
+            return;
+        };
+        eprintln!("== idle at spawn, {w}x{h} ==\n{}", idle.summary());
+
+        // Driving the tractor through the wheat, mowing as it goes.
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        game.driving = true;
+        let mowing = voxel_engine::profile(&mut engine, w, h, frames(180), |engine, _| {
+            game.step_tractor(engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, dt);
+            game.update_grenades(engine, dt);
+            game.place_models(engine);
+            game.place_camera(engine);
+            engine.step_effects(dt);
+        })
+        .unwrap();
+        eprintln!("== driving through wheat, {w}x{h} ==\n{}", mowing.summary());
+    }
 }

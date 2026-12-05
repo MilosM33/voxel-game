@@ -22,12 +22,75 @@ pub struct RamResult {
     pub blocked: usize,
 }
 
+/// Rows of a chunk: one per (y, z), each a bit mask over x.
+const ROWS: usize = (CHUNK * CHUNK) as usize;
+/// Bricks are 8x8x8 voxels, 4x4x4 of them to a chunk.
+const BRICK_SHIFT: i32 = 3;
+const BRICK: i32 = 1 << BRICK_SHIFT;
+
+/// One chunk's voxels, with coarse summaries of where its solid voxels are, kept up
+/// to date by every edit, so that searches can skip empty space without reading it.
+struct Chunk {
+    voxels: [Voxel; CHUNK_VOLUME],
+    /// Bit `x` of `rows[z + CHUNK * y]` is set when voxel (x, y, z) is solid.
+    rows: [u32; ROWS],
+    /// Bit `bx + 4 * (bz + 4 * by)` is set when that 8x8x8 brick has a solid voxel.
+    bricks: u64,
+}
+
+impl Chunk {
+    fn new() -> Box<Self> {
+        Box::new(Chunk { voxels: [EMPTY; CHUNK_VOLUME], rows: [0; ROWS], bricks: 0 })
+    }
+
+    fn brick_bit(l: IVec3) -> u64 {
+        let b = l >> BRICK_SHIFT;
+        1u64 << (b.x + 4 * (b.z + 4 * b.y))
+    }
+
+    /// Records that local voxel `l` became solid (`solid`) or empty.
+    fn note(&mut self, l: IVec3, solid: bool) {
+        let row = (l.z + CHUNK * l.y) as usize;
+        if solid {
+            self.rows[row] |= 1 << l.x;
+            self.bricks |= Self::brick_bit(l);
+            return;
+        }
+        self.rows[row] &= !(1u32 << l.x);
+        // The brick stays marked while any of its rows still has a solid voxel in it.
+        let b = l & !(BRICK - 1);
+        let mask = 0xFFu32 << b.x;
+        for y in b.y..b.y + BRICK {
+            let base = (CHUNK * y) as usize;
+            for z in b.z..b.z + BRICK {
+                if self.rows[base + z as usize] & mask != 0 {
+                    return;
+                }
+            }
+        }
+        self.bricks &= !Self::brick_bit(l);
+    }
+}
+
+/// Bits `from..to` of a row mask (`0 <= from <= to <= 32`).
+#[inline]
+fn span_mask(from: i32, to: i32) -> u32 {
+    let upper = if to >= 32 { u32::MAX } else { (1u32 << to) - 1 };
+    upper & !((1u32 << from) - 1)
+}
+
 pub struct World {
     size_chunks: IVec3,
-    chunks: Vec<Option<Box<[Voxel; CHUNK_VOLUME]>>>,
+    /// Size in voxels.
+    size: IVec3,
+    chunks: Vec<Option<Box<Chunk>>>,
     dirty_flag: Vec<bool>,
     dirty_queue: VecDeque<usize>,
     solid_count: usize,
+    /// Tells this world apart from every other one made in this process.
+    id: u64,
+    /// Voxels changed so far.
+    edits: u64,
 }
 
 impl World {
@@ -37,11 +100,23 @@ impl World {
         let n = (size_chunks.x * size_chunks.y * size_chunks.z) as usize;
         Self {
             size_chunks,
-            chunks: vec![None; n],
+            size: size_chunks * CHUNK,
+            chunks: (0..n).map(|_| None).collect(),
             dirty_flag: vec![true; n],
             dirty_queue: (0..n).collect(),
             solid_count: 0,
+            id: {
+                static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            edits: 0,
         }
+    }
+
+    /// Changes whenever any voxel changes (and differs between worlds): while it stays
+    /// the same, anything worked out from the voxels alone still holds.
+    pub fn edit_stamp(&self) -> (u64, u64) {
+        (self.id, self.edits)
     }
 
     pub fn solid_count(&self) -> usize {
@@ -56,7 +131,7 @@ impl World {
     /// The raw voxels of a chunk, or `None` when the chunk is empty or out of range.
     pub fn chunk_voxels(&self, c: IVec3) -> Option<&[Voxel; CHUNK_VOLUME]> {
         let ci = self.chunk_index(c)?;
-        self.chunks[ci].as_deref()
+        self.chunks[ci].as_deref().map(|chunk| &chunk.voxels)
     }
 
     /// Number of allocated (non-empty) 32x32x32 chunks.
@@ -66,23 +141,31 @@ impl World {
 
     /// Size in voxels.
     pub fn size(&self) -> IVec3 {
-        self.size_chunks * CHUNK
+        self.size
     }
 
     pub fn size_chunks(&self) -> IVec3 {
         self.size_chunks
     }
 
+    #[inline]
     pub fn in_bounds(&self, p: IVec3) -> bool {
-        p.cmpge(IVec3::ZERO).all() && p.cmplt(self.size()).all()
+        // Negative coordinates wrap to huge unsigned ones.
+        (p.x as u32) < self.size.x as u32 && (p.y as u32) < self.size.y as u32 && (p.z as u32) < self.size.z as u32
     }
 
     fn chunk_index(&self, c: IVec3) -> Option<usize> {
         if c.cmpge(IVec3::ZERO).all() && c.cmplt(self.size_chunks).all() {
-            Some((c.x + self.size_chunks.x * (c.z + self.size_chunks.z * c.y)) as usize)
+            Some(self.chunk_index_unchecked(c))
         } else {
             None
         }
+    }
+
+    /// For a chunk coordinate known to be inside the world.
+    #[inline]
+    fn chunk_index_unchecked(&self, c: IVec3) -> usize {
+        (c.x + self.size_chunks.x * (c.z + self.size_chunks.z * c.y)) as usize
     }
 
     fn chunk_coord(&self, index: usize) -> IVec3 {
@@ -91,25 +174,93 @@ impl World {
         IVec3::new(i % s.x, i / (s.x * s.z), (i / s.x) % s.z)
     }
 
+    #[inline]
     fn local_index(p: IVec3) -> usize {
         let l = p & (CHUNK - 1);
         (l.x + CHUNK * (l.z + CHUNK * l.y)) as usize
     }
 
     /// The voxel at `p`; `EMPTY` outside the world.
+    #[inline]
     pub fn get(&self, p: IVec3) -> Voxel {
         if !self.in_bounds(p) {
             return EMPTY;
         }
-        let ci = self.chunk_index(p >> CHUNK_SHIFT).unwrap();
-        match &self.chunks[ci] {
-            Some(chunk) => chunk[Self::local_index(p)],
+        match &self.chunks[self.chunk_index_unchecked(p >> CHUNK_SHIFT)] {
+            Some(chunk) => chunk.voxels[Self::local_index(p)],
             None => EMPTY,
         }
     }
 
+    #[inline]
     pub fn is_solid(&self, p: IVec3) -> bool {
         self.get(p) != EMPTY
+    }
+
+    /// Whether the 8x8x8 brick `b` (in brick units: voxel coordinate >> 3) holds no
+    /// solid voxel. Bricks outside the world are empty.
+    #[inline]
+    pub fn brick_is_empty(&self, b: IVec3) -> bool {
+        let p = b << BRICK_SHIFT;
+        if !self.in_bounds(p) {
+            return true;
+        }
+        match &self.chunks[self.chunk_index_unchecked(p >> CHUNK_SHIFT)] {
+            Some(chunk) => chunk.bricks & Chunk::brick_bit(p & (CHUNK - 1)) == 0,
+            None => true,
+        }
+    }
+
+    /// Whether any voxel of row (`y`, `z`) with `x0 <= x < x1` is solid.
+    pub fn row_has_solid(&self, y: i32, z: i32, x0: i32, x1: i32) -> bool {
+        if (y as u32) >= self.size.y as u32 || (z as u32) >= self.size.z as u32 {
+            return false;
+        }
+        let (x0, x1) = (x0.max(0), x1.min(self.size.x));
+        let row = ((z & (CHUNK - 1)) + CHUNK * (y & (CHUNK - 1))) as usize;
+        let mut x = x0;
+        while x < x1 {
+            let cx = x >> CHUNK_SHIFT;
+            let end = ((cx + 1) << CHUNK_SHIFT).min(x1);
+            let ci = self.chunk_index_unchecked(IVec3::new(cx, y >> CHUNK_SHIFT, z >> CHUNK_SHIFT));
+            if let Some(chunk) = &self.chunks[ci] {
+                if chunk.rows[row] & span_mask(x & (CHUNK - 1), end - (cx << CHUNK_SHIFT)) != 0 {
+                    return true;
+                }
+            }
+            x = end;
+        }
+        false
+    }
+
+    /// Whether any voxel in the box from `min` to `max` (both included) is solid.
+    pub fn any_solid_in(&self, min: IVec3, max: IVec3) -> bool {
+        let min = min.max(IVec3::ZERO);
+        let max = max.min(self.size - IVec3::ONE);
+        if min.cmpgt(max).any() {
+            return false;
+        }
+        // Brick by brick, looking at the rows only inside bricks that have something.
+        for by in min.y >> BRICK_SHIFT..=max.y >> BRICK_SHIFT {
+            for bz in min.z >> BRICK_SHIFT..=max.z >> BRICK_SHIFT {
+                for bx in min.x >> BRICK_SHIFT..=max.x >> BRICK_SHIFT {
+                    let b = IVec3::new(bx, by, bz);
+                    if self.brick_is_empty(b) {
+                        continue;
+                    }
+                    let lo = (b << BRICK_SHIFT).max(min);
+                    let hi = ((b + 1) << BRICK_SHIFT).min(max + 1);
+                    for y in lo.y..hi.y {
+                        for z in lo.z..hi.z {
+                            if self.row_has_solid(y, z, lo.x, hi.x) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Sets the voxel at `p`. Returns false (and changes nothing) outside the world.
@@ -118,32 +269,34 @@ impl World {
             return false;
         }
         let c = p >> CHUNK_SHIFT;
-        let ci = self.chunk_index(c).unwrap();
+        let ci = self.chunk_index_unchecked(c);
         let li = Self::local_index(p);
+        let l = p & (CHUNK - 1);
         let chunk = match &mut self.chunks[ci] {
             Some(chunk) => chunk,
             None => {
                 if v == EMPTY {
                     return true;
                 }
-                self.chunks[ci] = Some(vec![EMPTY; CHUNK_VOLUME].into_boxed_slice().try_into().unwrap());
-                self.chunks[ci].as_mut().unwrap()
+                self.chunks[ci].insert(Chunk::new())
             }
         };
-        let old = chunk[li];
+        let old = chunk.voxels[li];
         if old == v {
             return true;
         }
+        self.edits += 1;
         if old == EMPTY {
             self.solid_count += 1;
+            chunk.note(l, true);
         } else if v == EMPTY {
             self.solid_count -= 1;
+            chunk.note(l, false);
         }
-        chunk[li] = v;
+        chunk.voxels[li] = v;
         self.mark_dirty(c);
         // A voxel on a chunk face (or edge, or corner) changes what the
         // neighbouring chunks must draw there, including corner darkening.
-        let l = p & (CHUNK - 1);
         let step = |a: i32| -> &'static [i32] {
             if a == 0 {
                 &[-1, 0]
@@ -295,28 +448,64 @@ impl World {
         );
         let lo = (centre - reach).floor().as_ivec3().max(IVec3::ZERO);
         let hi = (centre + reach).ceil().as_ivec3().min(self.size());
+        if lo.cmpge(hi).any() {
+            return result;
+        }
+        // Only solid voxels can be removed or blocked, so this reads just the rows'
+        // solid bits, and only over the stretch of each row that can be inside the box.
+        // Every solid candidate still gets the exact per-cube test below. Visiting y, z,
+        // then x keeps the order of `removed` what a plain triple loop would give.
         for y in lo.y..hi.y {
+            let dy = y as f32 + 0.5 - centre.y;
+            if dy.abs() > half.y {
+                continue;
+            }
             for z in lo.z..hi.z {
-                for x in lo.x..hi.x {
-                    let p = IVec3::new(x, y, z);
-                    let d = p.as_vec3() + 0.5 - centre;
-                    // The cube's centre in the box's own axes.
-                    let local = Vec3::new(cos * d.x - sin * d.z, d.y, sin * d.x + cos * d.z);
-                    if local.abs().cmpgt(half).any() {
-                        continue;
+                let dz = z as f32 + 0.5 - centre.z;
+                // local.x = cos * dx - sin * dz, local.z = sin * dx + cos * dz.
+                let (from_x, to_x) = row_reach(cos, -sin * dz, half.x);
+                let (from_z, to_z) = row_reach(sin, cos * dz, half.z);
+                let (from, to) = (from_x.max(from_z) + centre.x, to_x.min(to_z) + centre.x);
+                // Two cubes of slack either side for rounding: the exact test decides.
+                let x0 = ((from - 0.5).floor() - 2.0).clamp(lo.x as f32, hi.x as f32) as i32;
+                let x1 = ((to - 0.5).ceil() + 3.0).clamp(lo.x as f32, hi.x as f32) as i32;
+                let (cy, cz) = (y >> CHUNK_SHIFT, z >> CHUNK_SHIFT);
+                let row = ((z & (CHUNK - 1)) + CHUNK * (y & (CHUNK - 1))) as usize;
+                let mut x = x0;
+                while x < x1 {
+                    let cx = x >> CHUNK_SHIFT;
+                    let base = cx << CHUNK_SHIFT;
+                    let end = (base + CHUNK).min(x1);
+                    let ci = self.chunk_index_unchecked(IVec3::new(cx, cy, cz));
+                    if let Some(chunk) = &self.chunks[ci] {
+                        let mut bits = chunk.rows[row] & span_mask(x - base, end - base);
+                        while bits != 0 {
+                            let lx = bits.trailing_zeros() as i32;
+                            bits &= bits - 1;
+                            let p = IVec3::new(base + lx, y, z);
+                            let dx = p.x as f32 + 0.5 - centre.x;
+                            // The cube's centre in the box's own axes.
+                            let local_x = cos * dx - sin * dz;
+                            let local_z = sin * dx + cos * dz;
+                            if local_x.abs() > half.x || local_z.abs() > half.z {
+                                continue;
+                            }
+                            let voxel = chunk.voxels[row * CHUNK as usize + lx as usize];
+                            if palette.breakable(voxel, power) {
+                                result.removed.push((p, voxel));
+                            } else {
+                                result.blocked += 1;
+                            }
+                        }
                     }
-                    let voxel = self.get(p);
-                    if voxel == EMPTY {
-                        continue;
-                    }
-                    if palette.breakable(voxel, power) {
-                        self.set(p, EMPTY);
-                        result.removed.push((p, voxel));
-                    } else {
-                        result.blocked += 1;
-                    }
+                    x = end;
                 }
             }
+        }
+        // Removing a cube changes nothing about whether another one is inside or breakable,
+        // so they can all go once the box has been searched.
+        for &(p, _) in &result.removed {
+            self.set(p, EMPTY);
         }
         result
     }
@@ -334,6 +523,17 @@ impl World {
         }
         filled
     }
+}
+
+/// Where along a row `a * dx + b` stays within `-half..=half`, as a range of `dx`.
+/// Unbounded when `a` is too small for the division to be trusted: the caller only uses
+/// this to narrow a row down, with slack, before its exact per-cube test.
+fn row_reach(a: f32, b: f32, half: f32) -> (f32, f32) {
+    if a.abs() < 0.01 {
+        return (f32::NEG_INFINITY, f32::INFINITY);
+    }
+    let (p, q) = ((-half - b) / a, (half - b) / a);
+    (p.min(q), p.max(q))
 }
 
 #[cfg(test)]
@@ -565,5 +765,196 @@ mod tests {
         assert_eq!((hit.removed.len(), hit.blocked), (0, 0));
         let hit = w.carve_oriented_box(Vec3::splat(f32::NAN), Vec3::splat(2.0), 0.0, 1, &pal);
         assert_eq!((hit.removed.len(), hit.blocked), (0, 0));
+    }
+
+    /// Tiny repeatable random numbers for the randomised tests.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+
+        fn below(&mut self, n: u32) -> i32 {
+            (self.next() % n) as i32
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next() as f32 / (1u64 << 31) as f32
+        }
+    }
+
+    /// A world with patches of every density, from solid ground to clear air, in a mix
+    /// of soft, hard and unbreakable cubes.
+    fn random_world(rng: &mut Lcg) -> World {
+        let mut w = World::new(v(3, 2, 3));
+        let s = w.size();
+        for y in 0..s.y {
+            for z in 0..s.z {
+                for x in 0..s.x {
+                    let patch = ((x / 11) * 7 + (y / 9) * 3 + (z / 13) * 5) % 6;
+                    let keep = match patch {
+                        0 => 0,
+                        1 => 2,
+                        2 => 20,
+                        3 => 60,
+                        4 => 97,
+                        _ => 100,
+                    };
+                    if rng.below(100) < keep {
+                        w.set(v(x, y, z), 1 + rng.below(4) as Voxel);
+                    }
+                }
+            }
+        }
+        // Chunks that hold something but are empty again, as after mowing.
+        for z in 64..96 {
+            for x in 0..32 {
+                w.set(v(x, 40, z), 1);
+                w.set(v(x, 40, z), EMPTY);
+            }
+        }
+        w
+    }
+
+    fn ram_palette() -> Palette {
+        let mut pal = Palette::new();
+        pal.set(1, [0; 3], 1);
+        pal.set(2, [0; 3], 2);
+        pal.set(3, [0; 3], 5);
+        pal.set(4, [0; 3], UNBREAKABLE);
+        pal
+    }
+
+    /// `carve_oriented_box` the plain way: every cube of the surrounding upright box,
+    /// one at a time.
+    fn reference_carve(w: &mut World, centre: Vec3, half: Vec3, yaw: f32, power: u8, palette: &Palette) -> RamResult {
+        let mut result = RamResult::default();
+        if !centre.is_finite() || !half.is_finite() || !yaw.is_finite() {
+            return result;
+        }
+        let (sin, cos) = yaw.sin_cos();
+        let reach = Vec3::new(
+            cos.abs() * half.x + sin.abs() * half.z,
+            half.y,
+            sin.abs() * half.x + cos.abs() * half.z,
+        );
+        let lo = (centre - reach).floor().as_ivec3().max(IVec3::ZERO);
+        let hi = (centre + reach).ceil().as_ivec3().min(w.size());
+        for y in lo.y..hi.y {
+            for z in lo.z..hi.z {
+                for x in lo.x..hi.x {
+                    let p = IVec3::new(x, y, z);
+                    let d = p.as_vec3() + 0.5 - centre;
+                    let local = Vec3::new(cos * d.x - sin * d.z, d.y, sin * d.x + cos * d.z);
+                    if local.abs().cmpgt(half).any() {
+                        continue;
+                    }
+                    let voxel = w.get(p);
+                    if voxel == EMPTY {
+                        continue;
+                    }
+                    if palette.breakable(voxel, power) {
+                        w.set(p, EMPTY);
+                        result.removed.push((p, voxel));
+                    } else {
+                        result.blocked += 1;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn same_voxels(a: &World, b: &World) -> bool {
+        let s = a.size();
+        (0..s.y).all(|y| (0..s.z).all(|z| (0..s.x).all(|x| a.get(v(x, y, z)) == b.get(v(x, y, z)))))
+    }
+
+    #[test]
+    fn oriented_box_carve_matches_the_plain_search() {
+        let mut rng = Lcg(7);
+        let pal = ram_palette();
+        let mut fast = random_world(&mut rng);
+        let mut slow = random_world(&mut Lcg(7));
+        assert!(same_voxels(&fast, &slow));
+        fast.take_dirty(usize::MAX);
+        slow.take_dirty(usize::MAX);
+        let size = fast.size().as_vec3();
+        let (mut removed, mut blocked) = (0, 0);
+        let turns = [0.0, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, -std::f32::consts::FRAC_PI_4, 1e-4];
+        for round in 0..160 {
+            // Centres in and around the world, so boxes straddle chunk and world borders.
+            let centre = Vec3::new(
+                rng.unit() * (size.x + 40.0) - 20.0,
+                rng.unit() * (size.y + 30.0) - 15.0,
+                rng.unit() * (size.z + 40.0) - 20.0,
+            );
+            let half = Vec3::new(0.3 + rng.unit() * 30.0, 0.3 + rng.unit() * 20.0, 0.3 + rng.unit() * 40.0);
+            let yaw = if round % 3 == 0 { turns[round / 3 % turns.len()] } else { rng.unit() * 12.0 - 6.0 };
+            let power = rng.below(7) as u8;
+            let a = fast.carve_oriented_box(centre, half, yaw, power, &pal);
+            let b = reference_carve(&mut slow, centre, half, yaw, power, &pal);
+            assert_eq!(a.removed, b.removed, "round {round}: {centre} {half} {yaw}");
+            assert_eq!(a.blocked, b.blocked, "round {round}");
+            removed += a.removed.len();
+            blocked += a.blocked;
+            assert_eq!(fast.solid_count(), slow.solid_count());
+            assert_eq!(fast.take_dirty(usize::MAX), slow.take_dirty(usize::MAX), "round {round}");
+        }
+        assert!(same_voxels(&fast, &slow));
+        assert!(removed > 10_000 && blocked > 10_000, "{removed} {blocked}");
+    }
+
+    #[test]
+    fn solid_summaries_agree_with_the_voxels() {
+        let mut rng = Lcg(11);
+        let mut w = random_world(&mut rng);
+        // Clear and refill bits of it, so summaries have to be taken back as well as set.
+        for _ in 0..40 {
+            let c = Vec3::new(rng.unit() * 96.0, rng.unit() * 64.0, rng.unit() * 96.0);
+            if rng.below(2) == 0 {
+                w.carve_box(c.as_ivec3() - 6, c.as_ivec3() + 6, 255, &Palette::new());
+            } else {
+                w.fill_sphere(c, 4.0, 2);
+            }
+        }
+        let s = w.size();
+        for by in -1..=s.y / 8 {
+            for bz in -1..=s.z / 8 {
+                for bx in -1..=s.x / 8 {
+                    let b = v(bx, by, bz);
+                    let lo = b * 8;
+                    let expect = !(0..8).any(|y| (0..8).any(|z| (0..8).any(|x| w.is_solid(lo + v(x, y, z)))));
+                    assert_eq!(w.brick_is_empty(b), expect, "brick {b}");
+                }
+            }
+        }
+        for _ in 0..3000 {
+            let a = v(rng.below(110) - 7, rng.below(78) - 7, rng.below(110) - 7);
+            let b = a + v(rng.below(20), rng.below(12), rng.below(20));
+            let any = (a.y..=b.y).any(|y| (a.z..=b.z).any(|z| (a.x..=b.x).any(|x| w.is_solid(v(x, y, z)))));
+            assert_eq!(w.any_solid_in(a, b), any, "{a} {b}");
+            let row = (a.x..b.x).any(|x| w.is_solid(v(x, a.y, a.z)));
+            assert_eq!(w.row_has_solid(a.y, a.z, a.x, b.x), row, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn edit_stamp_changes_with_every_change_and_only_then() {
+        let mut w = World::new(v(1, 1, 1));
+        let start = w.edit_stamp();
+        w.set(v(1, 1, 1), EMPTY);
+        w.set(v(-1, 1, 1), 3);
+        assert_eq!(w.edit_stamp(), start);
+        w.set(v(1, 1, 1), 3);
+        let after = w.edit_stamp();
+        assert_ne!(after, start);
+        w.set(v(1, 1, 1), 3);
+        assert_eq!(w.edit_stamp(), after);
+        w.set(v(1, 1, 1), 4);
+        assert_ne!(w.edit_stamp(), after);
+        assert_ne!(World::new(v(1, 1, 1)).edit_stamp(), World::new(v(1, 1, 1)).edit_stamp());
     }
 }

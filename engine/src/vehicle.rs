@@ -160,6 +160,22 @@ struct Tyre {
     long_sum: f32,
 }
 
+/// Nearby hull points and the body-local box around them.
+#[derive(Clone, Debug)]
+struct HullPatch {
+    centre: Vec3,
+    extent: Vec3,
+    /// Indices into `Vehicle::hull_points`, ascending.
+    points: Vec<u32>,
+}
+
+/// Edge length of a hull patch, body-local.
+const HULL_PATCH: f32 = 8.0;
+/// Rounding allowance when bounding a patch in the world. The points themselves are
+/// placed with a handful of float operations on numbers of at most a few thousand,
+/// which are off by far less than this.
+const HULL_PATCH_SLACK: f32 = 0.05;
+
 /// The pose a vehicle fell asleep in and what held it up there.
 #[derive(Clone, Debug)]
 struct Sleep {
@@ -169,6 +185,9 @@ struct Sleep {
     hull_contacts: usize,
     driven_grounded: bool,
     ticks: u32,
+    /// The world and the steer angles when the ground was last found unchanged: while
+    /// both stay the same, looking again would find the same.
+    checked: ((u64, u64), Vec<f32>),
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +205,9 @@ pub struct Vehicle {
     /// Hull surface points tested against the world, body-local, each with the faces it
     /// lies on (-1, 0 or 1 per axis: which way the hull faces there).
     hull_points: Vec<(Vec3, Vec3)>,
+    /// The hull points in small patches, so that whole patches in open air are passed
+    /// over with one look at the world.
+    hull_patches: Vec<HullPatch>,
     /// The body-local box whose leading faces break things: the hull widened to cover
     /// the wheels and deepened to just above the level the wheels stand on.
     ram_lo: Vec3,
@@ -232,8 +254,10 @@ impl Vehicle {
             ram_lo.y = floor + RAM_STEP;
             ram_hi.y = half.y.max(ram_lo.y);
         }
+        let hull_points = hull_points(half);
         let mut vehicle = Vehicle {
-            hull_points: hull_points(half),
+            hull_patches: hull_patches(&hull_points),
+            hull_points,
             spec,
             pos,
             rot: Quat::IDENTITY,
@@ -393,11 +417,25 @@ impl Vehicle {
                 self.pos != sleep.pos || self.rot != sleep.rot || self.vel != Vec3::ZERO || self.spin != Vec3::ZERO;
             let driven = throttle != 0.0 && sleep.driven_grounded;
             // Looking at the ground costs as much as a whole tick awake, so not every tick.
-            let shifted = !moved && !driven && sleep.ticks % SLEEP_CHECK == 0 && {
+            // Nor when nothing it would look at has changed since it last looked.
+            let check = !moved && !driven && sleep.ticks % SLEEP_CHECK == 0;
+            let unchanged = || {
+                sleep.checked.0 == world.edit_stamp()
+                    && self.wheels.iter().map(|w| w.steer).eq(sleep.checked.1.iter().copied())
+            };
+            let shifted = check && !unchanged() && {
                 let (support, hull_contacts) = self.support(world);
                 hull_contacts != sleep.hull_contacts
                     || support.iter().zip(&sleep.support).any(|(a, b)| a != b && !((a - b).abs() < 1e-3))
             };
+            if check && !shifted {
+                let stamp = world.edit_stamp();
+                if let Some(sleep) = &mut self.sleep {
+                    sleep.checked.0 = stamp;
+                    sleep.checked.1.clear();
+                    sleep.checked.1.extend(self.wheels.iter().map(|w| w.steer));
+                }
+            }
             if moved || driven || shifted {
                 self.sleep = None;
                 self.still_for = 0.0;
@@ -458,8 +496,16 @@ impl Vehicle {
                     }
                 }
                 let (support, hull_contacts) = self.support(world);
-                self.sleep =
-                    Some(Sleep { pos: self.pos, rot: self.rot, support, hull_contacts, driven_grounded, ticks: 0 });
+                let checked = (world.edit_stamp(), self.wheels.iter().map(|w| w.steer).collect());
+                self.sleep = Some(Sleep {
+                    pos: self.pos,
+                    rot: self.rot,
+                    support,
+                    hull_contacts,
+                    driven_grounded,
+                    ticks: 0,
+                    checked,
+                });
             }
         } else {
             self.still_for = 0.0;
@@ -486,12 +532,28 @@ impl Vehicle {
                 self.room(i, &ground).0
             })
             .collect();
+        let turn = Mat3::from_quat(self.rot);
         let hull = self
-            .hull_points
+            .hull_patches
             .iter()
-            .filter(|&&(p, _)| world.is_solid((self.pos + self.rot * p).floor().as_ivec3()))
+            .filter(|patch| self.patch_may_touch(world, turn, patch))
+            .flat_map(|patch| &patch.points)
+            .filter(|&&i| world.is_solid((self.pos + self.rot * self.hull_points[i as usize].0).floor().as_ivec3()))
             .count();
         (support, hull)
+    }
+
+    /// Whether any solid cube lies near enough to the patch that one of its points could
+    /// be inside it. False means none of them is.
+    fn patch_may_touch(&self, world: &World, turn: Mat3, patch: &HullPatch) -> bool {
+        let centre = self.pos + turn * patch.centre;
+        let abs = Mat3::from_cols(turn.x_axis.abs(), turn.y_axis.abs(), turn.z_axis.abs());
+        let reach = abs * patch.extent + HULL_PATCH_SLACK;
+        let (lo, hi) = (centre - reach, centre + reach);
+        if !lo.is_finite() || !hi.is_finite() {
+            return true;
+        }
+        world.any_solid_in(lo.floor().as_ivec3(), hi.floor().as_ivec3())
     }
 
     /// Finds the ground under the whole footprint of wheel `i`: where rays cast down
@@ -719,11 +781,13 @@ impl Vehicle {
 
     /// Hull points inside solid cubes are stopped and pushed back out, with friction.
     fn collide_hull(&mut self, world: &World) {
-        // (offset from the body origin, way out, depth)
-        let mut contacts: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        // (hull point, offset from the body origin, way out, depth)
+        let mut contacts: Vec<(u32, Vec3, Vec3, f32)> = Vec::new();
         let turn = Mat3::from_quat(self.rot);
         let to_local = turn.transpose();
-        for &(local, facing) in &self.hull_points {
+        let near = self.hull_patches.iter().filter(|patch| self.patch_may_touch(world, turn, patch));
+        for &index in near.flat_map(|patch| &patch.points) {
+            let (local, facing) = self.hull_points[index as usize];
             let r = turn * local;
             let p = self.pos + r;
             let cell = p.floor().as_ivec3();
@@ -759,8 +823,11 @@ impl Vehicle {
                     .unwrap_or(Vec3::Y);
                 (n, 1.0)
             });
-            contacts.push((r, normal, depth));
+            contacts.push((index, r, normal, depth));
         }
+        // Back in the order of `hull_points`, which the sweeps below depend on.
+        contacts.sort_unstable_by_key(|c| c.0);
+        let contacts: Vec<(Vec3, Vec3, f32)> = contacts.into_iter().map(|(_, r, n, d)| (r, n, d)).collect();
         self.hull_contacts = contacts.len();
         if contacts.is_empty() {
             return;
@@ -892,6 +959,11 @@ impl Vehicle {
                 for y in min.y..max.y {
                     for iz in 0..max.z - min.z {
                         let z = order(min.z, max.z, from.z, iz);
+                        // Rows of air hold nothing to break (asked as the row comes up,
+                        // since breaking only ever takes cubes away).
+                        if !world.row_has_solid(y, z, min.x, max.x) {
+                            continue;
+                        }
                         for ix in 0..max.x - min.x {
                             let cell = IVec3::new(order(min.x, max.x, from.x, ix), y, z);
                             let voxel = world.get(cell);
@@ -991,23 +1063,84 @@ fn first_solid(world: &World, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> 
             pace[a] = 1.0 / dir[a].abs();
         }
     }
+    // Most of the way runs through air, so the walk looks at a cube only when its 8x8x8
+    // brick holds something solid, and crosses empty bricks in one go (see below). The
+    // walk is otherwise the same as stepping through `next` by index, written out per
+    // axis because it runs so often.
+    let [mut nx, mut ny, mut nz] = next;
+    let [px, py, pz] = pace;
+    let [sx, sy, sz] = step;
+    let mut brick = cell >> 3;
+    let mut brick_empty = world.brick_is_empty(brick);
+    let skip_bricks = dir.is_finite();
+    // Cube faces left inside the brick along an axis, walking the way `s` points.
+    let inside = |c: i32, s: i32| if s > 0 { (7 - (c & 7)) as f32 } else { (c & 7) as f32 };
     // A ray crosses at most three cube faces per unit of length.
-    for _ in 0..(max.max(0.0) as usize) * 3 + 4 {
-        let a = if next[0] <= next[1] && next[0] <= next[2] {
-            0
-        } else if next[1] <= next[2] {
-            1
+    let mut left = (max.max(0.0) as usize) * 3 + 4;
+    while left > 0 {
+        if brick_empty && skip_bricks {
+            // The walk takes the crossings in order of distance, so every crossing nearer
+            // than `before` comes ahead of any other, whichever axis it is on. Per axis the
+            // crossings come a whole `pace` apart, so stopping half a pace short of the
+            // first one that leaves the brick takes exactly those that stay inside it: none
+            // of them can land in a solid cube, and nothing else depends on their order.
+            let mut before = max;
+            if sx != 0 {
+                before = before.min(nx + (inside(cell.x, sx) - 0.5) * px);
+            }
+            if sy != 0 {
+                before = before.min(ny + (inside(cell.y, sy) - 0.5) * py);
+            }
+            if sz != 0 {
+                before = before.min(nz + (inside(cell.z, sz) - 0.5) * pz);
+            }
+            let mut taken = 0;
+            while nx < before {
+                cell.x += sx;
+                nx += px;
+                taken += 1;
+            }
+            while ny < before {
+                cell.y += sy;
+                ny += py;
+                taken += 1;
+            }
+            while nz < before {
+                cell.z += sz;
+                nz += pz;
+                taken += 1;
+            }
+            debug_assert_eq!(cell >> 3, brick);
+            if taken >= left {
+                return None;
+            }
+            left -= taken;
+        }
+        left -= 1;
+        let distance;
+        if nx <= ny && nx <= nz {
+            distance = nx;
+            cell.x += sx;
+            nx += px;
+        } else if ny <= nz {
+            distance = ny;
+            cell.y += sy;
+            ny += py;
         } else {
-            2
-        };
-        let distance = next[a];
+            distance = nz;
+            cell.z += sz;
+            nz += pz;
+        }
         // Also ends the walk for a zero or broken direction.
         if !(distance <= max) {
             return None;
         }
-        cell[a] += step[a];
-        next[a] += pace[a];
-        if world.is_solid(cell) {
+        let b = cell >> 3;
+        if b != brick {
+            brick = b;
+            brick_empty = world.brick_is_empty(b);
+        }
+        if !brick_empty && world.is_solid(cell) {
             return Some(distance);
         }
     }
@@ -1030,6 +1163,25 @@ fn wheel_probes(spec: &WheelSpec) -> Vec<(f32, f32)> {
         }
     }
     probes
+}
+
+/// Groups hull points into patches of neighbours.
+fn hull_patches(points: &[(Vec3, Vec3)]) -> Vec<HullPatch> {
+    let mut groups: std::collections::BTreeMap<[i32; 3], Vec<u32>> = Default::default();
+    for (i, &(p, _)) in points.iter().enumerate() {
+        groups.entry((p / HULL_PATCH).floor().as_ivec3().to_array()).or_default().push(i as u32);
+    }
+    groups
+        .into_values()
+        .map(|indices| {
+            let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+            for &i in &indices {
+                lo = lo.min(points[i as usize].0);
+                hi = hi.max(points[i as usize].0);
+            }
+            HullPatch { centre: (lo + hi) * 0.5, extent: (hi - lo) * 0.5, points: indices }
+        })
+        .collect()
 }
 
 /// Points over the surface of the hull box, corners and edges included.
@@ -1198,6 +1350,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `first_solid` as a plain walk that asks about every cube it passes.
+    fn reference_first_solid(world: &World, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let room = Vec3::splat(max.max(0.0) + 1.0);
+        if !(origin.cmpge(-room).all() && origin.cmple(world.size().as_vec3() + room).all()) {
+            return None;
+        }
+        let mut cell = origin.floor().as_ivec3();
+        if world.is_solid(cell) {
+            return Some(0.0);
+        }
+        let mut next = [f32::INFINITY; 3];
+        let mut pace = [f32::INFINITY; 3];
+        let mut step = [0i32; 3];
+        for a in 0..3 {
+            if dir[a] != 0.0 {
+                step[a] = if dir[a] > 0.0 { 1 } else { -1 };
+                let boundary = cell[a] as f32 + if dir[a] > 0.0 { 1.0 } else { 0.0 };
+                next[a] = (boundary - origin[a]) / dir[a];
+                pace[a] = 1.0 / dir[a].abs();
+            }
+        }
+        for _ in 0..(max.max(0.0) as usize) * 3 + 4 {
+            let a = if next[0] <= next[1] && next[0] <= next[2] {
+                0
+            } else if next[1] <= next[2] {
+                1
+            } else {
+                2
+            };
+            let distance = next[a];
+            if !(distance <= max) {
+                return None;
+            }
+            cell[a] += step[a];
+            next[a] += pace[a];
+            if world.is_solid(cell) {
+                return Some(distance);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn probe_walk_skipping_empty_bricks_finds_exactly_what_a_plain_walk_does() {
+        let mut w = flat(2, 2);
+        roughen(&mut w);
+        wall(&mut w, IVec3::new(20, GROUND, 20), IVec3::new(22, GROUND + 30, 40), BRICK);
+        wall(&mut w, IVec3::new(40, 50, 3), IVec3::new(41, 51, 60), STEEL);
+        let mut seed = 99u32;
+        let mut unit = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let size = w.size().as_vec3();
+        let (mut hits, mut misses) = (0, 0);
+        for i in 0..40_000 {
+            let origin = Vec3::new(unit() * (size.x + 20.0) - 10.0, unit() * 70.0, unit() * (size.z + 20.0) - 10.0);
+            let dir = match i % 4 {
+                // Nearly straight down, like the wheel probes.
+                0 => Vec3::new(unit() - 0.5, -8.0, unit() - 0.5).normalize(),
+                // Exactly along an axis.
+                1 => [Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z, Vec3::Y][(unit() * 4.0) as usize % 4],
+                // Anywhere.
+                _ => (Vec3::new(unit(), unit(), unit()) - 0.5).normalize_or(Vec3::NEG_Y),
+            };
+            let max = unit() * 80.0;
+            let want = reference_first_solid(&w, origin, dir, max);
+            let got = first_solid(&w, origin, dir, max);
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{origin} {dir} {max}");
+            if want.is_some() {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        assert!(hits > 5000 && misses > 5000, "{hits} {misses}");
+    }
+
+    #[test]
+    fn hull_patches_pass_over_only_points_in_open_air() {
+        let mut w = flat(3, 3);
+        roughen(&mut w);
+        wall(&mut w, IVec3::new(30, GROUND, 30), IVec3::new(33, GROUND + 12, 60), BRICK);
+        let v = parked(48.0, 48.0, 0.3);
+        assert_eq!(v.hull_patches.iter().map(|p| p.points.len()).sum::<usize>(), v.hull_points.len());
+        let mut seed = 5u32;
+        let mut unit = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut touching = 0;
+        for _ in 0..300 {
+            let mut v = v.clone();
+            v.pos = Vec3::new(20.0 + unit() * 56.0, GROUND as f32 + unit() * 24.0 - 4.0, 20.0 + unit() * 56.0);
+            v.rot = Quat::from_euler(glam::EulerRot::YXZ, unit() * 7.0, unit() - 0.5, unit() - 0.5);
+            let plain = v
+                .hull_points
+                .iter()
+                .filter(|&&(p, _)| w.is_solid((v.pos + v.rot * p).floor().as_ivec3()))
+                .count();
+            assert_eq!(v.support(&w).1, plain);
+            touching += (plain > 0) as usize;
+        }
+        assert!(touching > 50, "{touching}");
     }
 
     fn wall(w: &mut World, min: IVec3, max: IVec3, v: Voxel) {
