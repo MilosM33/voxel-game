@@ -194,7 +194,9 @@ fn ao_brightness(ip: vec3<i32>, normal: vec3<f32>, world: vec3<f32>) -> f32 {
     let b10 = AO_BRIGHTNESS[ao_level(p_u, n_v, load_voxel(o + u - v) != 0u)];
     let b01 = AO_BRIGHTNESS[ao_level(n_u, p_v, load_voxel(o - u + v) != 0u)];
     let b11 = AO_BRIGHTNESS[ao_level(p_u, p_v, load_voxel(o + u + v) != 0u)];
-    return mix(mix(b00, b10, fu), mix(b01, b11, fv), fv);
+    // fu runs along both edges; fv blends the two edges. Using fv on the
+    // upper edge pins that whole edge to b11.
+    return mix(mix(b00, b10, fu), mix(b01, b11, fu), fv);
 }
 
 // ---- atmosphere scattering (sky LUT pass) ----
