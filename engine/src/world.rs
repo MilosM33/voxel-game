@@ -2,7 +2,9 @@
 
 use std::collections::VecDeque;
 
-use glam::IVec3;
+use glam::{IVec3, Vec3};
+
+use crate::palette::Palette;
 
 pub type Voxel = u8;
 pub const EMPTY: Voxel = 0;
@@ -139,9 +141,104 @@ impl World {
     }
 }
 
+/// Bulk edits: the destructible-terrain part of the world.
+impl World {
+    /// Calls `f` for every in-world voxel whose centre is within `radius` of `center`.
+    fn for_sphere(&self, center: Vec3, radius: f32, mut f: impl FnMut(IVec3)) {
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return;
+        }
+        let max = self.size() - IVec3::ONE;
+        let lo = (center - radius).floor().max(Vec3::ZERO).as_ivec3();
+        let hi = (center + radius).ceil().min(max.as_vec3()).as_ivec3();
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    let p = IVec3::new(x, y, z);
+                    if (p.as_vec3() + 0.5).distance_squared(center) <= radius * radius {
+                        f(p);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes the voxel at `p` if `power` can break it, returning what was there.
+    pub fn dig(&mut self, p: IVec3, power: u8, palette: &Palette) -> Option<Voxel> {
+        let old = self.get(p);
+        if old == EMPTY || !palette.breakable(old, power) {
+            return None;
+        }
+        self.set(p, EMPTY);
+        Some(old)
+    }
+
+    /// Blasts out a sphere. Voxels harder than `power` survive.
+    /// Returns every removed voxel with what it was, e.g. to spawn debris or count pickups.
+    pub fn carve_sphere(
+        &mut self,
+        center: Vec3,
+        radius: f32,
+        power: u8,
+        palette: &Palette,
+    ) -> Vec<(IVec3, Voxel)> {
+        let mut targets = Vec::new();
+        self.for_sphere(center, radius, |p| targets.push(p));
+        self.dig_all(targets, power, palette)
+    }
+
+    /// Removes a box of voxels, `min` and `max` both included. Same rules as `carve_sphere`.
+    pub fn carve_box(
+        &mut self,
+        min: IVec3,
+        max: IVec3,
+        power: u8,
+        palette: &Palette,
+    ) -> Vec<(IVec3, Voxel)> {
+        let lo = min.max(IVec3::ZERO);
+        let hi = max.min(self.size() - IVec3::ONE);
+        let mut targets = Vec::new();
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    targets.push(IVec3::new(x, y, z));
+                }
+            }
+        }
+        self.dig_all(targets, power, palette)
+    }
+
+    fn dig_all(
+        &mut self,
+        targets: Vec<IVec3>,
+        power: u8,
+        palette: &Palette,
+    ) -> Vec<(IVec3, Voxel)> {
+        targets
+            .into_iter()
+            .filter_map(|p| self.dig(p, power, palette).map(|old| (p, old)))
+            .collect()
+    }
+
+    /// Fills the empty voxels of a sphere with `v`. Returns how many were filled.
+    pub fn fill_sphere(&mut self, center: Vec3, radius: f32, v: Voxel) -> usize {
+        let mut targets = Vec::new();
+        self.for_sphere(center, radius, |p| targets.push(p));
+        let mut filled = 0;
+        for p in targets {
+            if self.get(p) == EMPTY {
+                self.set(p, v);
+                filled += 1;
+            }
+        }
+        filled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::UNBREAKABLE;
 
     fn v(x: i32, y: i32, z: i32) -> IVec3 {
         IVec3::new(x, y, z)
@@ -218,5 +315,103 @@ mod tests {
         let mut w = World::new(v(3, 1, 1));
         assert_eq!(w.take_dirty(2).len(), 2);
         assert_eq!(w.dirty_count(), 1);
+    }
+
+    fn filled(size: IVec3, voxel: Voxel) -> World {
+        let mut w = World::new(size);
+        let s = w.size();
+        for y in 0..s.y {
+            for z in 0..s.z {
+                for x in 0..s.x {
+                    w.set(v(x, y, z), voxel);
+                }
+            }
+        }
+        w.take_dirty(usize::MAX);
+        w
+    }
+
+    fn count(w: &World, voxel: Voxel) -> usize {
+        let s = w.size();
+        let mut n = 0;
+        for y in 0..s.y {
+            for z in 0..s.z {
+                for x in 0..s.x {
+                    n += (w.get(v(x, y, z)) == voxel) as usize;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn carve_sphere_removes_and_reports() {
+        let mut w = filled(v(2, 2, 2), 1);
+        let removed = w.carve_sphere(Vec3::splat(16.0), 3.0, 1, &Palette::new());
+        assert!(!removed.is_empty());
+        assert_eq!(removed.len(), count(&w, EMPTY));
+        assert!(removed.iter().all(|&(p, old)| old == 1 && w.get(p) == EMPTY));
+        assert_eq!(w.get(v(16, 16, 16)), EMPTY);
+        assert_eq!(w.get(v(16, 16, 20)), 1);
+    }
+
+    #[test]
+    fn carve_respects_hardness() {
+        let mut pal = Palette::new();
+        pal.set(2, [0; 3], 3);
+        pal.set(3, [0; 3], UNBREAKABLE);
+        let mut w = World::new(v(1, 1, 1));
+        w.set(v(4, 4, 4), 2);
+        w.set(v(5, 4, 4), 3);
+        let c = Vec3::new(5.0, 4.5, 4.5);
+        assert!(w.carve_sphere(c, 3.0, 1, &pal).is_empty());
+        assert_eq!(w.carve_sphere(c, 3.0, 3, &pal), vec![(v(4, 4, 4), 2)]);
+        assert!(w.carve_sphere(c, 3.0, 255, &pal).is_empty());
+        assert_eq!(w.get(v(5, 4, 4)), 3);
+    }
+
+    #[test]
+    fn carve_at_world_edge_does_not_panic() {
+        let mut w = filled(v(1, 1, 1), 1);
+        assert!(!w.carve_sphere(Vec3::ZERO, 5.0, 1, &Palette::new()).is_empty());
+        assert!(w.carve_sphere(Vec3::splat(-100.0), 5.0, 1, &Palette::new()).is_empty());
+        assert!(w.carve_sphere(Vec3::splat(f32::NAN), 5.0, 1, &Palette::new()).is_empty());
+    }
+
+    #[test]
+    fn carve_across_border_dirties_all_touched_chunks() {
+        let mut w = filled(v(2, 1, 1), 1);
+        w.carve_sphere(Vec3::new(16.0, 8.0, 8.0), 2.0, 1, &Palette::new());
+        assert_eq!(dirty_set(&mut w), vec![v(0, 0, 0), v(1, 0, 0)]);
+    }
+
+    #[test]
+    fn fill_sphere_only_fills_empty() {
+        let mut w = World::new(v(1, 1, 1));
+        w.set(v(8, 8, 8), 5);
+        let n = w.fill_sphere(Vec3::splat(8.5), 2.0, 1);
+        assert_eq!(w.get(v(8, 8, 8)), 5);
+        assert!(n > 0);
+        assert_eq!(n, count(&w, 1));
+    }
+
+    #[test]
+    fn carve_box_inclusive() {
+        let mut w = filled(v(1, 1, 1), 1);
+        assert_eq!(w.carve_box(v(1, 1, 1), v(2, 2, 2), 1, &Palette::new()).len(), 8);
+        assert_eq!(w.carve_box(v(-50, -50, -50), v(0, 0, 0), 1, &Palette::new()).len(), 1);
+    }
+
+    #[test]
+    fn dig_returns_removed_voxel() {
+        let mut pal = Palette::new();
+        pal.set(3, [0; 3], UNBREAKABLE);
+        let mut w = World::new(v(1, 1, 1));
+        w.set(v(1, 1, 1), 1);
+        w.set(v(2, 1, 1), 3);
+        assert_eq!(w.dig(v(1, 1, 1), 1, &pal), Some(1));
+        assert_eq!(w.dig(v(1, 1, 1), 1, &pal), None);
+        assert_eq!(w.dig(v(2, 1, 1), 255, &pal), None);
+        assert_eq!(w.dig(v(-1, 1, 1), 1, &pal), None);
     }
 }
