@@ -191,8 +191,10 @@ impl Renderer {
         }
     }
 
-    /// Builds every chunk's mesh from scratch, leaving the world's change tracking alone.
+    /// Throws away all chunk meshes and builds every one from scratch,
+    /// leaving the world's change tracking alone.
     pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
+        self.chunks.clear();
         let size = world.size_chunks();
         for y in 0..size.y {
             for z in 0..size.z {

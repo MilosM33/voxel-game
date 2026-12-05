@@ -19,7 +19,7 @@ const WALK_SPEED: f32 = 6.0;
 const JUMP_SPEED: f32 = 9.0;
 /// What bare hands can break: grass, earth and crystal, but not rock.
 const DIG_POWER: u8 = 1;
-/// How far from the player a voxel can be dug.
+/// How far from the character's head a voxel can be dug.
 const DIG_REACH: f32 = 5.0;
 /// Seconds between voxels while the dig button is held.
 const DIG_INTERVAL: f32 = 0.12;
@@ -30,6 +30,8 @@ const BOMB_POWER: u8 = 3;
 const BOMB_THROW_SPEED: f32 = 14.0;
 const BOMB_HALF: f32 = 0.25;
 const CAMERA_DISTANCE: f32 = 7.0;
+/// How far above the character's head the camera looks, when there is room.
+const CAMERA_RISE: f32 = 1.2;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
 /// Falling below this height puts the player back at the start.
 const FALL_LIMIT: f32 = -20.0;
@@ -137,8 +139,9 @@ impl CrystalDig {
         for bomb in self.bombs.drain(..) {
             engine.remove_model(bomb.model);
         }
-        engine.world = World::new(engine.world.size_chunks());
-        self.spawn = island::generate(&mut engine.world, self.seed);
+        let mut world = World::new(engine.world.size_chunks());
+        self.spawn = island::generate(&mut world, self.seed);
+        engine.replace_world(world);
         self.seed += 1;
         self.player = Body::new(self.spawn, PLAYER_HALF);
         self.state = State::Playing;
@@ -262,15 +265,30 @@ impl CrystalDig {
         }
     }
 
-    /// Digs what the crosshair points at, if it is close enough to the player.
-    fn dig_at_crosshair(&mut self, engine: &mut Engine) {
-        let cam = engine.camera;
-        let Some(hit) = raycast(&engine.world, cam.pos, cam.forward(), CAMERA_DISTANCE + DIG_REACH) else {
-            return;
+    /// Where the character's eyes are; always inside its own collision box, so never in terrain.
+    fn head(&self) -> Vec3 {
+        self.player.pos + Vec3::Y * 0.6
+    }
+
+    /// The point the camera circles: above the head so the crosshair is not hidden behind
+    /// the character, but lowered under a ceiling so the camera never ends up inside it.
+    fn camera_target(&self, world: &World) -> Vec3 {
+        let head = self.head();
+        let rise = match raycast(world, head, Vec3::Y, CAMERA_RISE) {
+            Some(hit) => (hit.distance - 0.3).max(0.0),
+            None => CAMERA_RISE,
         };
-        if (hit.voxel.as_vec3() + 0.5).distance(self.player.pos) <= DIG_REACH {
-            self.dig(engine, hit.voxel);
-        }
+        head + Vec3::Y * rise
+    }
+
+    /// The voxel the character can dig right now: the first one between its head and
+    /// whatever the crosshair points at, within reach.
+    fn aimed_voxel(&self, engine: &Engine) -> Option<IVec3> {
+        let cam = engine.camera;
+        let seen = raycast(&engine.world, cam.pos, cam.forward(), CAMERA_DISTANCE + DIG_REACH * 2.0)?;
+        let head = self.head();
+        let towards = seen.voxel.as_vec3() + 0.5 - head;
+        raycast(&engine.world, head, towards, DIG_REACH).map(|hit| hit.voxel)
     }
 }
 
@@ -308,7 +326,9 @@ impl Game for CrystalDig {
             self.dig_cooldown -= dt;
             if engine.input.mouse_down(MouseButton::Left) && self.dig_cooldown <= 0.0 {
                 self.dig_cooldown = DIG_INTERVAL;
-                self.dig_at_crosshair(engine);
+                if let Some(voxel) = self.aimed_voxel(engine) {
+                    self.dig(engine, voxel);
+                }
             }
             if engine.input.mouse_pressed(MouseButton::Right) || engine.input.key_pressed(KeyCode::KeyE) {
                 self.throw_bomb(engine);
@@ -320,8 +340,8 @@ impl Game for CrystalDig {
             let scale = PLAYER_HALF.y * 2.0 / 9.0;
             engine.set_model_transform(model, Transform { pos: feet, yaw: self.facing, scale });
         }
-        // Look over the character's head so the crosshair is not hidden behind it.
-        engine.camera.follow(&engine.world, self.player.pos + Vec3::Y * 1.8, CAMERA_DISTANCE);
+        let target = self.camera_target(&engine.world);
+        engine.camera.follow(&engine.world, target, CAMERA_DISTANCE);
 
         let title = self.title();
         if title != self.shown_title {
@@ -516,5 +536,52 @@ mod tests {
         e.camera.pitch = -0.45;
         e.crosshair = false;
         shot(&e, "game-island.bmp");
+    }
+
+    /// A stone slab leaving a two-voxel-high crawl space over the player.
+    fn low_ceiling(g: &CrystalDig, e: &mut Engine) {
+        let feet = (g.player.pos - Vec3::Y * PLAYER_HALF.y).floor().as_ivec3();
+        for z in -6..=6 {
+            for x in -6..=6 {
+                for y in 2..4 {
+                    e.world.set(feet + IVec3::new(x, y, z), ROCK);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn camera_stays_out_of_terrain_under_a_low_ceiling() {
+        let (mut g, mut e) = game();
+        run(&mut g, &mut e, 30);
+        low_ceiling(&g, &mut e);
+        run(&mut g, &mut e, 2);
+        assert!(!e.world.is_solid(e.camera.pos.floor().as_ivec3()), "camera is inside terrain");
+    }
+
+    #[test]
+    fn digging_under_a_low_ceiling_takes_what_is_aimed_at() {
+        let (mut g, mut e) = game();
+        run(&mut g, &mut e, 30);
+        low_ceiling(&g, &mut e);
+        e.camera.pitch = -0.9;
+        run(&mut g, &mut e, 2);
+        let aimed = g.aimed_voxel(&e).expect("nothing in reach");
+        assert!((aimed.y as f32) < g.player.pos.y, "aimed at the ceiling: {aimed}");
+        assert_ne!(e.world.get(aimed), ROCK);
+    }
+
+    #[test]
+    fn ground_ahead_is_in_reach_at_the_starting_view() {
+        let (mut g, mut e) = game();
+        run(&mut g, &mut e, 30);
+        assert!(g.aimed_voxel(&e).is_some());
+    }
+
+    #[test]
+    fn restart_redraws_the_whole_island_at_once() {
+        let (mut g, mut e) = game();
+        g.restart(&mut e);
+        assert!(e.full_remesh_requested());
     }
 }

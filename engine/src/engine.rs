@@ -81,6 +81,7 @@ pub struct Engine {
     pub crosshair: bool,
     models: HashMap<u32, Model>,
     next_model: u32,
+    pub(crate) full_remesh: bool,
     pub(crate) pending_title: Option<String>,
     pub(crate) quit: bool,
 }
@@ -98,6 +99,7 @@ impl Engine {
             crosshair: true,
             models: HashMap::new(),
             next_model: 0,
+            full_remesh: false,
             pending_title: None,
             quit: false,
         }
@@ -133,6 +135,19 @@ impl Engine {
 
     pub fn remove_model(&mut self, id: ModelId) {
         self.models.remove(&id.0);
+    }
+
+    /// Swaps in a whole new world (a new level, a restart) and redraws all of it on the
+    /// next frame, instead of a few chunks at a time as for ordinary edits.
+    /// Prefer this to assigning `world` directly.
+    pub fn replace_world(&mut self, world: World) {
+        self.world = world;
+        self.full_remesh = true;
+    }
+
+    /// Whether a whole-world redraw is waiting for the next frame.
+    pub fn full_remesh_requested(&self) -> bool {
+        self.full_remesh
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -283,5 +298,16 @@ mod tests {
             assert!(to.dot(e.camera.forward()) > e.camera.near);
             assert_eq!(v.normal, [0.0; 3]);
         }
+    }
+
+    #[test]
+    fn replacing_the_world_asks_for_a_full_redraw() {
+        let mut e = engine();
+        assert!(!e.full_remesh_requested());
+        let mut w = World::new(IVec3::new(1, 1, 1));
+        w.set(IVec3::ZERO, 7);
+        e.replace_world(w);
+        assert!(e.full_remesh_requested());
+        assert_eq!(e.world.get(IVec3::ZERO), 7);
     }
 }

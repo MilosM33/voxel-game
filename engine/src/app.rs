@@ -75,6 +75,11 @@ impl Screen {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        if std::mem::take(&mut engine.full_remesh) {
+            // A new world: draw all of it now, and forget the per-chunk backlog.
+            self.renderer.remesh_all(&engine.world, &engine.palette);
+            engine.world.take_dirty(usize::MAX);
+        }
         self.renderer.remesh(&mut engine.world, &engine.palette, REMESH_PER_FRAME);
 
         use wgpu::CurrentSurfaceTexture as Frame;
@@ -159,9 +164,9 @@ impl<G: Game> ApplicationHandler for App<G> {
             return;
         }
         match Screen::new(event_loop, &self.title) {
-            Ok(mut screen) => {
+            Ok(screen) => {
                 // Mesh the whole starting world up front so it does not pop in.
-                screen.renderer.remesh(&mut self.engine.world, &self.engine.palette, usize::MAX);
+                self.engine.full_remesh = true;
                 self.last_frame = Instant::now();
                 self.screen = Some(screen);
             }
