@@ -362,17 +362,11 @@ fn shade(albedo: vec3<f32>, normal: vec3<f32>, world_pos: vec3<f32>) -> vec4<f32
     let light_dir = globals.light_dir.xyz;
     let facing = max(dot(normal, light_dir), 0.0);
 
-    // Four bilinear taps (hardware 2x2 each) soften the shadow across the same
-    // neighbourhood as a dense 3x3 grid, at less than half the lookups.
+    // One hardware 2x2 comparison. The shadow map is already about one voxel per
+    // texel, so extra taps mostly re-read the same neighbourhood.
     var lit = 0.0;
     if (facing > 0.0 && dot(globals.light_color.rgb, globals.light_color.rgb) > 1e-8) {
-        let lifted = world_pos + normal * 0.35;
-        let texel = globals.fog.w;
-        lit += sunlight(lifted, vec2<f32>(-1.0, -1.0) * texel);
-        lit += sunlight(lifted, vec2<f32>(1.0, -1.0) * texel);
-        lit += sunlight(lifted, vec2<f32>(-1.0, 1.0) * texel);
-        lit += sunlight(lifted, vec2<f32>(1.0, 1.0) * texel);
-        lit *= 0.25;
+        lit = sunlight(world_pos + normal * 0.35, vec2<f32>(0.0));
     }
 
     // Hemisphere sky fill: upward faces catch sky colour, downward faces catch ground bounce.
@@ -435,6 +429,154 @@ fn vs_world(in: SurfaceIn) -> VertexOut {
 @vertex
 fn vs_shadow_world(in: SurfaceIn) -> @builtin(position) vec4<f32> {
     return globals.light_view_proj * vec4<f32>(vec3<f32>(in.packed.xyz), 1.0);
+}
+
+// A far cluster is one box. The fragment walks the voxel volume, so every cube is
+// still there, but the cluster is a handful of triangles instead of a million.
+struct ProxyIn {
+    @location(0) corner: vec4<f32>,
+    @location(1) origin: vec4<f32>,
+    @location(2) mask: vec4<u32>,
+};
+
+struct ProxyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) @interpolate(flat) origin: vec3<f32>,
+    @location(2) @interpolate(flat) mask0: u32,
+    @location(3) @interpolate(flat) mask1: u32,
+};
+
+struct ProxyFrag {
+    @builtin(frag_depth) depth: f32,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_proxy(in: ProxyIn) -> ProxyOut {
+    var out: ProxyOut;
+    let world = in.origin.xyz + in.corner.xyz * 128.0;
+    out.clip = globals.view_proj * vec4<f32>(world, 1.0);
+    out.world_pos = world;
+    out.origin = in.origin.xyz;
+    out.mask0 = in.mask.x;
+    out.mask1 = in.mask.y;
+    return out;
+}
+
+fn entry_normal(dir: vec3<f32>) -> vec3<f32> {
+    let a = abs(dir);
+    if (a.x >= a.y && a.x >= a.z) { return vec3<f32>(-sign(dir.x), 0.0, 0.0); }
+    if (a.y >= a.z) { return vec3<f32>(0.0, -sign(dir.y), 0.0); }
+    return vec3<f32>(0.0, 0.0, -sign(dir.z));
+}
+
+fn chunk_occupied(mask0: u32, mask1: u32, chunk: vec3<i32>) -> bool {
+    let bit = u32(chunk.x + 4 * chunk.z + 16 * chunk.y);
+    let word = select(mask0, mask1, bit >= 32u);
+    return ((word >> (bit & 31u)) & 1u) != 0u;
+}
+
+fn chunk_exit_t(enter: vec3<f32>, dir: vec3<f32>, origin_i: vec3<i32>, chunk: vec3<i32>) -> f32 {
+    let base = vec3<f32>(origin_i + chunk * 32);
+    var best = 1e20;
+    if (dir.x > 1e-6) { best = min(best, (base.x + 32.0 - enter.x) / dir.x); }
+    else if (dir.x < -1e-6) { best = min(best, (base.x - enter.x) / dir.x); }
+    if (dir.y > 1e-6) { best = min(best, (base.y + 32.0 - enter.y) / dir.y); }
+    else if (dir.y < -1e-6) { best = min(best, (base.y - enter.y) / dir.y); }
+    if (dir.z > 1e-6) { best = min(best, (base.z + 32.0 - enter.z) / dir.z); }
+    else if (dir.z < -1e-6) { best = min(best, (base.z - enter.z) / dir.z); }
+    return best;
+}
+
+struct March {
+    hit: bool,
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+fn march_cluster(enter: vec3<f32>, dir: vec3<f32>, origin: vec3<f32>, mask0: u32, mask1: u32) -> March {
+    let origin_i = vec3<i32>(floor(origin + vec3<f32>(0.5)));
+    let end = origin_i + vec3<i32>(128);
+    var t = 0.02;
+    var normal = entry_normal(dir);
+    for (var hop = 0; hop < 64; hop++) {
+        let pos = enter + dir * t;
+        let cell0 = vec3<i32>(floor(pos));
+        if (any(cell0 < origin_i) || any(cell0 >= end)) { break; }
+        let chunk = (cell0 - origin_i) / 32;
+        if (!chunk_occupied(mask0, mask1, chunk)) {
+            let next = chunk_exit_t(enter, dir, origin_i, chunk) + 0.05;
+            if (!(next > t)) { break; }
+            t = next;
+            continue;
+        }
+        let chunk_min = origin_i + chunk * 32;
+        let chunk_max = chunk_min + vec3<i32>(32);
+        // A straight line crosses at most 32+32+32 cells of one chunk.
+        var stepped_out = false;
+        for (var step = 0; step < 100; step++) {
+            let p = enter + dir * t;
+            let cell = vec3<i32>(floor(p));
+            if (any(cell < chunk_min) || any(cell >= chunk_max) || any(cell < origin_i) || any(cell >= end)) {
+                stepped_out = true;
+                break;
+            }
+            if (load_voxel(cell) != 0u) {
+                // The face we crossed into this cell. +Z sits on cell.z + 1, -Z on cell.z.
+                let face = vec3<f32>(cell) + vec3<f32>(0.5) + normal * 0.5;
+                return March(true, face, normal);
+            }
+            var best = 1e20;
+            var axis = 0;
+            if (abs(dir.x) > 1e-6) {
+                let plane = select(f32(cell.x), f32(cell.x + 1), dir.x > 0.0);
+                let tt = (plane - enter.x) / dir.x;
+                if (tt > t && tt < best) { best = tt; axis = 0; }
+            }
+            if (abs(dir.y) > 1e-6) {
+                let plane = select(f32(cell.y), f32(cell.y + 1), dir.y > 0.0);
+                let tt = (plane - enter.y) / dir.y;
+                if (tt > t && tt < best) { best = tt; axis = 1; }
+            }
+            if (abs(dir.z) > 1e-6) {
+                let plane = select(f32(cell.z), f32(cell.z + 1), dir.z > 0.0);
+                let tt = (plane - enter.z) / dir.z;
+                if (tt > t && tt < best) { best = tt; axis = 2; }
+            }
+            if (best > 1e19) { break; }
+            t = best + 0.001;
+            if (axis == 0) { normal = vec3<f32>(-sign(dir.x), 0.0, 0.0); }
+            else if (axis == 1) { normal = vec3<f32>(0.0, -sign(dir.y), 0.0); }
+            else { normal = vec3<f32>(0.0, 0.0, -sign(dir.z)); }
+        }
+        // The walk already crossed into the next chunk. Jumping back to this
+        // chunk's exit would stop the ray and leave a hole.
+        if (stepped_out) { continue; }
+        let leave = chunk_exit_t(enter, dir, origin_i, chunk) + 0.05;
+        if (!(leave > t)) { break; }
+        t = leave;
+    }
+    return March(false, enter, normal);
+}
+
+@fragment
+fn fs_proxy(in: ProxyOut) -> ProxyFrag {
+    let eye = globals.camera_pos.xyz;
+    let dir = normalize(in.world_pos - eye);
+    let hit = march_cluster(in.world_pos, dir, in.origin, in.mask0, in.mask1);
+    if (!hit.hit) {
+        discard;
+    }
+    let normal = normalize(hit.normal);
+    let ip = vec3<i32>(floor(hit.pos - normal * 0.5));
+    let rgb = palette.colors[load_voxel(ip)].rgb;
+    let ao = ao_brightness(ip, normal, hit.pos);
+    let clip = globals.view_proj * vec4<f32>(hit.pos, 1.0);
+    var out: ProxyFrag;
+    out.depth = clip.z / max(clip.w, 1e-6);
+    out.color = shade(srgb_to_linear(rgb * ao), normal, hit.pos);
+    return out;
 }
 
 @fragment

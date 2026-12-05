@@ -266,6 +266,57 @@ impl VoxelPool {
     }
 }
 
+/// One far cluster: its box sits at `origin` and `mask` says which of the 64 chunks hold cubes.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ProxyInstance {
+    origin: [f32; 4],
+    mask: [u32; 4],
+}
+
+/// A unit cube with outward faces, scaled to a cluster in the shader.
+fn proxy_cube() -> (Vec<[f32; 4]>, Vec<u32>) {
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (n, u, v) in faces {
+        let base = [n[0].max(0.0), n[1].max(0.0), n[2].max(0.0)];
+        let first = vertices.len() as u32;
+        for (cu, cv) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            vertices.push([
+                base[0] + u[0] * cu + v[0] * cv,
+                base[1] + u[1] * cu + v[1] * cv,
+                base[2] + u[2] * cu + v[2] * cv,
+                1.0,
+            ]);
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+    (vertices, indices)
+}
+
+/// Distance at which a voxel is `pixels` tall. Farther clusters are walked, not rasterised.
+fn fine_reach(height: u32, fov_y: f32) -> f32 {
+    let denom = 2.0 * (fov_y * 0.5).tan() * 3.0;
+    if denom <= 1e-4 {
+        return f32::MAX;
+    }
+    height as f32 / denom
+}
+
+fn cluster_eye_distance(cc: IVec3, eye: Vec3) -> f32 {
+    let min = cc.as_vec3() * CLUSTER_VOXELS;
+    let max = min + Vec3::splat(CLUSTER_VOXELS);
+    (eye.clamp(min, max) - eye).length()
+}
+
 /// Voxel corners sit on integer coordinates, so 16 bits keeps them exactly and halves
 /// the vertex data the GPU has to read.
 fn pack_surface(vertices: &[SurfaceVertex]) -> Vec<[u16; 4]> {
@@ -318,6 +369,8 @@ pub(crate) struct Renderer {
     sky_pipeline: wgpu::RenderPipeline,
     scene_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
+    proxy_pipeline: wgpu::RenderPipeline,
+    proxy_cube: GpuMesh,
     haze_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -347,6 +400,9 @@ pub(crate) struct Renderer {
     voxels: VoxelPool,
     /// Merged GPU vertex/index buffers per 4x4x4 chunk cluster (~50x fewer draw calls).
     clusters: HashMap<IVec3, GpuMesh>,
+    /// Bit per chunk inside a cluster (x + 4z + 16y). Set when that chunk holds any voxels.
+    occupancy: HashMap<IVec3, u64>,
+    proxy_instances: GrowBuffer,
     /// Clusters whose GPU buffers need re-concatenation before the next draw.
     dirty_clusters: HashSet<IVec3>,
     chunk_rendered_voxels: usize,
@@ -632,6 +688,55 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let proxy_corner = wgpu::vertex_attr_array![0 => Float32x4];
+        let proxy_inst = wgpu::vertex_attr_array![1 => Float32x4, 2 => Uint32x4];
+        let proxy_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &proxy_corner,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<ProxyInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &proxy_inst,
+            }),
+        ];
+        let proxy_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("far cluster"),
+            layout: Some(&world_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_proxy"),
+                compilation_options: Default::default(),
+                buffers: &proxy_buffers,
+            },
+            primitive: solid,
+            depth_stencil: depth_stencil.clone(),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_proxy"),
+                compilation_options: Default::default(),
+                targets: &[Some(SCENE_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let (cube_vertices, cube_indices) = proxy_cube();
+        let proxy_cube = GpuMesh {
+            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cluster box"),
+                contents: bytemuck::cast_slice(&cube_vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cluster box"),
+                contents: bytemuck::cast_slice(&cube_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            index_count: cube_indices.len() as u32,
+        };
 
         let haze_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("haze"),
@@ -693,6 +798,7 @@ impl Renderer {
             dynamic_indices: GrowBuffer::new(&device, wgpu::BufferUsages::INDEX),
             overlay_vertices: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             overlay_indices: GrowBuffer::new(&device, wgpu::BufferUsages::INDEX),
+            proxy_instances: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             device,
             queue,
             shadow_pipeline,
@@ -700,6 +806,8 @@ impl Renderer {
             sky_pipeline,
             scene_pipeline,
             world_pipeline,
+            proxy_pipeline,
+            proxy_cube,
             haze_pipeline,
             overlay_pipeline,
             globals,
@@ -722,6 +830,7 @@ impl Renderer {
             chunk_meshes: HashMap::new(),
             voxels,
             clusters: HashMap::new(),
+            occupancy: HashMap::new(),
             dirty_clusters: HashSet::new(),
             chunk_rendered_voxels: 0,
             models: HashMap::new(),
@@ -835,6 +944,7 @@ impl Renderer {
     pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
         self.chunk_meshes.clear();
         self.clusters.clear();
+        self.occupancy.clear();
         self.dirty_clusters.clear();
         self.chunk_rendered_voxels = 0;
         self.shadow_dirty = true;
@@ -852,9 +962,22 @@ impl Renderer {
         self.flush_clusters();
     }
 
+    fn set_occupied(&mut self, chunk: IVec3, on: bool) {
+        let cc = chunk >> CLUSTER_SHIFT;
+        let local = chunk & IVec3::splat(CLUSTER - 1);
+        let bit = (local.x + 4 * local.z + 16 * local.y) as u32;
+        let mask = self.occupancy.entry(cc).or_insert(0);
+        if on {
+            *mask |= 1u64 << bit;
+        } else {
+            *mask &= !(1u64 << bit);
+        }
+    }
+
     fn remesh_chunk(&mut self, world: &World, _palette: &Palette, chunk: IVec3) {
         let cc = chunk >> CLUSTER_SHIFT;
         let Some(voxels) = world.chunk_voxels(chunk) else {
+            self.set_occupied(chunk, false);
             self.voxels.free_chunk(&self.queue, chunk);
             if let Some(old) = self.chunk_meshes.remove(&chunk) {
                 self.chunk_rendered_voxels -= old.rendered_voxels;
@@ -863,6 +986,7 @@ impl Renderer {
             }
             return;
         };
+        self.set_occupied(chunk, true);
         let queue = self.queue.clone();
         self.voxels.upload(&queue, chunk, voxels.as_slice());
         let mut mesh = mesh_chunk_surface(world, chunk);
@@ -1055,20 +1179,38 @@ impl Renderer {
             true
         };
 
-        // Collect visible 4x4x4 clusters sorted front-to-back for hardware Early-Z.
+        // Visible clusters, nearest first. A cluster whose cubes are only a few pixels
+        // tall is drawn as a box and walked in the volume; the cubes themselves stay.
         let eye = engine.camera.pos;
-        let mut visible_clusters: Vec<(f32, &GpuMesh)> = self
+        let reach = fine_reach(targets.height, cam.fov_y);
+        let mut visible_clusters: Vec<(f32, IVec3)> = self
             .clusters
-            .iter()
-            .filter_map(|(&cc, mesh)| {
+            .keys()
+            .filter_map(|&cc| {
                 if !cluster_visible(cc) {
                     return None;
                 }
                 let center = cc.as_vec3() * CLUSTER_VOXELS + Vec3::splat(CLUSTER_VOXELS * 0.5);
-                Some(((center - eye).length_squared(), mesh))
+                Some(((center - eye).length_squared(), cc))
             })
             .collect();
         visible_clusters.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut near_clusters: Vec<IVec3> = Vec::new();
+        let mut proxies: Vec<ProxyInstance> = Vec::new();
+        for &(_, cc) in &visible_clusters {
+            if cluster_eye_distance(cc, eye) <= reach {
+                near_clusters.push(cc);
+            } else if let Some(&mask) = self.occupancy.get(&cc) {
+                if mask != 0 {
+                    let origin = cc.as_vec3() * CLUSTER_VOXELS;
+                    proxies.push(ProxyInstance {
+                        origin: origin.extend(0.0).to_array(),
+                        mask: [mask as u32, (mask >> 32) as u32, 0, 0],
+                    });
+                }
+            }
+        }
+        self.proxy_instances.write(&self.device, &self.queue, bytemuck::cast_slice(&proxies));
 
         // Terrain shadows are cached. Models are stamped on a copy when they move,
         // so the sun's slow drift and a parked tractor do not redraw the world.
@@ -1152,16 +1294,26 @@ impl Renderer {
                 depth_stencil_attachment: depth_attachment(&targets.depth),
                 ..Default::default()
             });
-            if !visible_clusters.is_empty() {
-                pass.set_pipeline(&self.world_pipeline);
+            if !near_clusters.is_empty() || !proxies.is_empty() {
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 pass.set_bind_group(1, &self.scene_group, &[]);
                 pass.set_bind_group(2, &self.voxels.group, &[]);
-                for &(_, mesh) in &visible_clusters {
+            }
+            if !near_clusters.is_empty() {
+                pass.set_pipeline(&self.world_pipeline);
+                for &cc in &near_clusters {
+                    let Some(mesh) = self.clusters.get(&cc) else { continue };
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
+            }
+            if !proxies.is_empty() {
+                pass.set_pipeline(&self.proxy_pipeline);
+                pass.set_vertex_buffer(0, self.proxy_cube.vertices.slice(..));
+                pass.set_vertex_buffer(1, self.proxy_instances.buffer.slice(..));
+                pass.set_index_buffer(self.proxy_cube.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.proxy_cube.index_count, 0, 0..proxies.len() as u32);
             }
             pass.set_pipeline(&self.scene_pipeline);
             pass.set_bind_group(0, &self.globals_group, &[]);
@@ -1408,6 +1560,62 @@ mod light_tests {
         let pixels = snapshot(&e, 256, 256).unwrap();
         let noon = pixels[(128 * 256 + (128.0 - 5.0 * 6.15) as usize) as usize];
         assert!(brightness(noon) > brightness(shaded));
+    }
+
+    /// A wall past the mesh cutoff is one box on the GPU. The fragment walk has to
+    /// find the same cubes the mesh would have drawn.
+    #[test]
+    fn a_far_cluster_keeps_every_voxel() {
+        let mut e = Engine::new(&crate::engine::Config {
+            world_chunks: IVec3::new(2, 2, 8),
+            ..Default::default()
+        });
+        e.crosshair = false;
+        e.palette.set(1, [220, 40, 40], 1);
+        e.palette.set(2, [40, 180, 50], 1);
+        for y in 8..36 {
+            for x in 8..56 {
+                for z in 40..48 {
+                    e.world.set(IVec3::new(x, y, z), 1);
+                }
+            }
+        }
+        for y in 8..36 {
+            for x in 18..28 {
+                for z in 68..76 {
+                    e.world.set(IVec3::new(x, y, z), 2);
+                }
+            }
+        }
+        e.camera.pos = Vec3::new(32.0, 20.0, 220.0);
+        e.camera.far = 500.0;
+        let sample = |pixels: &[[u8; 4]], w: u32, h: u32, world: Vec3| -> [u8; 4] {
+            let clip = e.camera.view_proj(w as f32 / h as f32) * world.extend(1.0);
+            let (x, y) = (clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+            assert!(clip.w > 0.0 && (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y), "off screen {world}");
+            pixels[(y * h as f32) as usize * w as usize + (x * w as f32) as usize]
+        };
+        let is_red = |p: [u8; 4]| p[0] > 80 && p[0] > p[1] * 2 && p[0] > p[2] * 2;
+        let is_green = |p: [u8; 4]| p[1] > 50 && p[1] > p[0] && p[1] > p[2];
+        // Short picture: a voxel is many pixels only up close, so this wall is raymarched.
+        let Some(marched) = snapshot(&e, 96, 48) else { return };
+        let red_wall = Vec3::new(32.0, 20.0, 48.0);
+        let green_post = Vec3::new(23.0, 20.0, 76.0);
+        let marched_red = sample(&marched, 96, 48, red_wall);
+        let marched_green = sample(&marched, 96, 48, green_post);
+        assert!(is_red(marched_red), "marched wall {marched_red:?}");
+        assert!(is_green(marched_green), "marched post {marched_green:?}");
+        // Tall picture: the same cluster is inside the mesh cutoff.
+        let meshed = snapshot(&e, 96, 480).unwrap();
+        let meshed_red = sample(&meshed, 96, 480, red_wall);
+        let meshed_green = sample(&meshed, 96, 480, green_post);
+        assert!(is_red(meshed_red), "meshed wall {meshed_red:?}");
+        assert!(is_green(meshed_green), "meshed post {meshed_green:?}");
+        let apart = |a: [u8; 4], b: [u8; 4]| {
+            (a[0] as i32 - b[0] as i32).abs() + (a[1] as i32 - b[1] as i32).abs() + (a[2] as i32 - b[2] as i32).abs()
+        };
+        assert!(apart(marched_red, meshed_red) < 24, "wall marched {marched_red:?} meshed {meshed_red:?}");
+        assert!(apart(marched_green, meshed_green) < 24, "post marched {marched_green:?} meshed {meshed_green:?}");
     }
 
     /// A long wall with one wide window and the sun low behind it; a second wall closes
