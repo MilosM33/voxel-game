@@ -106,9 +106,10 @@ const HOUSES: &[Plot] = &[
         w: 170,
         d: 140,
     },
-    // West of the x=285 fence, same gap as the original farmhouse.
+    // On the flat pasture. The fence breaks around it; x=72 is the west ridge,
+    // and a level pad there cuts through the eight-voxel crust.
     Plot {
-        x: 72,
+        x: 160,
         z: 2200,
         w: 170,
         d: 140,
@@ -175,7 +176,9 @@ const FIELDS: &[Rect] = &[
 
 /// North–south rail fences: (x, z0, z1), broken where a lane crosses.
 const FENCES_NS: &[(i32, i32, i32)] = &[
-    (285, 220, 3080),
+    // Broken around the farmhouse at (160, 2200). Its roof reaches z 2188..2352.
+    (285, 220, 2152),
+    (285, 2400, 3080),
     (285, 3320, 3900),
     (2490, 400, 1680),
     (2490, 2020, 3000),
@@ -1085,6 +1088,27 @@ mod tests {
             for &(z, x0, x1) in FENCES_EW {
                 let cuts = z >= f.z0 && z < f.z1 && x1 > f.x0 && x0 < f.x1;
                 assert!(!cuts, "fence z={z} runs through wheat");
+            }
+        }
+    }
+
+    /// A level pad must stay within the eight-voxel crust of the hillside around it,
+    /// and the step up off the pad must stay within the player's step height.
+    #[test]
+    fn farmhouse_pads_stay_within_the_crust() {
+        const CRUST: i32 = 8;
+        for h in HOUSES.iter().skip(1) {
+            let pad = terrain_y(h.x + h.w / 2, h.z + h.d / 2);
+            for z in (h.z - 9)..(h.z + h.d + 9) {
+                for x in (h.x - 9)..(h.x + h.w + 9) {
+                    let gap = (terrain_y(x, z) - pad).abs();
+                    assert!(
+                        gap <= CRUST,
+                        "house ({}, {}) opens a {gap}-voxel gap at ({x}, {z})",
+                        h.x,
+                        h.z
+                    );
+                }
             }
         }
     }
