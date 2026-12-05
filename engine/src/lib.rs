@@ -27,7 +27,7 @@ pub use app::run;
 pub use camera::Camera;
 pub use engine::{ticks_for_frame, Config, Engine, Game, ModelHit, ModelId, TICK};
 pub use input::{Input, KeyCode, MouseButton};
-pub use renderer::{save_bmp, snapshot};
+pub use renderer::{profile, save_bmp, snapshot, FrameProfile, ProfileReport, PASS_NAMES};
 pub use collapse::find_detached;
 pub use rigid::RigidBody;
 pub use vehicle::{Controls, Vehicle, VehicleImpact, VehicleSpec, WheelSpec};

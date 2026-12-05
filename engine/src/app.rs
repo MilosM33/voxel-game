@@ -16,15 +16,15 @@ use crate::engine::{ticks_for_frame, Config, Engine, FpsMeter, Game, TICK};
 use crate::renderer::Renderer;
 
 /// Edited chunks rebuilt per frame while the game runs.
-const REMESH_PER_FRAME: usize = 8;
+pub(crate) const REMESH_PER_FRAME: usize = 8;
 /// Newly entered chunks built per frame as the camera moves.
-const STREAM_PER_FRAME: usize = 64;
+pub(crate) const STREAM_PER_FRAME: usize = 64;
 /// Horizontal reach of resident terrain meshes, in chunks. Past this the world
 /// streams in, so a large map is not fully meshed at launch.
-const MESH_LOAD_CHUNKS: i32 = 36;
+pub(crate) const MESH_LOAD_CHUNKS: i32 = 36;
 /// A chunk already on the GPU is kept a little farther than the load radius,
 /// so walking along the border does not rebuild it every frame.
-const MESH_EVICT_CHUNKS: i32 = 44;
+pub(crate) const MESH_EVICT_CHUNKS: i32 = 44;
 
 /// Everything that exists only while there is a window.
 struct Screen {
@@ -51,8 +51,9 @@ impl Screen {
             ..Default::default()
         }))
         .map_err(|e| format!("no suitable graphics adapter: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
-            .map_err(|e| e.to_string())?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&crate::renderer::device_descriptor(&adapter)))
+                .map_err(|e| e.to_string())?;
 
         let size = window.inner_size();
         let mut config = surface
@@ -82,20 +83,9 @@ impl Screen {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let reset = std::mem::take(&mut engine.full_remesh);
-        // A replaced world meshes the neighbourhood now. Later frames only
-        // refresh edits and the ring of chunks the camera has walked into.
-        self.renderer.retain_near(
-            &mut engine.world,
-            &engine.palette,
-            engine.camera.pos,
-            MESH_LOAD_CHUNKS,
-            MESH_EVICT_CHUNKS,
-            if reset { 0 } else { REMESH_PER_FRAME },
-            if reset { usize::MAX } else { STREAM_PER_FRAME },
-            reset,
-        );
-        engine.set_rendered_chunk_voxels(self.renderer.rendered_chunk_voxels());
+        // A replaced world meshes the neighbourhood now. Later frames only refresh
+        // edits and the ring of chunks the camera has walked into.
+        self.renderer.prepare(engine);
 
         use wgpu::CurrentSurfaceTexture as Frame;
         let (frame, reconfigure) = match self.surface.get_current_texture() {

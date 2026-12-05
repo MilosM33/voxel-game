@@ -147,6 +147,9 @@ struct MicroYard {
     grenade_wait: f32,
     wrecked: usize,
     paused_clock: bool,
+    /// Last (driving, tool, wrecked) shown in the window title. Formatting it every tick
+    /// is pure overhead while the player is just looking around.
+    caption_key: Option<(bool, Tool, usize)>,
 }
 
 impl MicroYard {
@@ -164,7 +167,17 @@ impl MicroYard {
             grenade_wait: 0.0,
             wrecked: 0,
             paused_clock: false,
+            caption_key: None,
         }
+    }
+
+    fn refresh_title(&mut self, engine: &mut Engine) {
+        let key = (self.driving, self.tool, self.wrecked);
+        if self.caption_key == Some(key) {
+            return;
+        }
+        self.caption_key = Some(key);
+        engine.set_title(&self.title());
     }
 
     fn parts(&self) -> Parts {
@@ -245,7 +258,7 @@ impl MicroYard {
         engine.camera.far = 9000.0;
         self.place_models(engine);
         self.place_camera(engine);
-        engine.set_title(&self.title());
+        self.refresh_title(engine);
     }
 
     fn place_camera(&self, engine: &mut Engine) {
@@ -795,7 +808,7 @@ impl Game for MicroYard {
         self.update_grenades(engine, dt);
         self.place_models(engine);
         self.place_camera(engine);
-        engine.set_title(&self.title());
+        self.refresh_title(engine);
     }
 }
 
@@ -894,9 +907,9 @@ mod tests {
         assert!(!game.driving);
     }
 
-    /// Pictures of the enlarged yard. `snapshot` meshes every chunk it is given,
-    /// so each shot is a crop wide enough to show several fields. The window
-    /// itself only keeps meshes near the camera.
+    /// Pictures of the enlarged yard. Each shot is a crop wide enough to show
+    /// several fields, so the test does not build the whole yard three times;
+    /// `snapshot`, like the window, meshes the chunks near the camera.
     #[test]
     fn enlarged_yard_snapshots() {
         use voxel_engine::IVec3;
@@ -993,6 +1006,22 @@ mod tests {
         }
     }
 
+    /// The whole 4096-wide yard from the spawn, drawn the way the window draws it:
+    /// only the terrain within the load radius is meshed and given voxel bricks.
+    #[test]
+    fn spawn_view_of_the_whole_yard() {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        let Some(img) = voxel_engine::snapshot(&engine, 1280, 720) else {
+            eprintln!("no GPU; skipped the spawn view");
+            return;
+        };
+        assert!(landscape_pixels(&img) > 800, "the spawn view did not show the yard");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        voxel_engine::save_bmp(&dir.join("micro-yard-start.bmp"), 1280, 720, &img).unwrap();
+    }
+
     fn crop_world(
         src: &voxel_engine::World,
         origin: voxel_engine::IVec3,
@@ -1036,5 +1065,158 @@ mod tests {
                     || (b > 90 && b > r && g > 70)
             })
             .count()
+    }
+
+    /// A fingerprint of everything the simulation decides in one tick: the tractor's pose
+    /// and motion, every wheel, what is left of the world, which chunks need redrawing, and
+    /// every particle. Two builds that simulate identically print identical fingerprints.
+    fn tick_fingerprint(game: &MicroYard, engine: &mut Engine) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let t = &game.tractor;
+        let bits = |h: &mut std::collections::hash_map::DefaultHasher, v: &[f32]| {
+            for f in v {
+                f.to_bits().hash(h);
+            }
+        };
+        bits(&mut h, &t.pos.to_array());
+        bits(&mut h, &t.rot.to_array());
+        bits(&mut h, &t.vel.to_array());
+        bits(&mut h, &t.spin.to_array());
+        for i in 0..4 {
+            bits(&mut h, &t.wheel_matrix(i).to_cols_array());
+            t.wheel_grounded(i).hash(&mut h);
+        }
+        t.asleep().hash(&mut h);
+        bits(&mut h, &game.player.pos.to_array());
+        game.wrecked.hash(&mut h);
+        engine.world.solid_count().hash(&mut h);
+        engine.loose_chunks().hash(&mut h);
+        let mut dirty = engine.world.take_dirty(usize::MAX);
+        dirty.sort_by_key(|c| (c.x, c.y, c.z));
+        for c in dirty {
+            c.to_array().hash(&mut h);
+        }
+        for p in engine.debris.particles() {
+            bits(&mut h, &p.pos.to_array());
+            bits(&mut h, &p.vel.to_array());
+            bits(&mut h, &p.color);
+            p.life.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn print_times(name: &str, mut ms: Vec<f64>) {
+        let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = ms[((ms.len() as f64 * 0.95) as usize).min(ms.len() - 1)];
+        eprintln!("{name}: update ms mean {mean:.3} p95 {p95:.3} max {:.3}", ms[ms.len() - 1]);
+    }
+
+    /// The simulation of both profile scenes without the GPU: per-tick update times and,
+    /// with `SIM_TRACE=path`, a per-tick fingerprint file to compare two builds with.
+    /// `cargo test --release -p micro_yard sim_trace -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sim_trace() {
+        let dt = 1.0 / 60.0;
+        let mut trace = String::new();
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        engine.world.take_dirty(usize::MAX);
+        let mut times = Vec::new();
+        for tick in 0..240 {
+            let start = std::time::Instant::now();
+            game.update(&mut engine, dt);
+            engine.step_effects(dt);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            trace += &format!("idle {tick} {:016x}\n", tick_fingerprint(&game, &mut engine));
+        }
+        print_times("idle", times);
+
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        engine.world.take_dirty(usize::MAX);
+        game.driving = true;
+        let mut times = Vec::new();
+        for tick in 0..360 {
+            let start = std::time::Instant::now();
+            game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, dt);
+            game.update_grenades(&mut engine, dt);
+            game.place_models(&mut engine);
+            game.place_camera(&mut engine);
+            engine.step_effects(dt);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            trace += &format!("drive {tick} {:016x}\n", tick_fingerprint(&game, &mut engine));
+        }
+        print_times("driving", times);
+        if let Ok(path) = std::env::var("SIM_TRACE") {
+            std::fs::write(path, trace).unwrap();
+        }
+    }
+
+    /// Frame-time profile of the real yard: `cargo test --release -p micro_yard profile -- --ignored --nocapture`.
+    /// `PROFILE_SIZE=WxH` picks the picture size (default 2560x1440, the window on a Retina screen)
+    /// and `PROFILE_FRAMES=N` the number of frames per scene.
+    #[test]
+    #[ignore]
+    fn profile_frame_times() {
+        let (w, h) = std::env::var("PROFILE_SIZE")
+            .ok()
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((2560, 1440));
+        let frames = |default: usize| std::env::var("PROFILE_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+        let dt = 1.0 / 60.0;
+
+        // Standing at the spawn looking over the yard, clock running.
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        let Some(idle) = voxel_engine::profile(&mut engine, w, h, frames(120), |engine, _| {
+            game.update(engine, dt);
+            engine.step_effects(dt);
+        }) else {
+            eprintln!("no GPU available: skipping");
+            return;
+        };
+        eprintln!("== idle at spawn, {w}x{h} ==\n{}", idle.summary());
+
+        // Driving the tractor through the wheat, mowing as it goes.
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        game.driving = true;
+        let mowing = voxel_engine::profile(&mut engine, w, h, frames(180), |engine, _| {
+            game.step_tractor(engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, dt);
+            game.update_grenades(engine, dt);
+            game.place_models(engine);
+            game.place_camera(engine);
+            engine.step_effects(dt);
+        })
+        .unwrap();
+        eprintln!("== driving through wheat, {w}x{h} ==\n{}", mowing.summary());
+
+        // Flying low and fast across the yard: chunks stream in ahead and are evicted
+        // behind every few frames, and their shadows go into the cached shadow map.
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        let speed = 420.0; // voxels per second: a chunk every four or five frames
+        engine.camera.yaw = -PI * 0.75; // heading +X +Z, into the middle of the yard
+        engine.camera.pitch = -0.12;
+        let flying = voxel_engine::profile(&mut engine, w, h, frames(240), |engine, _| {
+            let mut pos = engine.camera.pos + engine.camera.flat_forward() * speed * dt;
+            let ground = courtyard::terrain_y(pos.x as i32, pos.z as i32) as f32;
+            pos.y = pos.y.max(ground + 40.0) * 0.9 + (ground + 40.0) * 0.1;
+            engine.camera.pos = pos;
+            engine.step_effects(dt);
+        })
+        .unwrap();
+        eprintln!("== flying across the yard at {speed} voxels/s, {w}x{h} ==\n{}", flying.summary());
     }
 }
