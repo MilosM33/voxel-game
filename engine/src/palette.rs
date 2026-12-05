@@ -1,0 +1,59 @@
+//! Voxel colours and durability. Index 0 is "empty" and is never drawn.
+
+use crate::world::Voxel;
+
+/// Hardness value that no amount of power can break.
+pub const UNBREAKABLE: u8 = 255;
+
+#[derive(Clone)]
+pub struct Palette {
+    colors: [[u8; 3]; 256],
+    hardness: [u8; 256],
+}
+
+impl Palette {
+    /// Every entry starts mid-grey with hardness 1.
+    pub fn new() -> Self {
+        Self { colors: [[128; 3]; 256], hardness: [1; 256] }
+    }
+
+    pub fn set(&mut self, v: Voxel, rgb: [u8; 3], hardness: u8) {
+        self.colors[v as usize] = rgb;
+        self.hardness[v as usize] = hardness;
+    }
+
+    /// Colour as 0..1 floats.
+    pub fn color(&self, v: Voxel) -> [f32; 3] {
+        self.colors[v as usize].map(|c| c as f32 / 255.0)
+    }
+
+    pub fn hardness(&self, v: Voxel) -> u8 {
+        self.hardness[v as usize]
+    }
+
+    /// Whether something with the given power can break this voxel.
+    pub fn breakable(&self, v: Voxel, power: u8) -> bool {
+        let h = self.hardness(v);
+        h != UNBREAKABLE && h <= power
+    }
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_defaults_and_set() {
+        let mut p = Palette::new();
+        assert_eq!(p.hardness(7), 1);
+        p.set(7, [255, 0, 0], 3);
+        assert_eq!(p.color(7), [1.0, 0.0, 0.0]);
+        assert_eq!(p.hardness(7), 3);
+    }
+}
