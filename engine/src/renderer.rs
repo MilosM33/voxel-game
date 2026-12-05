@@ -28,6 +28,8 @@ const SHADOW_SIZE: u32 = 2048;
 const SHADOW_BIAS: f32 = 0.6;
 /// Far-terrain shadow triangles submitted in one frame. The rest continues next frame.
 const SHADOW_BUDGET: u32 = 1_500_000;
+/// Cubes per brick edge. Wheat is spaced wider than this, so most bricks on a ray are empty.
+const BRICK: i32 = 2;
 /// Chunks per cluster edge: 4x4x4 chunks (128x128x128 voxels) merged into one GPU buffer.
 const CLUSTER_SHIFT: i32 = 2;
 const CLUSTER: i32 = 1 << CLUSTER_SHIFT;
@@ -222,7 +224,7 @@ impl VoxelPool {
             width <= limit && height <= limit && depth <= limit,
             "world {width}x{depth}x{height} exceeds the 3D texture limit {limit}"
         );
-        let edge = (CHUNK / 4) as u32;
+        let edge = (CHUNK / BRICK) as u32;
         let bw = (size.x.max(1) as u32) * edge;
         let bh = (size.z.max(1) as u32) * edge;
         let bd = (size.y.max(1) as u32) * edge;
@@ -295,22 +297,23 @@ impl VoxelPool {
         self.uploaded.insert(chunk);
     }
 
-    /// One byte per 4³ block inside the chunk, in the same (x, z, y) order as the volume.
+    /// One byte per brick inside the chunk, in the same (x, z, y) order as the volume.
     fn pack_bricks(&mut self, voxels: &[u8]) {
         let n = CHUNK as usize;
-        let b = n / 4;
+        let brick = BRICK as usize;
+        let b = n / brick;
         self.staging.clear();
         self.staging.resize(TEXEL_ROW_ALIGN * b * b, 0);
         for by in 0..b {
             for bz in 0..b {
                 for bx in 0..b {
                     let mut solid = 0u8;
-                    'cells: for y in 0..4 {
-                        for z in 0..4 {
-                            for x in 0..4 {
-                                let vx = bx * 4 + x;
-                                let vy = by * 4 + y;
-                                let vz = bz * 4 + z;
+                    'cells: for y in 0..brick {
+                        for z in 0..brick {
+                            for x in 0..brick {
+                                let vx = bx * brick + x;
+                                let vy = by * brick + y;
+                                let vz = bz * brick + z;
                                 if voxels[vx + n * (vz + n * vy)] != 0 {
                                     solid = 1;
                                     break 'cells;
@@ -325,7 +328,7 @@ impl VoxelPool {
     }
 
     fn write_bricks(&self, queue: &wgpu::Queue, chunk: IVec3, data: &[u8]) {
-        let n = (CHUNK / 4) as u32;
+        let n = (CHUNK / BRICK) as u32;
         let mut copy = self.brick_tex.as_image_copy();
         copy.origin = wgpu::Origin3d {
             x: (chunk.x as u32) * n,
@@ -508,6 +511,11 @@ pub(crate) struct Renderer {
     world_shadow_view: wgpu::TextureView,
     shadow_scratch_tex: wgpu::Texture,
     shadow_scratch_view: wgpu::TextureView,
+    /// Far bake plus near terrain, without models. Model motion recopies this instead of the yard.
+    terrain_shadow_tex: wgpu::Texture,
+    terrain_shadow_view: wgpu::TextureView,
+    /// Near clusters last drawn into `terrain_shadow`.
+    terrain_near: Vec<IVec3>,
     /// Nearest compare for the light-shaft march: one tap per step instead of a 2x2 filter.
     haze_shadow_sampler: wgpu::Sampler,
     sky_view: wgpu::TextureView,
@@ -610,6 +618,14 @@ impl Renderer {
             SHADOW_SIZE,
             SHADOW_SIZE,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let (terrain_shadow_tex, terrain_shadow_view) = Self::depth_target(
+            &device,
+            SHADOW_SIZE,
+            SHADOW_SIZE,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
         );
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
@@ -954,6 +970,9 @@ impl Renderer {
             world_shadow_view,
             shadow_scratch_tex,
             shadow_scratch_view,
+            terrain_shadow_tex,
+            terrain_shadow_view,
+            terrain_near: Vec::new(),
             haze_shadow_sampler,
             sky_view,
             sky_sampler,
@@ -1375,7 +1394,13 @@ impl Renderer {
         let far_edited = self.dirty_shadow.iter().any(|cc| {
             far.binary_search_by_key(&(cc.x, cc.y, cc.z), |other| (other.x, other.y, other.z)).is_ok()
         });
-        let geometry_edited = !self.dirty_shadow.is_empty();
+        let mut near_key = near_shadow.clone();
+        near_key.sort_unstable_by_key(|cc| (cc.x, cc.y, cc.z));
+        // A remesh that is not in the far set is near terrain, or a cluster that disappeared.
+        let near_edited = self.dirty_shadow.iter().any(|cc| {
+            far.binary_search_by_key(&(cc.x, cc.y, cc.z), |other| (other.x, other.y, other.z)).is_err()
+        });
+        let terrain_changed = near_edited || self.terrain_near != near_key;
         self.dirty_shadow.clear();
         let bake_current = self.shadow_bake.as_ref().is_some_and(|bake| {
             bake.dir.dot(lighting.shadow_dir) >= SHADOW_HOLD && bake.clusters == far && !far_edited
@@ -1435,8 +1460,7 @@ impl Renderer {
         } else {
             self.shadow_job = None;
         }
-        let stamp = self.shadow_bake.is_some()
-            && (geometry_edited || models_moved || build_clear && !build_scratch || finished_job.is_some());
+        let mut terrain_source_changed = build_clear && !build_scratch;
 
         let build_commands = if build_clear || !build_batch.is_empty() {
             let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1466,14 +1490,17 @@ impl Renderer {
             std::mem::swap(&mut self.world_shadow_tex, &mut self.shadow_scratch_tex);
             std::mem::swap(&mut self.world_shadow_view, &mut self.shadow_scratch_view);
             self.shadow_bake = Some(ShadowBake { dir: job.dir, light: job.light, clusters: job.clusters });
+            terrain_source_changed = true;
         }
         let displayed = self.shadow_bake.as_ref().map(|bake| bake.light).unwrap_or(live_light);
+        let refresh_terrain = self.shadow_bake.is_some() && (terrain_changed || terrain_source_changed);
+        let stamp_models = refresh_terrain || models_moved;
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        if stamp {
+        if refresh_terrain {
             encoder.copy_texture_to_texture(
                 self.world_shadow_tex.as_image_copy(),
-                self.shadow_tex.as_image_copy(),
+                self.terrain_shadow_tex.as_image_copy(),
                 wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
             );
             if !near_shadow.is_empty() {
@@ -1481,7 +1508,7 @@ impl Renderer {
                     label: Some("near shadow"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.shadow_view,
+                        view: &self.terrain_shadow_view,
                         depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                         stencil_ops: None,
                     }),
@@ -1491,6 +1518,14 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 draw_surface_batch(&mut pass, &self.clusters, &near_shadow);
             }
+            self.terrain_near = near_key;
+        }
+        if stamp_models {
+            encoder.copy_texture_to_texture(
+                self.terrain_shadow_tex.as_image_copy(),
+                self.shadow_tex.as_image_copy(),
+                wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            );
             if !drawn_models.is_empty() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("model shadow"),

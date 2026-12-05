@@ -57,7 +57,8 @@ struct Palette {
     colors: array<vec4<f32>, 256>,
 };
 @group(2) @binding(1) var<uniform> palette: Palette;
-// One texel per 4³ cubes: 0 when that block is empty, so a ray jumps it in one step.
+// One texel per 2³ cubes: 0 when that block is empty, so a ray jumps it in one step.
+// Wheat is spaced wider than this, so a ray through the field skips most of the air.
 @group(2) @binding(2) var brick_vol: texture_3d<u32>;
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -483,8 +484,10 @@ fn box_face_normal(enter: vec3<f32>, origin: vec3<f32>) -> vec3<f32> {
     return normal;
 }
 
+const BRICK: i32 = 2;
+
 fn brick_empty(cell: vec3<i32>) -> bool {
-    let b = cell / 4;
+    let b = cell / BRICK;
     return textureLoad(brick_vol, vec3<i32>(b.x, b.z, b.y), 0).r == 0u;
 }
 
@@ -552,9 +555,9 @@ fn march_cluster(enter: vec3<f32>, dir: vec3<f32>, origin: vec3<f32>, mask0: u32
         }
         let chunk_min = origin_i + chunk * 32;
         let chunk_max = chunk_min + vec3<i32>(32);
-        // Empty 4³ blocks are one hop. A solid block is at most 4+4+4 cells.
+        // Empty 2³ blocks are one hop. A straight line crosses at most 32+32+32 cells.
         var stepped_out = false;
-        for (var step = 0; step < 96; step++) {
+        for (var step = 0; step < 128; step++) {
             let p = enter + dir * t;
             let cell = vec3<i32>(floor(p));
             if (any(cell < chunk_min) || any(cell >= chunk_max) || any(cell < origin_i) || any(cell >= end)) {
@@ -562,7 +565,7 @@ fn march_cluster(enter: vec3<f32>, dir: vec3<f32>, origin: vec3<f32>, mask0: u32
                 break;
             }
             if (brick_empty(cell)) {
-                let skipped = skip_box(enter, dir, vec3<f32>((cell / 4) * 4), 4.0);
+                let skipped = skip_box(enter, dir, vec3<f32>((cell / BRICK) * BRICK), f32(BRICK));
                 if (!(skipped.t > t)) { break; }
                 t = skipped.t;
                 normal = skipped.normal;
