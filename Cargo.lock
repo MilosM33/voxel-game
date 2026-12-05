@@ -776,6 +776,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "micro_yard"
+version = "0.1.0"
+dependencies = [
+ "voxel_engine",
+]
+
+[[package]]
 name = "naga"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

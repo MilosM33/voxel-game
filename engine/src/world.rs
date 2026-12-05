@@ -24,7 +24,7 @@ pub struct RamResult {
 
 pub struct World {
     size_chunks: IVec3,
-    chunks: Vec<Vec<Voxel>>,
+    chunks: Vec<Option<Box<[Voxel; CHUNK_VOLUME]>>>,
     dirty_flag: Vec<bool>,
     dirty_queue: VecDeque<usize>,
     solid_count: usize,
@@ -37,7 +37,7 @@ impl World {
         let n = (size_chunks.x * size_chunks.y * size_chunks.z) as usize;
         Self {
             size_chunks,
-            chunks: vec![vec![EMPTY; CHUNK_VOLUME]; n],
+            chunks: vec![None; n],
             dirty_flag: vec![true; n],
             dirty_queue: (0..n).collect(),
             solid_count: 0,
@@ -46,6 +46,16 @@ impl World {
 
     pub fn solid_count(&self) -> usize {
         self.solid_count
+    }
+
+    /// True if the chunk has never been populated with a solid voxel.
+    pub fn chunk_is_empty(&self, c: IVec3) -> bool {
+        self.chunk_index(c).map_or(true, |ci| self.chunks[ci].is_none())
+    }
+
+    /// Number of allocated (non-empty) 32x32x32 chunks.
+    pub fn allocated_chunks(&self) -> usize {
+        self.chunks.iter().filter(|c| c.is_some()).count()
     }
 
     /// Size in voxels.
@@ -86,7 +96,10 @@ impl World {
             return EMPTY;
         }
         let ci = self.chunk_index(p >> CHUNK_SHIFT).unwrap();
-        self.chunks[ci][Self::local_index(p)]
+        match &self.chunks[ci] {
+            Some(chunk) => chunk[Self::local_index(p)],
+            None => EMPTY,
+        }
     }
 
     pub fn is_solid(&self, p: IVec3) -> bool {
@@ -101,7 +114,17 @@ impl World {
         let c = p >> CHUNK_SHIFT;
         let ci = self.chunk_index(c).unwrap();
         let li = Self::local_index(p);
-        let old = self.chunks[ci][li];
+        let chunk = match &mut self.chunks[ci] {
+            Some(chunk) => chunk,
+            None => {
+                if v == EMPTY {
+                    return true;
+                }
+                self.chunks[ci] = Some(vec![EMPTY; CHUNK_VOLUME].into_boxed_slice().try_into().unwrap());
+                self.chunks[ci].as_mut().unwrap()
+            }
+        };
+        let old = chunk[li];
         if old == v {
             return true;
         }
@@ -110,7 +133,7 @@ impl World {
         } else if v == EMPTY {
             self.solid_count -= 1;
         }
-        self.chunks[ci][li] = v;
+        chunk[li] = v;
         self.mark_dirty(c);
         // A voxel on a chunk face (or edge, or corner) changes what the
         // neighbouring chunks must draw there, including corner darkening.

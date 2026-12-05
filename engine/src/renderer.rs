@@ -3,7 +3,7 @@
 //! directional horizon fog, a full-screen pass adding the sky, volumetric beams and
 //! filmic tone mapping, and a post-tonemap overlay pass for the crosshair and FPS counter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 use glam::camera::rh::{proj, view};
@@ -26,6 +26,10 @@ const SKY_H: u32 = 128;
 const SHADOW_SIZE: u32 = 2048;
 /// How far, in cubes, a surface may sit behind the shadow map's depth and still be lit.
 const SHADOW_BIAS: f32 = 0.6;
+/// Chunks per cluster edge: 4x4x4 chunks (128x128x128 voxels) merged into one GPU buffer.
+const CLUSTER_SHIFT: i32 = 2;
+const CLUSTER: i32 = 1 << CLUSTER_SHIFT;
+const CLUSTER_VOXELS: f32 = (CHUNK * CLUSTER) as f32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -48,7 +52,6 @@ struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
-    rendered_voxels: usize,
 }
 
 /// A buffer that is rewritten every frame and only reallocated when it must grow.
@@ -109,11 +112,20 @@ pub(crate) struct Renderer {
     sky_sampler: wgpu::Sampler,
     /// Last (sun, moon) directions baked into `sky_view`, so we only redraw when they move.
     last_sky_dirs: Option<(Vec3, Vec3)>,
+    /// True when the shadow map must be re-rendered (chunk/model/light changed).
+    shadow_dirty: bool,
+    last_shadow_dir: Option<Vec3>,
+    last_shadow_models: Vec<(u32, u64, [f32; 16])>,
     /// The shadow map and sky LUT as the scene pass reads them.
     scene_group: wgpu::BindGroup,
     haze_layout: wgpu::BindGroupLayout,
     targets: Option<Targets>,
-    chunks: HashMap<IVec3, GpuMesh>,
+    /// Cached CPU greedy meshes per non-empty 32^3 chunk (world-space vertex positions).
+    chunk_meshes: HashMap<IVec3, Mesh>,
+    /// Merged GPU vertex/index buffers per 4x4x4 chunk cluster (~50x fewer draw calls).
+    clusters: HashMap<IVec3, GpuMesh>,
+    /// Clusters whose GPU buffers need re-concatenation before the next draw.
+    dirty_clusters: HashSet<IVec3>,
     chunk_rendered_voxels: usize,
     /// GPU copies of model meshes, with the model version they were built from.
     models: HashMap<u32, (u64, GpuMesh)>,
@@ -405,10 +417,15 @@ impl Renderer {
             sky_view,
             sky_sampler,
             last_sky_dirs: None,
+            shadow_dirty: true,
+            last_shadow_dir: None,
+            last_shadow_models: Vec::new(),
             scene_group,
             haze_layout,
             targets: None,
-            chunks: HashMap::new(),
+            chunk_meshes: HashMap::new(),
+            clusters: HashMap::new(),
+            dirty_clusters: HashSet::new(),
             chunk_rendered_voxels: 0,
             models: HashMap::new(),
             linear_target: format.has_srgb_suffix(),
@@ -482,6 +499,7 @@ impl Renderer {
         for chunk in world.take_dirty(max) {
             self.remesh_chunk(world, palette, chunk);
         }
+        self.flush_clusters();
     }
 
     pub fn rendered_chunk_voxels(&self) -> usize {
@@ -491,8 +509,11 @@ impl Renderer {
     /// Throws away all chunk meshes and builds every one from scratch,
     /// leaving the world's change tracking alone.
     pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
-        self.chunks.clear();
+        self.chunk_meshes.clear();
+        self.clusters.clear();
+        self.dirty_clusters.clear();
         self.chunk_rendered_voxels = 0;
+        self.shadow_dirty = true;
         let size = world.size_chunks();
         for y in 0..size.y {
             for z in 0..size.z {
@@ -501,13 +522,17 @@ impl Renderer {
                 }
             }
         }
+        self.flush_clusters();
     }
 
     fn remesh_chunk(&mut self, world: &World, palette: &Palette, chunk: IVec3) {
         let mut mesh = mesh_chunk(world, chunk, palette);
+        let cc = chunk >> CLUSTER_SHIFT;
         if mesh.indices.is_empty() {
-            if let Some(old) = self.chunks.remove(&chunk) {
+            if let Some(old) = self.chunk_meshes.remove(&chunk) {
                 self.chunk_rendered_voxels -= old.rendered_voxels;
+                self.dirty_clusters.insert(cc);
+                self.shadow_dirty = true;
             }
             return;
         }
@@ -515,12 +540,46 @@ impl Renderer {
         for v in &mut mesh.vertices {
             v.pos = (Vec3::from(v.pos) + origin).to_array();
         }
-        let gpu = self.upload(&mesh);
-        let rendered = gpu.rendered_voxels;
-        if let Some(old) = self.chunks.insert(chunk, gpu) {
+        let rendered = mesh.rendered_voxels;
+        if let Some(old) = self.chunk_meshes.insert(chunk, mesh) {
             self.chunk_rendered_voxels -= old.rendered_voxels;
         }
         self.chunk_rendered_voxels += rendered;
+        self.dirty_clusters.insert(cc);
+        self.shadow_dirty = true;
+    }
+
+    /// Re-merges any dirty 4x4x4 chunk clusters into single GPU vertex/index buffers.
+    fn flush_clusters(&mut self) {
+        if self.dirty_clusters.is_empty() {
+            return;
+        }
+        let dirty: Vec<IVec3> = self.dirty_clusters.drain().collect();
+        let mut combined = Mesh::default();
+        for cc in dirty {
+            combined.vertices.clear();
+            combined.indices.clear();
+            combined.rendered_voxels = 0;
+            let base = cc << CLUSTER_SHIFT;
+            for dy in 0..CLUSTER {
+                for dz in 0..CLUSTER {
+                    for dx in 0..CLUSTER {
+                        if let Some(m) = self.chunk_meshes.get(&(base + IVec3::new(dx, dy, dz))) {
+                            let first = combined.vertices.len() as u32;
+                            combined.vertices.extend_from_slice(&m.vertices);
+                            combined.indices.extend(m.indices.iter().map(|&i| first + i));
+                            combined.rendered_voxels += m.rendered_voxels;
+                        }
+                    }
+                }
+            }
+            if combined.indices.is_empty() {
+                self.clusters.remove(&cc);
+            } else {
+                let gpu = self.upload(&combined);
+                self.clusters.insert(cc, gpu);
+            }
+        }
     }
 
     fn upload(&self, mesh: &Mesh) -> GpuMesh {
@@ -535,7 +594,6 @@ impl Renderer {
             vertices: make(bytemuck::cast_slice(&mesh.vertices), wgpu::BufferUsages::VERTEX),
             indices: make(bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
             index_count: mesh.indices.len() as u32,
-            rendered_voxels: mesh.rendered_voxels,
         }
     }
 
@@ -555,6 +613,7 @@ impl Renderer {
     /// Draws the engine's current state into `target`, which must have the size last
     /// given to `resize`.
     pub fn draw(&mut self, engine: &Engine, target: &wgpu::TextureView) {
+        self.flush_clusters();
         let Some(targets) = &self.targets else {
             return;
         };
@@ -627,15 +686,53 @@ impl Renderer {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
             })
         };
-        // Terrain and models: the same draws for the shadow pass and the scene pass.
-        let draw_solids = |pass: &mut wgpu::RenderPass| {
-            pass.set_bind_group(0, &self.globals_group, &[]);
-            pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
-            for mesh in self.chunks.values() {
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        // Extract 6 inward-facing frustum planes from DirectX/wgpu clip-space view_proj (z in 0..1).
+        let r0 = glam::Vec4::new(view_proj.x_axis.x, view_proj.y_axis.x, view_proj.z_axis.x, view_proj.w_axis.x);
+        let r1 = glam::Vec4::new(view_proj.x_axis.y, view_proj.y_axis.y, view_proj.z_axis.y, view_proj.w_axis.y);
+        let r2 = glam::Vec4::new(view_proj.x_axis.z, view_proj.y_axis.z, view_proj.z_axis.z, view_proj.w_axis.z);
+        let r3 = glam::Vec4::new(view_proj.x_axis.w, view_proj.y_axis.w, view_proj.z_axis.w, view_proj.w_axis.w);
+        let frustum = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2];
+        let cluster_visible = |cc: IVec3| -> bool {
+            let min = cc.as_vec3() * CLUSTER_VOXELS;
+            let max = min + Vec3::splat(CLUSTER_VOXELS);
+            for p in &frustum {
+                let px = if p.x >= 0.0 { max.x } else { min.x };
+                let py = if p.y >= 0.0 { max.y } else { min.y };
+                let pz = if p.z >= 0.0 { max.z } else { min.z };
+                if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+                    return false;
+                }
             }
+            true
+        };
+
+        // Collect visible 4x4x4 clusters sorted front-to-back for hardware Early-Z.
+        let eye = engine.camera.pos;
+        let mut visible_clusters: Vec<(f32, &GpuMesh)> = self
+            .clusters
+            .iter()
+            .filter_map(|(&cc, mesh)| {
+                if !cluster_visible(cc) {
+                    return None;
+                }
+                let center = cc.as_vec3() * CLUSTER_VOXELS + Vec3::splat(CLUSTER_VOXELS * 0.5);
+                Some(((center - eye).length_squared(), mesh))
+            })
+            .collect();
+        visible_clusters.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Check whether the shadow map needs re-rendering this frame.
+        let shadow_models: Vec<(u32, u64, [f32; 16])> = drawn_models
+            .iter()
+            .enumerate()
+            .map(|(slot, id)| (*id, self.models[id].0, matrices[slot + 1]))
+            .collect();
+        let light_moved = self.last_shadow_dir.map_or(true, |d| (d - lighting.shadow_dir).length_squared() > 2e-6);
+        let models_moved = shadow_models != self.last_shadow_models;
+        let redraw_shadow = self.shadow_dirty || light_moved || models_moved;
+
+        // Terrain and models: shadow draws all clusters (~60-90 draws); scene draws visible clusters front-to-back (~25-45 draws).
+        let draw_models = |pass: &mut wgpu::RenderPass| {
             for (slot, id) in drawn_models.iter().enumerate() {
                 let (_, mesh) = &self.models[id];
                 let instance = slot as u32 + 1;
@@ -646,7 +743,7 @@ impl Renderer {
         };
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
+        if redraw_shadow {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
@@ -654,7 +751,17 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.shadow_pipeline);
-            draw_solids(&mut pass);
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
+            for mesh in self.clusters.values() {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+            draw_models(&mut pass);
+            self.shadow_dirty = false;
+            self.last_shadow_dir = Some(lighting.shadow_dir);
+            self.last_shadow_models = shadow_models;
         }
         if self.last_sky_dirs != Some((sun, moon)) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -676,8 +783,15 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.scene_pipeline);
+            pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_bind_group(1, &self.scene_group, &[]);
-            draw_solids(&mut pass);
+            pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
+            for &(_, mesh) in &visible_clusters {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+            draw_models(&mut pass);
             if !debris.indices.is_empty() {
                 pass.set_vertex_buffer(0, self.dynamic_vertices.buffer.slice(..));
                 pass.set_index_buffer(self.dynamic_indices.buffer.slice(..), wgpu::IndexFormat::Uint32);

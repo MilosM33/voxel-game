@@ -1277,8 +1277,9 @@ mod tests {
         assert!(g.rockets.is_empty(), "rocket did not detonate");
         assert!(g.wrecked > before_rocket + 100, "rocket wrecked {}", g.wrecked - before_rocket);
 
-        // C4 throws a sticky charge that waits until detonated
+        // C4 throws a sticky charge onto intact barn wall above the rocket hole
         g.select_weapon(&mut e, Weapon::C4);
+        point_camera_at(&mut e, &g, target + Vec3::Y * 22.0);
         let before_c4 = g.wrecked;
         g.shoot(&mut e);
         assert_eq!(g.c4_charges.len(), 1);

@@ -104,6 +104,30 @@ pub const SHELL: Voxel = 97;
 pub const SHELL_BAND: Voxel = 98;
 pub const UNBREAKABLE_STEEL: Voxel = 99;
 
+// Extra architectural, interior, farmyard & nature detail materials (100..=121)
+pub const COPPER: Voxel = 100;
+pub const COPPER_PATINA: Voxel = 101;
+pub const RUST1: Voxel = 102;
+pub const RUST2: Voxel = 103;
+pub const TERRACOTTA: Voxel = 104;
+pub const TERRACOTTA2: Voxel = 105;
+pub const FABRIC_R: Voxel = 106;
+pub const FABRIC_B: Voxel = 107;
+pub const FABRIC_W: Voxel = 108;
+pub const FABRIC_G: Voxel = 109;
+pub const WOOD_DARK: Voxel = 110;
+pub const WOOD_PALE: Voxel = 111;
+pub const LANTERN_GLOW: Voxel = 112;
+pub const COAL: Voxel = 113;
+pub const EMBER: Voxel = 114;
+pub const SUNFLOWER: Voxel = 115;
+pub const SUNFLOWER_CENTER: Voxel = 116;
+pub const LAVENDER: Voxel = 117;
+pub const BERRY: Voxel = 118;
+pub const COBBLE1: Voxel = 119;
+pub const COBBLE2: Voxel = 120;
+pub const TARP_BLUE: Voxel = 121;
+
 /// Converts linear RGB (as used in Blender's Principled BSDF) to display-ready sRGB bytes.
 fn srgb(r: f32, g: f32, b: f32) -> [u8; 3] {
     let ch = |c: f32| -> u8 {
@@ -233,4 +257,35 @@ pub fn setup_palette(p: &mut Palette) {
         p.set(v, rgb, HARD);
     }
     p.set(UNBREAKABLE_STEEL, [70, 78, 92], UNBREAKABLE);
+
+    // Extra detail materials
+    let detail_mats: &[(Voxel, (f32, f32, f32), u8)] = &[
+        (COPPER, (0.72, 0.36, 0.18), HARD),
+        (COPPER_PATINA, (0.28, 0.56, 0.48), HARD),
+        (RUST1, (0.48, 0.20, 0.10), HARD),
+        (RUST2, (0.36, 0.14, 0.08), HARD),
+        (TERRACOTTA, (0.74, 0.34, 0.18), SOFT),
+        (TERRACOTTA2, (0.60, 0.26, 0.14), SOFT),
+        (FABRIC_R, (0.76, 0.16, 0.16), SOFT),
+        (FABRIC_B, (0.18, 0.34, 0.66), SOFT),
+        (FABRIC_W, (0.94, 0.92, 0.86), SOFT),
+        (FABRIC_G, (0.22, 0.52, 0.28), SOFT),
+        (WOOD_DARK, (0.20, 0.12, 0.06), SOFT),
+        (WOOD_PALE, (0.72, 0.56, 0.36), SOFT),
+        (LANTERN_GLOW, (1.00, 0.86, 0.32), SOFT),
+        (COAL, (0.07, 0.07, 0.08), HARD),
+        (EMBER, (0.98, 0.36, 0.06), SOFT),
+        (SUNFLOWER, (0.98, 0.80, 0.10), SOFT),
+        (SUNFLOWER_CENTER, (0.18, 0.10, 0.05), SOFT),
+        (LAVENDER, (0.48, 0.30, 0.72), SOFT),
+        (BERRY, (0.75, 0.10, 0.20), SOFT),
+        (COBBLE1, (0.52, 0.50, 0.46), GROUND),
+        (COBBLE2, (0.42, 0.40, 0.38), GROUND),
+        (TARP_BLUE, (0.12, 0.36, 0.74), SOFT),
+    ];
+    for &(v, (r, g, b), h) in detail_mats {
+        p.set(v, srgb(r, g, b), h);
+    }
+    p.set_anchor(COBBLE1, true);
+    p.set_anchor(COBBLE2, true);
 }

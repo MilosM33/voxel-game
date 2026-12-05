@@ -456,7 +456,7 @@ fn render_sky_pixel(dir: vec3<f32>) -> vec3<f32> {
 
 // ---- pass 4: final pass (sky + HDR volumetric beams + tone map + dither) ----
 
-const HAZE_STEPS: i32 = 32;
+const HAZE_STEPS: i32 = 16;
 
 @fragment
 fn fs_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
