@@ -11,7 +11,9 @@ use crate::input::Input;
 use crate::mesher::{append_box, mesh_grid, Mesh, Vertex};
 use crate::model::{Transform, VoxelGrid};
 use crate::palette::Palette;
+use crate::collapse::find_detached;
 use crate::raycast::raycast_grid;
+use crate::rigid::RigidBody;
 use crate::world::{Voxel, World, EMPTY};
 
 /// Length of one game update in seconds (60 per second).
@@ -55,6 +57,23 @@ impl Default for Config {
     fn default() -> Self {
         Self { title: "Voxel game".into(), world_chunks: IVec3::new(4, 4, 4), debris_cap: 2000 }
     }
+}
+
+/// Largest connected part that can break loose; bigger ones stay where they are.
+const DETACH_LIMIT: usize = 60_000;
+/// Loose parts smaller than this just turn into debris.
+const MIN_CHUNK_CUBES: usize = 8;
+/// Most loose chunks simulated at once; beyond this the oldest is settled early.
+pub const MAX_LOOSE_CHUNKS: usize = 24;
+/// Seconds after which a chunk is settled wherever it is.
+const MAX_CHUNK_AGE: f32 = 12.0;
+/// Chunks that fall this far below the world are gone.
+const CHUNK_FLOOR: f32 = -64.0;
+
+/// A part of the world that has broken off and is tumbling.
+struct LooseChunk {
+    body: RigidBody,
+    model: ModelId,
 }
 
 /// Handle to a model added with [`Engine::add_model`].
@@ -106,6 +125,7 @@ pub struct Engine {
     /// Whether to draw a small cross at the centre of the screen.
     pub crosshair: bool,
     models: HashMap<u32, Model>,
+    chunks: Vec<LooseChunk>,
     next_model: u32,
     next_version: u64,
     pub(crate) full_remesh: bool,
@@ -125,6 +145,7 @@ impl Engine {
             gravity: -25.0,
             crosshair: true,
             models: HashMap::new(),
+            chunks: Vec::new(),
             next_model: 0,
             next_version: 0,
             full_remesh: false,
@@ -275,6 +296,70 @@ impl Engine {
             model.version = self.next_version;
         }
         removed
+    }
+
+    /// Call after removing cubes from the world, with what was removed. Structure next
+    /// to the hole that is no longer connected to the ground breaks off: small bits
+    /// become debris, larger parts become chunks that tumble and roll, and are written
+    /// back into the world once they come to rest.
+    pub fn settle(&mut self, removed: &[(IVec3, Voxel)]) {
+        const SIDES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+        let seeds: Vec<IVec3> = removed.iter().flat_map(|&(p, _)| SIDES.map(|s| p + s)).collect();
+        for part in find_detached(&self.world, &self.palette, &seeds, DETACH_LIMIT) {
+            let cubes: Vec<(IVec3, Voxel)> = part.iter().map(|&p| (p, self.world.get(p))).collect();
+            for &(p, _) in &cubes {
+                self.world.set(p, EMPTY);
+            }
+            if cubes.len() < MIN_CHUNK_CUBES {
+                let middle = cubes.iter().map(|&(p, _)| p.as_vec3() + 0.5).sum::<Vec3>() / cubes.len() as f32;
+                self.debris.burst(&cubes, middle - Vec3::Y, 3.0, &self.palette);
+                continue;
+            }
+            let (body, grid) = RigidBody::from_voxels(&cubes);
+            let model = self.add_model(&grid);
+            self.set_model_matrix(model, body.matrix());
+            self.chunks.push(LooseChunk { body, model });
+            if self.chunks.len() > MAX_LOOSE_CHUNKS {
+                let oldest = self.chunks.remove(0);
+                self.bake_chunk(oldest);
+            }
+        }
+    }
+
+    /// How many broken-off chunks are tumbling right now.
+    pub fn loose_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Advances debris and loose chunks. The game loop calls this after every update;
+    /// tests that run a game without a window call it themselves.
+    pub fn step_effects(&mut self, dt: f32) {
+        self.debris.update(&self.world, self.gravity, dt);
+        let mut i = 0;
+        while i < self.chunks.len() {
+            let chunk = &mut self.chunks[i];
+            chunk.body.step(&self.world, self.gravity, dt);
+            let (model, matrix) = (chunk.model, chunk.body.matrix());
+            let (resting, old, gone) =
+                (chunk.body.at_rest(), chunk.body.age > MAX_CHUNK_AGE, chunk.body.pos.y < CHUNK_FLOOR);
+            if gone {
+                let chunk = self.chunks.remove(i);
+                self.remove_model(chunk.model);
+            } else if resting || old {
+                let chunk = self.chunks.remove(i);
+                self.bake_chunk(chunk);
+            } else {
+                self.set_model_matrix(model, matrix);
+                i += 1;
+            }
+        }
+    }
+
+    /// Writes a chunk back into the world where it lies and stops simulating it.
+    fn bake_chunk(&mut self, chunk: LooseChunk) {
+        if let Some(model) = self.models.remove(&chunk.model.0) {
+            chunk.body.bake(&model.grid, &mut self.world);
+        }
     }
 
     pub(crate) fn has_model(&self, id: u32) -> bool {
@@ -533,5 +618,125 @@ mod tests {
         e.replace_world(w);
         assert!(e.full_remesh_requested());
         assert_eq!(e.world.get(IVec3::ZERO), 7);
+    }
+
+    const GROUND: Voxel = 1;
+    const WOOD: Voxel = 2;
+
+    /// Ground with a 4x4 wooden pillar on it, 20 high.
+    fn pillar_engine() -> Engine {
+        let mut e = Engine::new(&Config { world_chunks: IVec3::new(2, 2, 2), ..Config::default() });
+        e.crosshair = false;
+        e.gravity = -60.0;
+        e.palette.set_anchor(GROUND, true);
+        for z in 0..64 {
+            for x in 0..64 {
+                for y in 0..4 {
+                    e.world.set(IVec3::new(x, y, z), GROUND);
+                }
+            }
+        }
+        for y in 4..24 {
+            for z in 30..34 {
+                for x in 30..34 {
+                    e.world.set(IVec3::new(x, y, z), WOOD);
+                }
+            }
+        }
+        e
+    }
+
+    fn count(e: &Engine, voxel: Voxel) -> usize {
+        let s = e.world.size();
+        let mut n = 0;
+        for y in 0..s.y {
+            for z in 0..s.z {
+                for x in 0..s.x {
+                    n += (e.world.get(IVec3::new(x, y, z)) == voxel) as usize;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn cutting_a_pillars_base_turns_the_rest_into_one_loose_chunk() {
+        let mut e = pillar_engine();
+        let removed = e.world.carve_box(IVec3::new(30, 4, 30), IVec3::new(33, 5, 33), 1, &e.palette);
+        assert_eq!(removed.len(), 32);
+        e.settle(&removed);
+        assert_eq!(e.loose_chunks(), 1);
+        assert_eq!(count(&e, WOOD), 0);
+        assert_eq!(count(&e, GROUND), 64 * 64 * 4);
+        assert_eq!(e.models_for_draw().count(), 1);
+    }
+
+    #[test]
+    fn loose_chunks_end_up_back_in_the_world() {
+        let mut e = pillar_engine();
+        let removed = e.world.carve_box(IVec3::new(30, 4, 30), IVec3::new(33, 5, 33), 1, &e.palette);
+        e.settle(&removed);
+        for _ in 0..(15 * 60) {
+            e.step_effects(TICK);
+        }
+        assert_eq!(e.loose_chunks(), 0);
+        assert_eq!(e.models_for_draw().count(), 0);
+        let wood = count(&e, WOOD) as f32;
+        assert!((wood - 288.0).abs() < 288.0 * 0.15, "{wood} cubes of wood came back, 288 fell");
+    }
+
+    #[test]
+    fn crumbs_become_debris_instead_of_chunks() {
+        let mut e = pillar_engine();
+        // Leave only a 1x1x3 stub hanging at the top.
+        e.world.carve_box(IVec3::new(30, 4, 30), IVec3::new(33, 20, 33), 1, &e.palette);
+        e.world.carve_box(IVec3::new(31, 21, 30), IVec3::new(33, 23, 33), 1, &e.palette);
+        let removed = e.world.carve_box(IVec3::new(30, 21, 31), IVec3::new(30, 23, 33), 1, &e.palette);
+        e.settle(&removed);
+        assert_eq!(e.loose_chunks(), 0);
+        assert_eq!(count(&e, WOOD), 0);
+        assert_eq!(e.debris.len(), 3);
+    }
+
+    #[test]
+    fn a_chunk_that_falls_out_of_the_world_is_dropped() {
+        let mut e = pillar_engine();
+        // Remove the ground under the pillar all the way down, so it falls into the void... then
+        // drop it over the edge instead: move the pillar's cubes outside the ground.
+        for z in 0..64 {
+            for x in 0..64 {
+                for y in 0..4 {
+                    e.world.set(IVec3::new(x, y, z), EMPTY);
+                }
+            }
+        }
+        e.settle(&[(IVec3::new(30, 3, 30), GROUND)]);
+        assert_eq!(e.loose_chunks(), 1);
+        for _ in 0..(5 * 60) {
+            e.step_effects(TICK);
+        }
+        assert_eq!(e.loose_chunks(), 0);
+        assert_eq!(count(&e, WOOD), 0);
+    }
+
+    #[test]
+    fn too_many_chunks_at_once_are_baked_early_rather_than_piling_up() {
+        let mut e = pillar_engine();
+        for i in 0..40 {
+            let x = (i % 8) * 6 + 2;
+            let z = (i / 8) * 6 + 2;
+            let mut removed = Vec::new();
+            for y in 30..33 {
+                for dz in 0..2 {
+                    for dx in 0..2 {
+                        e.world.set(IVec3::new(x + dx, y, z + dz), WOOD);
+                    }
+                }
+            }
+            removed.push((IVec3::new(x, 29, z), WOOD));
+            e.settle(&removed);
+        }
+        assert!(e.loose_chunks() <= MAX_LOOSE_CHUNKS);
+        assert!(e.loose_chunks() > 0);
     }
 }

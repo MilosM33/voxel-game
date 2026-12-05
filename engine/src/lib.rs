@@ -1,5 +1,6 @@
 mod app;
 pub mod camera;
+pub mod collapse;
 pub mod debris;
 pub mod engine;
 pub mod input;
@@ -9,6 +10,7 @@ pub mod palette;
 pub mod physics;
 pub mod raycast;
 mod renderer;
+pub mod rigid;
 pub mod world;
 
 pub use glam::{IVec3, Mat4, Quat, Vec2, Vec3};
@@ -24,3 +26,5 @@ pub use camera::Camera;
 pub use engine::{ticks_for_frame, Config, Engine, Game, ModelHit, ModelId, TICK};
 pub use input::{Input, KeyCode, MouseButton};
 pub use renderer::{save_bmp, snapshot};
+pub use collapse::find_detached;
+pub use rigid::RigidBody;

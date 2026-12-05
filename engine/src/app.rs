@@ -141,9 +141,8 @@ impl<G: Game> App<G> {
         self.last_frame = now;
         for _ in 0..ticks_for_frame(&mut self.accumulator, frame_dt) {
             self.game.update(&mut self.engine, TICK);
-            let engine = &mut self.engine;
-            engine.debris.update(&engine.world, engine.gravity, TICK);
-            engine.input.end_update();
+            self.engine.step_effects(TICK);
+            self.engine.input.end_update();
         }
         if self.engine.quit {
             event_loop.exit();
