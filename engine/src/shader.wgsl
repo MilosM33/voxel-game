@@ -57,6 +57,8 @@ struct Palette {
     colors: array<vec4<f32>, 256>,
 };
 @group(2) @binding(1) var<uniform> palette: Palette;
+// One texel per 4³ cubes: 0 when that block is empty, so a ray jumps it in one step.
+@group(2) @binding(2) var brick_vol: texture_3d<u32>;
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
@@ -466,29 +468,63 @@ fn vs_proxy(in: ProxyIn) -> ProxyOut {
     return out;
 }
 
-fn entry_normal(dir: vec3<f32>) -> vec3<f32> {
-    let a = abs(dir);
-    if (a.x >= a.y && a.x >= a.z) { return vec3<f32>(-sign(dir.x), 0.0, 0.0); }
-    if (a.y >= a.z) { return vec3<f32>(0.0, -sign(dir.y), 0.0); }
-    return vec3<f32>(0.0, 0.0, -sign(dir.z));
+// The box face the ray actually entered. An oblique ray's longest axis is often a
+// different one, and using that axis lights and shadows the wrong side of the cube.
+fn box_face_normal(enter: vec3<f32>, origin: vec3<f32>) -> vec3<f32> {
+    let rel = enter - origin;
+    var best = rel.x;
+    var normal = vec3<f32>(-1.0, 0.0, 0.0);
+    if (rel.y < best) { best = rel.y; normal = vec3<f32>(0.0, -1.0, 0.0); }
+    if (rel.z < best) { best = rel.z; normal = vec3<f32>(0.0, 0.0, -1.0); }
+    let far = vec3<f32>(128.0) - rel;
+    if (far.x < best) { best = far.x; normal = vec3<f32>(1.0, 0.0, 0.0); }
+    if (far.y < best) { best = far.y; normal = vec3<f32>(0.0, 1.0, 0.0); }
+    if (far.z < best) { normal = vec3<f32>(0.0, 0.0, 1.0); }
+    return normal;
+}
+
+fn brick_empty(cell: vec3<i32>) -> bool {
+    let b = cell / 4;
+    return textureLoad(brick_vol, vec3<i32>(b.x, b.z, b.y), 0).r == 0u;
+}
+
+struct Skip {
+    t: f32,
+    normal: vec3<f32>,
+}
+
+// Step out through the far side of an axis-aligned block. `normal` is the face crossed.
+fn skip_box(enter: vec3<f32>, dir: vec3<f32>, base: vec3<f32>, size: f32) -> Skip {
+    var best = 1e20;
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
+    if (dir.x > 1e-6) {
+        let tt = (base.x + size - enter.x) / dir.x;
+        if (tt < best) { best = tt; normal = vec3<f32>(-1.0, 0.0, 0.0); }
+    } else if (dir.x < -1e-6) {
+        let tt = (base.x - enter.x) / dir.x;
+        if (tt < best) { best = tt; normal = vec3<f32>(1.0, 0.0, 0.0); }
+    }
+    if (dir.y > 1e-6) {
+        let tt = (base.y + size - enter.y) / dir.y;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, -1.0, 0.0); }
+    } else if (dir.y < -1e-6) {
+        let tt = (base.y - enter.y) / dir.y;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, 1.0, 0.0); }
+    }
+    if (dir.z > 1e-6) {
+        let tt = (base.z + size - enter.z) / dir.z;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, 0.0, -1.0); }
+    } else if (dir.z < -1e-6) {
+        let tt = (base.z - enter.z) / dir.z;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, 0.0, 1.0); }
+    }
+    return Skip(best + 0.02, normal);
 }
 
 fn chunk_occupied(mask0: u32, mask1: u32, chunk: vec3<i32>) -> bool {
     let bit = u32(chunk.x + 4 * chunk.z + 16 * chunk.y);
     let word = select(mask0, mask1, bit >= 32u);
     return ((word >> (bit & 31u)) & 1u) != 0u;
-}
-
-fn chunk_exit_t(enter: vec3<f32>, dir: vec3<f32>, origin_i: vec3<i32>, chunk: vec3<i32>) -> f32 {
-    let base = vec3<f32>(origin_i + chunk * 32);
-    var best = 1e20;
-    if (dir.x > 1e-6) { best = min(best, (base.x + 32.0 - enter.x) / dir.x); }
-    else if (dir.x < -1e-6) { best = min(best, (base.x - enter.x) / dir.x); }
-    if (dir.y > 1e-6) { best = min(best, (base.y + 32.0 - enter.y) / dir.y); }
-    else if (dir.y < -1e-6) { best = min(best, (base.y - enter.y) / dir.y); }
-    if (dir.z > 1e-6) { best = min(best, (base.z + 32.0 - enter.z) / dir.z); }
-    else if (dir.z < -1e-6) { best = min(best, (base.z - enter.z) / dir.z); }
-    return best;
 }
 
 struct March {
@@ -501,28 +537,36 @@ fn march_cluster(enter: vec3<f32>, dir: vec3<f32>, origin: vec3<f32>, mask0: u32
     let origin_i = vec3<i32>(floor(origin + vec3<f32>(0.5)));
     let end = origin_i + vec3<i32>(128);
     var t = 0.02;
-    var normal = entry_normal(dir);
+    var normal = box_face_normal(enter, origin);
     for (var hop = 0; hop < 64; hop++) {
         let pos = enter + dir * t;
         let cell0 = vec3<i32>(floor(pos));
         if (any(cell0 < origin_i) || any(cell0 >= end)) { break; }
         let chunk = (cell0 - origin_i) / 32;
         if (!chunk_occupied(mask0, mask1, chunk)) {
-            let next = chunk_exit_t(enter, dir, origin_i, chunk) + 0.05;
-            if (!(next > t)) { break; }
-            t = next;
+            let skipped = skip_box(enter, dir, vec3<f32>(origin_i + chunk * 32), 32.0);
+            if (!(skipped.t > t)) { break; }
+            t = skipped.t;
+            normal = skipped.normal;
             continue;
         }
         let chunk_min = origin_i + chunk * 32;
         let chunk_max = chunk_min + vec3<i32>(32);
-        // A straight line crosses at most 32+32+32 cells of one chunk.
+        // Empty 4³ blocks are one hop. A solid block is at most 4+4+4 cells.
         var stepped_out = false;
-        for (var step = 0; step < 100; step++) {
+        for (var step = 0; step < 96; step++) {
             let p = enter + dir * t;
             let cell = vec3<i32>(floor(p));
             if (any(cell < chunk_min) || any(cell >= chunk_max) || any(cell < origin_i) || any(cell >= end)) {
                 stepped_out = true;
                 break;
+            }
+            if (brick_empty(cell)) {
+                let skipped = skip_box(enter, dir, vec3<f32>((cell / 4) * 4), 4.0);
+                if (!(skipped.t > t)) { break; }
+                t = skipped.t;
+                normal = skipped.normal;
+                continue;
             }
             if (load_voxel(cell) != 0u) {
                 // The face we crossed into this cell. +Z sits on cell.z + 1, -Z on cell.z.
@@ -555,9 +599,10 @@ fn march_cluster(enter: vec3<f32>, dir: vec3<f32>, origin: vec3<f32>, mask0: u32
         // The walk already crossed into the next chunk. Jumping back to this
         // chunk's exit would stop the ray and leave a hole.
         if (stepped_out) { continue; }
-        let leave = chunk_exit_t(enter, dir, origin_i, chunk) + 0.05;
-        if (!(leave > t)) { break; }
-        t = leave;
+        let skipped = skip_box(enter, dir, vec3<f32>(chunk_min), 32.0);
+        if (!(skipped.t > t)) { break; }
+        t = skipped.t;
+        normal = skipped.normal;
     }
     return March(false, enter, normal);
 }
