@@ -2,9 +2,9 @@
 
 A small voxel engine in Rust for simple games where everything is built from small
 cubes and everything breaks: shoot a wall and a hole appears, drive through it and it
-comes apart, cut the legs off a tower and it falls over. Sun shadows and shafts of
-light through hazy air. Two demo games. Draws with `wgpu` (Metal on macOS, Vulkan or
-DirectX elsewhere).
+comes apart, cut the legs off a tower and it falls over. Physically-based sky, day/night
+cycle, sun and moon shadows, and HDR volumetric light shafts. Two demo games. Draws with
+`wgpu` (Metal on macOS, Vulkan or DirectX elsewhere).
 
 ## Run
 
@@ -33,6 +33,8 @@ breaks nothing. The window title counts the cubes wrecked.
 | Right button or G | Throw a grenade |
 | E | Climb into the tractor when next to it, or out |
 | R | Rebuild the yard |
+| `[` / `]` | Rewind / fast-forward time of day |
+| T | Pause or resume the day/night clock |
 
 ## Crystal Dig
 
@@ -49,6 +51,8 @@ rock needs a bomb, and you have ten. Progress is shown in the window title.
 | Hold left button | Dig what the crosshair points at |
 | Right button or E | Throw a bomb |
 | R | New island |
+| `[` / `]` | Rewind / fast-forward time of day |
+| T | Pause or resume the day/night clock |
 
 ## Layout
 
@@ -61,8 +65,9 @@ rock needs a bomb, and you have ten. Progress is shown in the window title.
   - `model.rs` — a movable object made of cubes (a vehicle, a person, a gun).
   - `collapse.rs` — finds parts no longer connected to the ground.
   - `rigid.rs` — broken-off parts as tumbling solid chunks.
-  - `engine.rs` — `Engine`, the `Game` trait, models, `settle`.
-  - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing (shadows, haze) and the window loop.
+  - `engine.rs` — `Engine`, the `Game` trait, models, `settle`, day/night clock.
+  - `sky.rs` — sun and moon paths, atmosphere transmittance, sky lighting and auto-exposure.
+  - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing (shadows, sky LUT, HDR beams, overlay) and the window loop.
 - `games/wreck_yard/`, `games/crystal_dig/` — the demo games.
 - `docs/superpowers/` — the design and the build plan.
 
@@ -115,9 +120,11 @@ The frames-per-second number in the top-left corner is on by default; set `engin
 - **Objects.** `engine.add_model(&grid)` places a `VoxelGrid` in the world; move it with
   `set_model_transform`, hit it with `raycast_models`, knock cubes off with
   `carve_model_sphere`.
-- **Light.** `engine.sun_dir` and `engine.ambient` set the sun and the shade. `engine.haze`
-  above zero makes the air visible, so sun through a gap shows as a beam; `engine.haze_range`
-  is how far from the eye the haze reaches.
+- **Light & sky.** `engine.set_time_of_day(hours)` moves `engine.sun_dir` and
+  `engine.moon_dir` (0..24; sunrise at 6, noon at 12, sunset at 18); setting
+  `engine.day_length` to real seconds per day runs the clock automatically.
+  `engine.clouds` (0..1), `engine.exposure`, `engine.ambient`, `engine.haze` and
+  `engine.haze_range` control clouds, brightness, sky fill and volumetric light shafts.
 
 Game rules can be tested without a window: build an `Engine` with `Engine::new`, call your
 `update`, and check the world. `voxel_engine::snapshot` renders a picture offscreen.

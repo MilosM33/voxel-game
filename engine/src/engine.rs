@@ -14,6 +14,7 @@ use crate::palette::Palette;
 use crate::collapse::find_detached;
 use crate::raycast::raycast_grid;
 use crate::rigid::RigidBody;
+use crate::sky::sun_and_moon_dirs;
 use crate::world::{Voxel, World, EMPTY};
 
 /// Length of one game update in seconds (60 per second).
@@ -181,16 +182,23 @@ pub struct Engine {
     pub camera: Camera,
     pub input: Input,
     pub debris: Debris,
-    /// Sky colour; distant terrain fades into it.
-    pub sky: [f32; 3],
     /// Downward pull applied to debris; games usually pass the same value to `step_body`.
     pub gravity: f32,
-    /// Direction towards the sun. Shadows fall the other way.
+    /// Direction towards the sun. Shadows, sky and light colour all follow this.
     pub sun_dir: Vec3,
-    /// Light that reaches surfaces even in shadow, 0..1.
+    /// Direction towards the moon. Takes over casting shadows and beams after sunset.
+    pub moon_dir: Vec3,
+    /// Time of day in hours, 0..24. Use [`Engine::set_time_of_day`] to update the sun and moon.
+    pub time_of_day: f32,
+    /// Real seconds for a full 24-hour day. 0 stops the clock.
+    pub day_length: f32,
+    /// Cloud cover in 0..1; 0 is a clear sky.
+    pub clouds: f32,
+    /// Brightness multiplier on top of automatic exposure.
+    pub exposure: f32,
+    /// Amount of sky fill light that reaches surfaces in shadow, 0..1.
     pub ambient: f32,
-    /// How hazy the air is: 0 is clear; around 0.005 gives visible shafts of light
-    /// where the sun shines through gaps.
+    /// How hazy the air is: 0 is clear; values above 0 produce sunlit beams through gaps.
     pub haze: f32,
     /// How far the haze reaches: it thins out with distance from the eye and is all
     /// but gone at four times this. A short range with thick haze gives strong beams
@@ -201,6 +209,8 @@ pub struct Engine {
     /// Whether to draw the frames-per-second number in the top-left corner of the screen.
     pub show_fps: bool,
     fps: f32,
+    /// Seconds elapsed in `step_effects`, used to drift clouds smoothly.
+    pub(crate) elapsed: f32,
     models: HashMap<u32, Model>,
     chunks: Vec<LooseChunk>,
     next_model: u32,
@@ -212,21 +222,28 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: &Config) -> Self {
+        let time_of_day = 10.0;
+        let (sun_dir, moon_dir) = sun_and_moon_dirs(time_of_day);
         Self {
             world: World::new(config.world_chunks),
             palette: Palette::new(),
             camera: Camera::default(),
             input: Input::default(),
             debris: Debris::new(config.debris_cap),
-            sky: [0.55, 0.75, 0.95],
             gravity: -25.0,
-            sun_dir: Vec3::new(0.45, 0.8, 0.3),
+            sun_dir,
+            moon_dir,
+            time_of_day,
+            day_length: 0.0,
+            clouds: 0.35,
+            exposure: 1.0,
             ambient: 0.4,
             haze: 0.0,
             haze_range: 200.0,
             crosshair: true,
             show_fps: true,
             fps: 0.0,
+            elapsed: 0.0,
             models: HashMap::new(),
             chunks: Vec::new(),
             next_model: 0,
@@ -235,6 +252,15 @@ impl Engine {
             pending_title: None,
             quit: false,
         }
+    }
+
+    /// Sets the clock to `hours` (wrapping into 0..24) and updates `sun_dir` and `moon_dir`.
+    pub fn set_time_of_day(&mut self, hours: f32) {
+        let h = if hours.is_finite() { hours.rem_euclid(24.0) } else { 0.0 };
+        self.time_of_day = h;
+        let (sun, moon) = sun_and_moon_dirs(h);
+        self.sun_dir = sun;
+        self.moon_dir = moon;
     }
 
     /// Adds a model built from `grid`, coloured with the palette as it is now.
@@ -418,9 +444,16 @@ impl Engine {
         self.chunks.len()
     }
 
-    /// Advances debris and loose chunks. The game loop calls this after every update;
-    /// tests that run a game without a window call it themselves.
+    /// Advances debris, loose chunks, cloud drift and the day/night clock.
+    /// The game loop calls this after every update; tests that run a game without a window
+    /// call it themselves.
     pub fn step_effects(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.elapsed += dt;
+            if self.day_length > 0.0 {
+                self.set_time_of_day(self.time_of_day + dt * 24.0 / self.day_length);
+            }
+        }
         self.debris.update(&self.world, self.gravity, dt);
         let mut i = 0;
         while i < self.chunks.len() {
@@ -498,14 +531,33 @@ impl Engine {
         self.fps = fps;
     }
 
-    /// The small things that change every frame, as one mesh in world coordinates:
-    /// debris, the crosshair and the FPS number. Terrain and models have meshes of
-    /// their own. `width` and `height` are the size of the picture in pixels.
-    pub fn dynamic_mesh(&self, width: u32, height: u32) -> Mesh {
+    /// Debris cubes that change every frame, drawn inside the lit HDR scene pass.
+    pub(crate) fn debris_mesh(&self) -> Mesh {
         let mut mesh = Mesh::default();
         for p in self.debris.particles() {
             append_box(&mut mesh, p.pos, self.debris.size, p.color);
         }
+        mesh
+    }
+
+    /// Screen-aligned HUD elements (crosshair and FPS counter), drawn after tone mapping
+    /// so they keep their authored colours at any hour.
+    pub(crate) fn overlay_mesh(&self, width: u32, height: u32) -> Mesh {
+        let mut mesh = Mesh::default();
+        if self.crosshair {
+            self.append_crosshair(&mut mesh);
+        }
+        if self.show_fps {
+            self.append_fps(&mut mesh, width, height);
+        }
+        mesh
+    }
+
+    /// The small things that change every frame, as one mesh in world coordinates:
+    /// debris, the crosshair and the FPS number. Terrain and models have meshes of
+    /// their own. `width` and `height` are the size of the picture in pixels.
+    pub fn dynamic_mesh(&self, width: u32, height: u32) -> Mesh {
+        let mut mesh = self.debris_mesh();
         if self.crosshair {
             self.append_crosshair(&mut mesh);
         }
@@ -953,5 +1005,55 @@ mod tests {
         }
         assert!(e.loose_chunks() <= MAX_LOOSE_CHUNKS);
         assert!(e.loose_chunks() > 0);
+    }
+
+    #[test]
+    fn set_time_of_day_places_sun_and_moon_and_wraps() {
+        let mut e = engine();
+        e.set_time_of_day(12.0);
+        assert_eq!(e.time_of_day, 12.0);
+        assert!(e.sun_dir.y > 0.85, "sun at noon: {}", e.sun_dir);
+        assert!(e.moon_dir.y < -0.5, "moon at noon: {}", e.moon_dir);
+
+        e.set_time_of_day(6.0);
+        assert!(e.sun_dir.y.abs() < 1e-5, "sun at 6:00: {}", e.sun_dir);
+
+        e.set_time_of_day(18.0);
+        assert!(e.sun_dir.y.abs() < 1e-5, "sun at 18:00: {}", e.sun_dir);
+
+        e.set_time_of_day(0.0);
+        assert!(e.sun_dir.y < -0.85, "sun at midnight: {}", e.sun_dir);
+        assert!(e.moon_dir.y > 0.65, "moon at midnight: {}", e.moon_dir);
+
+        e.set_time_of_day(26.5);
+        assert!((e.time_of_day - 2.5).abs() < 1e-5);
+        e.set_time_of_day(-1.0);
+        assert!((e.time_of_day - 23.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clock_advances_in_step_effects_only_when_day_length_is_positive() {
+        let mut e = engine();
+        e.set_time_of_day(10.0);
+        assert_eq!(e.day_length, 0.0);
+        for _ in 0..60 {
+            e.step_effects(TICK);
+        }
+        assert_eq!(e.time_of_day, 10.0);
+
+        e.day_length = 240.0; // 1 hour per 10 seconds
+        let sun_before = e.sun_dir;
+        for _ in 0..60 {
+            e.step_effects(TICK); // 1 second -> +0.1 hours
+        }
+        assert!((e.time_of_day - 10.1).abs() < 1e-4, "time {}", e.time_of_day);
+        assert!(e.sun_dir.distance(sun_before) > 1e-3);
+
+        // Wraps past 24:00 cleanly.
+        e.set_time_of_day(23.95);
+        for _ in 0..60 {
+            e.step_effects(TICK);
+        }
+        assert!((e.time_of_day - 0.05).abs() < 1e-4, "wrapped {}", e.time_of_day);
     }
 }

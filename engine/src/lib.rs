@@ -11,6 +11,7 @@ pub mod physics;
 pub mod raycast;
 mod renderer;
 pub mod rigid;
+pub mod sky;
 pub mod vehicle;
 pub mod world;
 

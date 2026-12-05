@@ -60,6 +60,10 @@ const RAM_DRAG: f32 = 0.008;
 const ENTER_REACH: f32 = 36.0;
 /// Below this the tractor has fallen out of the world and is put back.
 const LOST_BELOW: f32 = -30.0;
+/// Real seconds for a full 24-hour day (~10 minutes).
+const DAY_LENGTH: f32 = 600.0;
+/// Hours per second moved while `[` or `]` is held.
+const CLOCK_SPEED: f32 = 4.0;
 
 #[derive(Clone, Copy)]
 struct Parts {
@@ -492,12 +496,12 @@ impl Game for WreckYard {
         yard::setup_palette(&mut engine.palette);
         models::setup_palette(&mut engine.palette);
         yard::build(&mut engine.world);
-        engine.sky = [0.56, 0.74, 0.93];
         engine.gravity = GRAVITY;
-        engine.sun_dir = Vec3::new(0.5, 0.55, 0.35);
+        engine.set_time_of_day(16.25);
+        engine.day_length = DAY_LENGTH;
         engine.ambient = 0.42;
-        engine.haze = 0.016;
-        engine.haze_range = 30.0;
+        engine.haze = 0.0045;
+        engine.haze_range = 40.0;
         engine.debris.size = 0.8;
         engine.camera.far = 520.0;
         engine.camera.pitch = -0.12;
@@ -523,6 +527,14 @@ impl Game for WreckYard {
         }
         if engine.input.key_pressed(KeyCode::KeyR) {
             self.restart(engine);
+        }
+        if engine.input.key_pressed(KeyCode::KeyT) {
+            engine.day_length = if engine.day_length > 0.0 { 0.0 } else { DAY_LENGTH };
+        }
+        let scrub = engine.input.key_down(KeyCode::BracketRight) as i32 as f32
+            - engine.input.key_down(KeyCode::BracketLeft) as i32 as f32;
+        if scrub != 0.0 {
+            engine.set_time_of_day(engine.time_of_day + scrub * CLOCK_SPEED * dt);
         }
         if engine.input.key_pressed(KeyCode::KeyE) {
             self.toggle_tractor(engine);
