@@ -2,7 +2,7 @@
 //! darkened where neighbouring voxels crowd them (cheap ambient occlusion).
 
 use bytemuck::{Pod, Zeroable};
-use glam::IVec3;
+use glam::{IVec3, Mat4, Vec3};
 
 use crate::model::VoxelGrid;
 use crate::palette::Palette;
@@ -104,11 +104,39 @@ pub fn mesh_grid(grid: &VoxelGrid, palette: &Palette) -> Mesh {
     mesh_region(|p| grid.get(p), IVec3::ZERO, grid.size, palette)
 }
 
+/// Adds an axis-aligned cube with the given edge length, e.g. one piece of debris.
+pub fn append_box(mesh: &mut Mesh, centre: Vec3, edge: f32, color: [f32; 3]) {
+    let half = edge * 0.5;
+    for (normal, u, v) in FACES {
+        let (n, u, v) = (normal.as_vec3(), u.as_vec3(), v.as_vec3());
+        let first = mesh.vertices.len() as u32;
+        for (cu, cv) in CORNERS {
+            let corner = n + u * (cu * 2 - 1) as f32 + v * (cv * 2 - 1) as f32;
+            mesh.vertices.push(Vertex {
+                pos: (centre + corner * half).to_array(),
+                normal: n.to_array(),
+                color,
+            });
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+}
+
+/// Adds a copy of `src` moved by `matrix` (rotation, uniform scale and translation).
+pub fn append_transformed(dst: &mut Mesh, src: &Mesh, matrix: Mat4) {
+    let first = dst.vertices.len() as u32;
+    dst.vertices.extend(src.vertices.iter().map(|v| Vertex {
+        pos: matrix.transform_point3(Vec3::from(v.pos)).to_array(),
+        normal: matrix.transform_vector3(Vec3::from(v.normal)).normalize_or_zero().to_array(),
+        color: v.color,
+    }));
+    dst.indices.extend(src.indices.iter().map(|i| first + i));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::World;
-    use glam::Vec3;
 
     fn v(x: i32, y: i32, z: i32) -> IVec3 {
         IVec3::new(x, y, z)
@@ -191,5 +219,42 @@ mod tests {
         p.set(1, [255, 0, 0], 1);
         let m = mesh_grid(&grid_with(&[v(1, 1, 1)]), &p);
         assert!(m.vertices.iter().all(|vx| vx.color[0] > vx.color[1]));
+    }
+
+    #[test]
+    fn append_box_is_a_closed_outward_cube() {
+        let mut m = Mesh::default();
+        append_box(&mut m, Vec3::new(1.0, 2.0, 3.0), 0.5, [0.2, 0.4, 0.6]);
+        append_box(&mut m, Vec3::ZERO, 0.5, [1.0; 3]);
+        assert_eq!((m.vertices.len(), m.indices.len()), (48, 72));
+        assert!(m.indices[36..].iter().all(|&i| i >= 24));
+        for t in m.indices[..36].chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(m.vertices[t[i] as usize].pos));
+            let n = Vec3::from(m.vertices[t[0] as usize].normal);
+            assert!((b - a).cross(c - a).normalize().dot(n) > 0.99);
+            // faces point away from the centre
+            assert!((a - Vec3::new(1.0, 2.0, 3.0)).dot(n) > 0.0);
+        }
+        assert!(m.vertices[..24].iter().all(|v| (Vec3::from(v.pos) - Vec3::new(1.0, 2.0, 3.0)).abs().max_element() == 0.25));
+    }
+
+    #[test]
+    fn append_transformed_moves_positions_and_turns_normals() {
+        let src = mesh_grid(&grid_with(&[v(0, 0, 0)]), &Palette::new());
+        let mut dst = Mesh::default();
+        append_box(&mut dst, Vec3::ZERO, 1.0, [1.0; 3]);
+        let m = glam::Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0))
+            * glam::Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)
+            * glam::Mat4::from_scale(Vec3::splat(2.0));
+        append_transformed(&mut dst, &src, m);
+        assert_eq!(dst.vertices.len(), 48);
+        assert!(dst.indices[36..].iter().all(|&i| i >= 24));
+        for vx in &dst.vertices[24..] {
+            assert!(vx.pos[0] >= 10.0 - 1e-4 && vx.pos[0] <= 12.0 + 1e-4);
+            assert!((Vec3::from(vx.normal).length() - 1.0).abs() < 1e-4);
+        }
+        // the +X face now faces -Z (quarter turn to the left around Y)
+        let turned = dst.vertices[24..].iter().filter(|vx| Vec3::from(vx.normal).distance(Vec3::NEG_Z) < 1e-4).count();
+        assert_eq!(turned, 4);
     }
 }

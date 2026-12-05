@@ -1,0 +1,246 @@
+//! The window and main loop: feeds input to the engine, runs the game at a
+//! fixed 60 updates a second, and draws every frame.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::Vec2;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+use crate::engine::{ticks_for_frame, Config, Engine, Game, TICK};
+use crate::renderer::Renderer;
+
+/// Chunks re-meshed per frame while the game runs.
+const REMESH_PER_FRAME: usize = 4;
+
+/// Everything that exists only while there is a window.
+struct Screen {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    depth: wgpu::TextureView,
+    renderer: Renderer,
+}
+
+impl Screen {
+    fn new(event_loop: &ActiveEventLoop, title: &str) -> Result<Self, String> {
+        let attributes = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        let window = Arc::new(event_loop.create_window(attributes).map_err(|e| e.to_string())?);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(event_loop.owned_display_handle()),
+        ));
+        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no suitable graphics adapter: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+            .map_err(|e| e.to_string())?;
+
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or("the graphics adapter cannot draw to this window")?;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        surface.configure(&device, &config);
+
+        let renderer = Renderer::new(device, queue, config.format);
+        let depth = renderer.create_depth_view(config.width, config.height);
+        Ok(Self { window, surface, config, depth, renderer })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        // A minimised window reports zero size; keep the old surface until it comes back.
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(self.renderer.device(), &self.config);
+        self.depth = self.renderer.create_depth_view(width, height);
+    }
+
+    fn draw(&mut self, engine: &mut Engine) {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.renderer.remesh(&mut engine.world, &engine.palette, REMESH_PER_FRAME);
+
+        use wgpu::CurrentSurfaceTexture as Frame;
+        let (frame, reconfigure) = match self.surface.get_current_texture() {
+            Frame::Success(frame) => (frame, false),
+            Frame::Suboptimal(frame) => (frame, true),
+            // Not visible right now: skip the frame.
+            Frame::Timeout | Frame::Occluded | Frame::Validation => return,
+            // The surface no longer matches the window: rebuild it and try next frame.
+            Frame::Outdated | Frame::Lost => return self.resize(size.width, size.height),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let aspect = self.config.width as f32 / self.config.height as f32;
+        self.renderer.draw(engine, &view, &self.depth, aspect);
+        self.renderer.queue().present(frame);
+        if reconfigure {
+            self.resize(size.width, size.height);
+        }
+    }
+
+    fn capture_mouse(&self, capture: bool) -> bool {
+        if capture {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            self.window.set_cursor_visible(!grabbed);
+            grabbed
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            false
+        }
+    }
+}
+
+struct App<G: Game> {
+    game: G,
+    engine: Engine,
+    title: String,
+    screen: Option<Screen>,
+    last_frame: Instant,
+    accumulator: f32,
+    error: Option<String>,
+}
+
+impl<G: Game> App<G> {
+    fn set_captured(&mut self, capture: bool) {
+        if let Some(screen) = &self.screen {
+            let captured = screen.capture_mouse(capture);
+            self.engine.input.set_captured(captured);
+        }
+    }
+
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let frame_dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        for _ in 0..ticks_for_frame(&mut self.accumulator, frame_dt) {
+            self.game.update(&mut self.engine, TICK);
+            let engine = &mut self.engine;
+            engine.debris.update(&engine.world, engine.gravity, TICK);
+            engine.input.end_update();
+        }
+        if self.engine.quit {
+            event_loop.exit();
+            return;
+        }
+        if let Some(screen) = &mut self.screen {
+            if let Some(title) = self.engine.pending_title.take() {
+                screen.window.set_title(&title);
+            }
+            screen.draw(&mut self.engine);
+        }
+    }
+}
+
+impl<G: Game> ApplicationHandler for App<G> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.screen.is_some() {
+            return;
+        }
+        match Screen::new(event_loop, &self.title) {
+            Ok(mut screen) => {
+                // Mesh the whole starting world up front so it does not pop in.
+                screen.renderer.remesh(&mut self.engine.world, &self.engine.palette, usize::MAX);
+                self.last_frame = Instant::now();
+                self.screen = Some(screen);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(screen) = &mut self.screen {
+                    screen.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.set_captured(false);
+                self.engine.input.release_all();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    let down = event.state == ElementState::Pressed;
+                    if key == KeyCode::Escape && down {
+                        self.set_captured(false);
+                    }
+                    self.engine.input.on_key(key, down);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                if down && button == MouseButton::Left && !self.engine.input.captured() {
+                    // The first click only grabs the mouse; the game does not see it.
+                    self.set_captured(true);
+                } else if self.engine.input.captured() || !down {
+                    self.engine.input.on_mouse_button(button, down);
+                }
+            }
+            WindowEvent::RedrawRequested => self.frame(event_loop),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.engine.input.captured() {
+                self.engine.input.on_mouse_motion(Vec2::new(delta.0 as f32, delta.1 as f32));
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(screen) = &self.screen {
+            screen.window.request_redraw();
+        }
+    }
+}
+
+/// Opens a window and runs `game` until the window is closed or the game quits.
+pub fn run(config: Config, mut game: impl Game + 'static) {
+    let mut engine = Engine::new(&config);
+    game.init(&mut engine);
+    let mut app = App {
+        game,
+        engine,
+        title: config.title,
+        screen: None,
+        last_frame: Instant::now(),
+        accumulator: 0.0,
+        error: None,
+    };
+    let event_loop = EventLoop::new().expect("could not start the window system");
+    if let Err(error) = event_loop.run_app(&mut app) {
+        eprintln!("window system error: {error}");
+    }
+    if let Some(error) = app.error {
+        eprintln!("could not start: {error}");
+        std::process::exit(1);
+    }
+}
