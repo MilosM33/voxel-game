@@ -1,4 +1,4 @@
-//! Voxel storage in 16x16x16 chunks, with tracking of which chunks need redrawing.
+//! Voxel storage in 32x32x32 chunks, with tracking of which chunks need redrawing.
 
 use std::collections::VecDeque;
 
@@ -9,7 +9,8 @@ use crate::palette::Palette;
 pub type Voxel = u8;
 pub const EMPTY: Voxel = 0;
 /// Chunk edge length in voxels.
-pub const CHUNK: i32 = 16;
+pub const CHUNK: i32 = 1 << CHUNK_SHIFT;
+const CHUNK_SHIFT: i32 = 5;
 const CHUNK_VOLUME: usize = (CHUNK * CHUNK * CHUNK) as usize;
 
 pub struct World {
@@ -69,7 +70,7 @@ impl World {
         if !self.in_bounds(p) {
             return EMPTY;
         }
-        let ci = self.chunk_index(p >> 4).unwrap();
+        let ci = self.chunk_index(p >> CHUNK_SHIFT).unwrap();
         self.chunks[ci][Self::local_index(p)]
     }
 
@@ -82,7 +83,7 @@ impl World {
         if !self.in_bounds(p) {
             return false;
         }
-        let c = p >> 4;
+        let c = p >> CHUNK_SHIFT;
         let ci = self.chunk_index(c).unwrap();
         let li = Self::local_index(p);
         if self.chunks[ci][li] == v {
@@ -259,10 +260,10 @@ mod tests {
     #[test]
     fn get_outside_is_empty() {
         let w = World::new(v(2, 1, 1));
-        assert_eq!(w.size(), v(32, 16, 16));
+        assert_eq!(w.size(), v(64, 32, 32));
         assert_eq!(w.get(v(-1, 0, 0)), EMPTY);
-        assert_eq!(w.get(v(32, 0, 0)), EMPTY);
-        assert_eq!(w.get(v(0, 16, 0)), EMPTY);
+        assert_eq!(w.get(v(64, 0, 0)), EMPTY);
+        assert_eq!(w.get(v(0, 32, 0)), EMPTY);
     }
 
     #[test]
@@ -297,9 +298,9 @@ mod tests {
     #[test]
     fn set_on_border_marks_neighbour() {
         let mut w = drained(v(2, 1, 1));
-        w.set(v(15, 5, 5), 1);
+        w.set(v(31, 5, 5), 1);
         assert_eq!(dirty_set(&mut w), vec![v(0, 0, 0), v(1, 0, 0)]);
-        w.set(v(16, 5, 5), 1);
+        w.set(v(32, 5, 5), 1);
         assert_eq!(dirty_set(&mut w), vec![v(0, 0, 0), v(1, 0, 0)]);
     }
 
@@ -346,7 +347,7 @@ mod tests {
 
     #[test]
     fn carve_sphere_removes_and_reports() {
-        let mut w = filled(v(2, 2, 2), 1);
+        let mut w = filled(v(1, 1, 1), 1);
         let removed = w.carve_sphere(Vec3::splat(16.0), 3.0, 1, &Palette::new());
         assert!(!removed.is_empty());
         assert_eq!(removed.len(), count(&w, EMPTY));
@@ -381,7 +382,7 @@ mod tests {
     #[test]
     fn carve_across_border_dirties_all_touched_chunks() {
         let mut w = filled(v(2, 1, 1), 1);
-        w.carve_sphere(Vec3::new(16.0, 8.0, 8.0), 2.0, 1, &Palette::new());
+        w.carve_sphere(Vec3::new(32.0, 8.0, 8.0), 2.0, 1, &Palette::new());
         assert_eq!(dirty_set(&mut w), vec![v(0, 0, 0), v(1, 0, 0)]);
     }
 

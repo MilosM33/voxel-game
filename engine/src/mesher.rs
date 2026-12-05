@@ -1,4 +1,4 @@
-//! Turns voxels into triangles: one quad per visible face, with the corners
+//! Turns voxels into triangles: visible faces, merged into rectangles where possible, with the corners
 //! darkened where neighbouring voxels crowd them (cheap ambient occlusion).
 
 use bytemuck::{Pod, Zeroable};
@@ -38,31 +38,58 @@ const BRIGHTNESS: [f32; 4] = [1.0, 0.8, 0.65, 0.5];
 /// Meshes the box `[min, min + size)`. `sample` is also asked about voxels
 /// just outside the box, to hide faces and shade corners at its edges.
 /// Vertex positions are relative to `min`.
+///
+/// Neighbouring faces of the same voxel type are merged into larger rectangles
+/// wherever their corner darkening is even, so big flat areas cost few triangles.
 pub fn mesh_region(
     sample: impl Fn(IVec3) -> Voxel,
     min: IVec3,
     size: IVec3,
     palette: &Palette,
 ) -> Mesh {
+    // Copy the box plus a one-voxel border once; everything below reads this copy.
+    let pad = size + 2;
+    let index = |p: IVec3| ((p.x + 1) + pad.x * ((p.z + 1) + pad.z * (p.y + 1))) as usize;
+    let mut voxels = vec![EMPTY; (pad.x * pad.y * pad.z) as usize];
+    let mut any = false;
+    for y in -1..=size.y {
+        for z in -1..=size.z {
+            for x in -1..=size.x {
+                let p = IVec3::new(x, y, z);
+                let v = sample(min + p);
+                voxels[index(p)] = v;
+                any |= v != EMPTY;
+            }
+        }
+    }
     let mut mesh = Mesh::default();
-    let solid = |p: IVec3| sample(p) != EMPTY;
-    for y in 0..size.y {
-        for z in 0..size.z {
-            for x in 0..size.x {
-                let local = IVec3::new(x, y, z);
-                let p = min + local;
-                let voxel = sample(p);
-                if voxel == EMPTY {
-                    continue;
-                }
-                let color = palette.color(voxel);
-                for (normal, u, v) in FACES {
+    if !any {
+        return mesh;
+    }
+    let at = |p: IVec3| voxels[index(p)];
+    let solid = |p: IVec3| voxels[index(p)] != EMPTY;
+
+    for (normal, u, v) in FACES {
+        // Which coordinate each direction runs along.
+        let axis = |d: IVec3| d.abs().to_array().iter().position(|&c| c == 1).unwrap();
+        let (na, ua, va) = (axis(normal), axis(u), axis(v));
+        let (nu, nv) = (size[ua], size[va]);
+        // Per layer: the mergeable faces, as (voxel, darkening level); None = nothing to merge.
+        let mut mask: Vec<Option<(Voxel, usize)>> = vec![None; (nu * nv) as usize];
+        for layer in 0..size[na] {
+            for iv in 0..nv {
+                for iu in 0..nu {
+                    let mut p = IVec3::ZERO;
+                    p[na] = layer;
+                    p[ua] = iu;
+                    p[va] = iv;
+                    let cell = &mut mask[(iu + nu * iv) as usize];
+                    *cell = None;
+                    let voxel = at(p);
                     let outside = p + normal;
-                    if solid(outside) {
+                    if voxel == EMPTY || solid(outside) {
                         continue;
                     }
-                    let base = local + normal.max(IVec3::ZERO);
-                    let first = mesh.vertices.len() as u32;
                     let mut levels = [0usize; 4];
                     for (i, (cu, cv)) in CORNERS.into_iter().enumerate() {
                         let du = if cu == 1 { u } else { -u };
@@ -73,25 +100,80 @@ pub fn mesh_region(
                         } else {
                             s1 as usize + s2 as usize + solid(outside + du + dv) as usize
                         };
-                        let b = BRIGHTNESS[levels[i]];
-                        mesh.vertices.push(Vertex {
-                            pos: (base + u * cu + v * cv).as_vec3().to_array(),
-                            normal: normal.as_vec3().to_array(),
-                            color: color.map(|c| c * b),
-                        });
                     }
-                    // Split the quad along the diagonal that keeps shading symmetric.
-                    let order: [u32; 6] = if levels[0] + levels[2] > levels[1] + levels[3] {
-                        [1, 2, 3, 1, 3, 0]
+                    if levels.iter().all(|&l| l == levels[0]) {
+                        *cell = Some((voxel, levels[0]));
                     } else {
-                        [0, 1, 2, 0, 2, 3]
+                        // Unevenly shaded faces keep their own quad so the shading stays exact.
+                        push_quad(&mut mesh, p, IVec3::ONE, (normal, u, v), palette.color(voxel), levels);
+                    }
+                }
+            }
+            // Grow each remaining face into the widest, then tallest, rectangle of equals.
+            for iv in 0..nv {
+                let mut iu = 0;
+                while iu < nu {
+                    let Some(key) = mask[(iu + nu * iv) as usize] else {
+                        iu += 1;
+                        continue;
                     };
-                    mesh.indices.extend(order.map(|i| first + i));
+                    let mut w = 1;
+                    while iu + w < nu && mask[(iu + w + nu * iv) as usize] == Some(key) {
+                        w += 1;
+                    }
+                    let mut h = 1;
+                    while iv + h < nv
+                        && (0..w).all(|k| mask[(iu + k + nu * (iv + h)) as usize] == Some(key))
+                    {
+                        h += 1;
+                    }
+                    for dv in 0..h {
+                        for du in 0..w {
+                            mask[(iu + du + nu * (iv + dv)) as usize] = None;
+                        }
+                    }
+                    let mut p = IVec3::ZERO;
+                    p[na] = layer;
+                    p[ua] = iu;
+                    p[va] = iv;
+                    let mut extent = IVec3::ONE;
+                    extent[ua] = w;
+                    extent[va] = h;
+                    push_quad(&mut mesh, p, extent, (normal, u, v), palette.color(key.0), [key.1; 4]);
+                    iu += w;
                 }
             }
         }
     }
     mesh
+}
+
+/// Adds one rectangle: the `normal` side of the voxels from `p` spanning `extent`.
+fn push_quad(
+    mesh: &mut Mesh,
+    p: IVec3,
+    extent: IVec3,
+    (normal, u, v): (IVec3, IVec3, IVec3),
+    color: [f32; 3],
+    levels: [usize; 4],
+) {
+    let base = p + normal.max(IVec3::ZERO);
+    let first = mesh.vertices.len() as u32;
+    for (i, (cu, cv)) in CORNERS.into_iter().enumerate() {
+        let b = BRIGHTNESS[levels[i]];
+        mesh.vertices.push(Vertex {
+            pos: (base + u * extent * cu + v * extent * cv).as_vec3().to_array(),
+            normal: normal.as_vec3().to_array(),
+            color: color.map(|c| c * b),
+        });
+    }
+    // Split along the diagonal that keeps shading symmetric.
+    let order: [u32; 6] = if levels[0] + levels[2] > levels[1] + levels[3] {
+        [1, 2, 3, 1, 3, 0]
+    } else {
+        [0, 1, 2, 0, 2, 3]
+    };
+    mesh.indices.extend(order.map(|i| first + i));
 }
 
 /// Meshes one world chunk. Positions are relative to the chunk's corner.
@@ -166,14 +248,85 @@ mod tests {
     #[test]
     fn adjacent_voxels_hide_shared_face() {
         let m = mesh_grid(&grid_with(&[v(1, 1, 1), v(2, 1, 1)]), &Palette::new());
-        assert_eq!(m.vertices.len(), 40);
+        assert_eq!(area(&m), 10.0);
+    }
+
+    /// Total surface area of a mesh.
+    fn area(m: &Mesh) -> f32 {
+        m.indices
+            .chunks(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(m.vertices[t[i] as usize].pos));
+                (b - a).cross(c - a).length() * 0.5
+            })
+            .sum()
+    }
+
+    fn slab(colour_of: impl Fn(i32) -> Voxel) -> VoxelGrid {
+        let mut g = VoxelGrid::new(v(8, 1, 8));
+        for z in 0..8 {
+            for x in 0..8 {
+                g.set(v(x, 0, z), colour_of(x));
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn flat_same_coloured_faces_merge_into_one_quad() {
+        let m = mesh_grid(&slab(|_| 1), &Palette::new());
+        // top, bottom and four sides: six rectangles
+        assert_eq!(m.vertices.len(), 6 * 4);
+        assert_eq!(area(&m), 64.0 * 2.0 + 8.0 * 4.0);
+    }
+
+    #[test]
+    fn different_colours_do_not_merge() {
+        let m = mesh_grid(&slab(|x| if x < 4 { 1 } else { 2 }), &Palette::new());
+        let top = m.vertices.iter().filter(|vx| vx.normal == [0.0, 1.0, 0.0]).count();
+        assert_eq!(top, 2 * 4);
+        assert_eq!(area(&m), 64.0 * 2.0 + 8.0 * 4.0);
+    }
+
+    #[test]
+    fn merging_keeps_every_face_covered_on_a_bumpy_shape() {
+        // a staircase: plenty of darkened corners next to plain faces
+        let mut g = VoxelGrid::new(v(6, 6, 6));
+        let mut faces = 0.0;
+        for x in 0..6 {
+            for y in 0..=x {
+                for z in 0..6 {
+                    g.set(v(x, y, z), 1);
+                }
+            }
+        }
+        for x in 0..6 {
+            for y in 0..6 {
+                for z in 0..6 {
+                    let p = v(x, y, z);
+                    if g.get(p) != EMPTY {
+                        for n in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                            faces += (g.get(p + n) == EMPTY) as i32 as f32;
+                        }
+                    }
+                }
+            }
+        }
+        let m = mesh_grid(&g, &Palette::new());
+        assert_eq!(area(&m), faces);
+        assert!((m.vertices.len() as f32) < faces * 4.0, "nothing was merged");
+        for t in m.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(m.vertices[t[i] as usize].pos));
+            let n = Vec3::from(m.vertices[t[0] as usize].normal);
+            assert!((b - a).cross(c - a).normalize().dot(n) > 0.99);
+        }
     }
 
     #[test]
     fn chunk_border_face_hidden_by_neighbour_chunk() {
         let mut w = World::new(v(2, 1, 1));
-        w.set(v(15, 0, 0), 1);
-        w.set(v(16, 0, 0), 1);
+        w.set(v(31, 0, 0), 1);
+        w.set(v(32, 0, 0), 1);
         let m = mesh_chunk(&w, v(0, 0, 0), &Palette::new());
         assert_eq!(m.vertices.len(), 5 * 4);
         // second chunk's mesh is positioned relative to its own corner

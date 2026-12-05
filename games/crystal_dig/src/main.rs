@@ -77,7 +77,7 @@ struct CrystalDig {
 fn config() -> Config {
     Config {
         title: "Crystal Dig — click to grab the mouse".into(),
-        world_chunks: IVec3::new(6, 4, 6),
+        world_chunks: IVec3::new(3, 2, 3),
         debris_cap: 3000,
     }
 }

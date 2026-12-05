@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use glam::IVec3;
 
 use crate::camera::Camera;
-use crate::debris::{Debris, DEBRIS_SIZE};
+use crate::debris::Debris;
 use crate::input::Input;
 use crate::mesher::{append_box, append_transformed, mesh_grid, Mesh, Vertex};
 use crate::model::{Transform, VoxelGrid};
@@ -167,7 +167,7 @@ impl Engine {
             append_transformed(&mut mesh, &model.mesh, model.transform.matrix(model.size));
         }
         for p in self.debris.particles() {
-            append_box(&mut mesh, p.pos, DEBRIS_SIZE, p.color);
+            append_box(&mut mesh, p.pos, self.debris.size, p.color);
         }
         if self.crosshair {
             self.append_crosshair(&mut mesh);

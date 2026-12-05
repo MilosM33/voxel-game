@@ -6,7 +6,7 @@ use glam::{IVec3, Vec3};
 use crate::palette::Palette;
 use crate::world::{Voxel, World};
 
-/// Edge length of one debris cube.
+/// Default edge length of one debris cube.
 pub const DEBRIS_SIZE: f32 = 0.25;
 /// Seconds a piece of debris lives.
 pub const DEBRIS_LIFE: f32 = 1.5;
@@ -22,6 +22,8 @@ pub struct Particle {
 }
 
 pub struct Debris {
+    /// Edge length of the cubes when drawn.
+    pub size: f32,
     cap: usize,
     particles: Vec<Particle>,
 }
@@ -43,7 +45,7 @@ fn hash01(p: IVec3, salt: u32) -> f32 {
 impl Debris {
     /// `cap` is the most particles alive at once; the oldest are dropped first.
     pub fn new(cap: usize) -> Self {
-        Self { cap, particles: Vec::new() }
+        Self { size: DEBRIS_SIZE, cap, particles: Vec::new() }
     }
 
     fn make_room(&mut self, incoming: usize) {
@@ -52,11 +54,16 @@ impl Debris {
     }
 
     pub fn spawn(&mut self, pos: Vec3, vel: Vec3, color: [f32; 3]) {
+        self.spawn_timed(pos, vel, color, DEBRIS_LIFE);
+    }
+
+    /// Like `spawn`, with its own lifetime in seconds (sparks, tracers, dust).
+    pub fn spawn_timed(&mut self, pos: Vec3, vel: Vec3, color: [f32; 3], life: f32) {
         if self.cap == 0 {
             return;
         }
         self.make_room(1);
-        self.particles.push(Particle { pos, vel, color, life: DEBRIS_LIFE });
+        self.particles.push(Particle { pos, vel, color, life });
     }
 
     /// Throws one piece per removed voxel away from `origin`, in the voxel's colour.
@@ -149,6 +156,18 @@ mod tests {
             d.update(&w, 0.0, 1.0 / 60.0);
         }
         assert_eq!(d.len(), 0);
+    }
+
+    #[test]
+    fn timed_particles_live_as_long_as_asked() {
+        let w = World::new(IVec3::new(1, 1, 1));
+        let mut d = Debris::new(10);
+        d.spawn_timed(Vec3::splat(8.0), Vec3::ZERO, [1.0; 3], 0.05);
+        d.update(&w, 0.0, 0.04);
+        assert_eq!(d.len(), 1);
+        d.update(&w, 0.0, 0.04);
+        assert_eq!(d.len(), 0);
+        assert_eq!(d.size, 0.25);
     }
 
     #[test]

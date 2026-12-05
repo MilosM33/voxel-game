@@ -9,12 +9,13 @@ pub const UNBREAKABLE: u8 = 255;
 pub struct Palette {
     colors: [[u8; 3]; 256],
     hardness: [u8; 256],
+    anchor: [bool; 256],
 }
 
 impl Palette {
     /// Every entry starts mid-grey with hardness 1.
     pub fn new() -> Self {
-        Self { colors: [[128; 3]; 256], hardness: [1; 256] }
+        Self { colors: [[128; 3]; 256], hardness: [1; 256], anchor: [false; 256] }
     }
 
     pub fn set(&mut self, v: Voxel, rgb: [u8; 3], hardness: u8) {
@@ -29,6 +30,16 @@ impl Palette {
 
     pub fn hardness(&self, v: Voxel) -> u8 {
         self.hardness[v as usize]
+    }
+
+    /// Marks a voxel type as ground: structures touching it are held up,
+    /// and it never falls itself.
+    pub fn set_anchor(&mut self, v: Voxel, anchor: bool) {
+        self.anchor[v as usize] = anchor;
+    }
+
+    pub fn is_anchor(&self, v: Voxel) -> bool {
+        self.anchor[v as usize]
     }
 
     /// Whether something with the given power can break this voxel.
@@ -55,5 +66,13 @@ mod tests {
         p.set(7, [255, 0, 0], 3);
         assert_eq!(p.color(7), [1.0, 0.0, 0.0]);
         assert_eq!(p.hardness(7), 3);
+    }
+
+    #[test]
+    fn anchors_are_off_until_set() {
+        let mut p = Palette::new();
+        assert!(!p.is_anchor(3));
+        p.set_anchor(3, true);
+        assert!(p.is_anchor(3) && !p.is_anchor(4));
     }
 }

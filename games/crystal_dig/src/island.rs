@@ -171,7 +171,7 @@ mod tests {
         [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
 
     fn island(seed: u32) -> (World, Vec3) {
-        let mut w = World::new(IVec3::new(6, 4, 6));
+        let mut w = World::new(IVec3::new(3, 2, 3));
         let spawn = generate(&mut w, seed);
         (w, spawn)
     }
