@@ -54,26 +54,65 @@ fn fill(g: &mut VoxelGrid, x: std::ops::RangeInclusive<i32>, y: std::ops::RangeI
     }
 }
 
-/// A wheel standing in the YZ plane: black tyre, yellow hub.
+/// A wheel standing in the YZ plane: black tyre with tread lugs, yellow hub with
+/// grey spokes, so it can be seen turning.
 fn wheel(g: &mut VoxelGrid, x: std::ops::RangeInclusive<i32>, centre_y: i32, centre_z: i32, radius: i32) {
     for y in (centre_y - radius)..=(centre_y + radius) {
         for z in (centre_z - radius)..=(centre_z + radius) {
             let (dy, dz) = ((y - centre_y) as f32, (z - centre_z) as f32);
             let r = (dy * dy + dz * dz).sqrt();
-            if r <= radius as f32 + 0.3 {
-                let v = if r > radius as f32 - 3.0 { TYRE } else { HUB };
-                for xx in x.clone() {
-                    g.set(IVec3::new(xx, y, z), v);
-                }
+            if r > radius as f32 + 0.3 {
+                continue;
+            }
+            // Eight slices around the axle; every other one carries a tread lug.
+            let slice = ((dy.atan2(dz) / std::f32::consts::TAU + 1.0) * 8.0) as i32 % 2;
+            let rim = r > radius as f32 - 0.8;
+            if rim && slice == 1 {
+                continue;
+            }
+            let v = if r > radius as f32 - 3.0 {
+                TYRE
+            } else if dy.abs() < 1.0 || dz.abs() < 1.0 {
+                METAL
+            } else {
+                HUB
+            };
+            for xx in x.clone() {
+                g.set(IVec3::new(xx, y, z), v);
             }
         }
     }
 }
 
+/// One of the two big back wheels, on its own so that it can turn. The axle runs along X
+/// through the middle of the grid.
+pub fn rear_wheel() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(6, 19, 19));
+    wheel(&mut g, 0..=5, 9, 9, 9);
+    g
+}
+
+/// One of the two small front wheels.
+pub fn front_wheel() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(4, 11, 11));
+    wheel(&mut g, 0..=3, 5, 5, 5);
+    g
+}
+
+/// Where the wheels sit, measured from the middle of the tractor's underside:
+/// (centre of the wheel, is it a big back wheel).
+pub const WHEELS: [(voxel_engine::Vec3, bool); 4] = [
+    (voxel_engine::Vec3::new(-8.0, 5.5, -14.5), false),
+    (voxel_engine::Vec3::new(8.0, 5.5, -14.5), false),
+    (voxel_engine::Vec3::new(-10.0, 9.5, 11.5), true),
+    (voxel_engine::Vec3::new(10.0, 9.5, 11.5), true),
+];
+
 /// Tractor size in cubes: 26 wide, 30 tall, 46 long. It faces -Z.
 pub const TRACTOR_SIZE: IVec3 = IVec3::new(26, 30, 46);
 
-pub fn tractor() -> VoxelGrid {
+/// The tractor without its wheels, which are separate models that roll and steer.
+pub fn tractor_body() -> VoxelGrid {
     let mut g = VoxelGrid::new(TRACTOR_SIZE);
     // Frame and engine cover.
     fill(&mut g, 7..=18, 6..=11, 2..=43, BODY_DARK);
@@ -96,11 +135,7 @@ pub fn tractor() -> VoxelGrid {
     // Mudguards over the big wheels.
     fill(&mut g, 0..=5, 19..=20, 25..=44, BODY);
     fill(&mut g, 20..=25, 19..=20, 25..=44, BODY);
-    // Big wheels at the back, small ones at the front.
-    wheel(&mut g, 0..=5, 9, 34, 9);
-    wheel(&mut g, 20..=25, 9, 34, 9);
-    wheel(&mut g, 3..=6, 5, 8, 5);
-    wheel(&mut g, 19..=22, 5, 8, 5);
+    fill(&mut g, 6..=19, 8..=10, 33..=35, METAL); // back axle
     fill(&mut g, 6..=19, 4..=6, 7..=9, METAL); // front axle
     g
 }
@@ -147,17 +182,27 @@ mod tests {
 
     #[test]
     fn models_are_built_from_many_cubes() {
-        assert!(tractor().solid_count() > 4_000, "{}", tractor().solid_count());
+        let tractor = tractor_body().solid_count() + 2 * rear_wheel().solid_count() + 2 * front_wheel().solid_count();
+        assert!(tractor > 4_000, "{tractor}");
         assert!(person().solid_count() > 200);
         assert!(gun().solid_count() > 30);
     }
 
     #[test]
-    fn tractor_wheels_reach_the_ground_and_the_cab_is_hollow() {
-        let t = tractor();
-        assert_ne!(t.get(IVec3::new(2, 0, 34)), 0, "rear wheel");
-        assert_ne!(t.get(IVec3::new(4, 0, 8)), 0, "front wheel");
+    fn the_cab_is_hollow_and_the_wheels_are_separate() {
+        let t = tractor_body();
         assert_eq!(t.get(IVec3::new(12, 22, 30)), 0, "cab interior");
         assert_eq!(t.get(IVec3::new(6, 22, 30)), GLASS);
+        assert_eq!(t.get(IVec3::new(2, 0, 34)), 0, "no wheel baked into the body");
+        // Wheels are round, touch the bottom of their grid, and are not the same all
+        // the way round, so turning shows.
+        for w in [rear_wheel(), front_wheel()] {
+            let (mid, top) = (w.size.z / 2, w.size.y - 1);
+            assert_ne!(w.get(IVec3::new(0, 0, mid)), 0);
+            assert_eq!(w.get(IVec3::new(0, 0, 0)), 0, "corner of a round wheel");
+            assert_eq!(w.get(IVec3::new(0, mid, mid)), METAL);
+            assert_eq!(w.get(IVec3::new(0, mid + 1, mid + 1)), HUB);
+            assert_ne!(w.get(IVec3::new(0, top, mid)), w.get(IVec3::new(0, top - 1, mid + 4)), "tread");
+        }
     }
 }

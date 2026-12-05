@@ -9,8 +9,8 @@ mod models;
 mod yard;
 
 use voxel_engine::{
-    overlaps_solid, raycast, step_body, Body, Config, Engine, Game, IVec3, KeyCode, Mat4, ModelId, MouseButton,
-    Transform, Vec3, World,
+    overlaps_solid, raycast, step_body, Body, Config, Controls, Engine, Game, KeyCode, Mat4, ModelId,
+    MouseButton, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
 };
 
 const GRAVITY: f32 = -90.0;
@@ -35,32 +35,29 @@ const GRENADE_THROW: f32 = 85.0;
 
 /// Half the tractor's size: 26 wide, 30 tall, 46 long.
 const TRACTOR_HALF: Vec3 = Vec3::new(13.0, 15.0, 23.0);
-/// The tractor rolls over anything lower than this instead of hitting it.
-const TRACTOR_CLEARANCE: f32 = 3.0;
+/// Height of the vehicle's rigid-body origin (centre of the hull box) above the ground
+/// when standing on its wheels: the hull spans y = 6..30 of the model (frame bottom to cab roof).
+const BODY_ORIGIN_Y: f32 = 18.0;
+const TRACTOR_HULL_HALF: Vec3 = Vec3::new(9.0, 12.0, 22.0);
+const TRACTOR_MASS: f32 = 400.0;
+const FRONT_WHEEL_RADIUS: f32 = 5.5;
+const FRONT_WHEEL_WIDTH: f32 = 4.0;
+const REAR_WHEEL_RADIUS: f32 = 9.5;
+const REAR_WHEEL_WIDTH: f32 = 6.0;
+const WHEEL_REST: f32 = 4.0;
+const WHEEL_TRAVEL: f32 = 3.0;
 /// Enough for wood and brick, and for earth: a tractor that has sunk into a grenade
 /// crater ploughs its way back out.
 const TRACTOR_POWER: u8 = 3;
-/// How fast the tractor rises onto higher ground.
-const TRACTOR_CLIMB: f32 = 20.0;
 /// Slower than this the tractor just bumps into things.
 const RAM_SPEED: f32 = 8.0;
 const TRACTOR_TOP_SPEED: f32 = 48.0;
 const TRACTOR_REVERSE_SPEED: f32 = 22.0;
 const TRACTOR_PUSH: f32 = 40.0;
-const TRACTOR_TURN: f32 = 1.5;
+const TRACTOR_MAX_STEER: f32 = 0.5;
 /// Speed lost per cube knocked out.
 const RAM_DRAG: f32 = 0.008;
 const ENTER_REACH: f32 = 36.0;
-/// Where the wheels touch the ground, as (forward, right) of the tractor's middle:
-/// front right, front left, rear right, rear left.
-const WHEELS: [(f32, f32); 4] = [(15.0, 9.0), (15.0, -9.0), (-11.0, 10.0), (-11.0, -10.0)];
-/// Front axle to rear axle, and left wheels to right wheels.
-const WHEELBASE: f32 = 26.0;
-const TRACK: f32 = 19.0;
-/// The steepest the tractor leans, about 35 degrees.
-const TRACTOR_MAX_TILT: f32 = 0.61;
-/// A wheel hanging over a pit counts as no deeper than this below the highest wheel.
-const WHEEL_DROP: f32 = 30.0;
 /// Below this the tractor has fallen out of the world and is put back.
 const LOST_BELOW: f32 = -30.0;
 
@@ -69,6 +66,7 @@ struct Parts {
     person: ModelId,
     gun: ModelId,
     tractor: ModelId,
+    wheels: [ModelId; 4],
 }
 
 struct Grenade {
@@ -77,62 +75,45 @@ struct Grenade {
     fuse: f32,
 }
 
-struct Tractor {
-    /// Where the middle of its underside is.
-    pos: Vec3,
-    /// Same sense as the camera's: 0 faces -Z, positive turns left.
-    yaw: f32,
-    /// Nose up is positive.
-    pitch: f32,
-    /// Right side up (leaning left) is positive.
-    roll: f32,
-    speed: f32,
-    /// How high each wheel's footing is above `pos`. The lean and the height follow
-    /// from these four.
-    footing: [f32; 4],
-    /// Each wheel's speed upwards; negative while it falls.
-    falling: [f32; 4],
+fn tractor_start_pos() -> Vec3 {
+    yard::tractor_start() + Vec3::Y * BODY_ORIGIN_Y
 }
 
-impl Tractor {
-    fn parked() -> Self {
-        Self { pos: yard::tractor_start(), yaw: 0.0, pitch: 0.0, roll: 0.0, speed: 0.0, footing: [0.0; 4], falling: [0.0; 4] }
+fn tractor_spec() -> VehicleSpec {
+    let wheels = models::WHEELS
+        .iter()
+        .map(|&(centre, rear)| WheelSpec {
+            mount: Vec3::new(centre.x, centre.y - BODY_ORIGIN_Y + WHEEL_REST, centre.z),
+            radius: if rear { REAR_WHEEL_RADIUS } else { FRONT_WHEEL_RADIUS },
+            width: if rear { REAR_WHEEL_WIDTH } else { FRONT_WHEEL_WIDTH },
+            rest: WHEEL_REST,
+            travel: WHEEL_TRAVEL,
+            driven: rear,
+            steers: !rear,
+        })
+        .collect();
+    VehicleSpec {
+        half: TRACTOR_HULL_HALF,
+        mass: TRACTOR_MASS,
+        wheels,
+        top_speed: TRACTOR_TOP_SPEED,
+        reverse_speed: TRACTOR_REVERSE_SPEED,
+        drive_accel: TRACTOR_PUSH,
+        max_steer: TRACTOR_MAX_STEER,
+        ram_power: TRACTOR_POWER,
+        ram_speed: RAM_SPEED,
+        ram_drag: RAM_DRAG,
     }
+}
 
-    /// How far the lean lifts a point of the underside above the middle of it.
-    fn rise(&self, (forward, right): (f32, f32)) -> f32 {
-        right * self.roll.sin() * self.pitch.cos() + forward * self.pitch.sin()
-    }
-
-    /// Where the bottom of a wheel is drawn.
-    #[cfg(test)]
-    fn wheel(&self, at: (f32, f32)) -> Vec3 {
-        self.pos + self.forward() * at.0 + self.right() * at.1 + Vec3::Y * self.rise(at)
-    }
-
-    /// Takes the model's cubes to the world: yaw, then pitch, then roll, about the
-    /// middle of the underside.
-    fn matrix(&self) -> Mat4 {
-        Mat4::from_translation(self.pos)
-            * Mat4::from_rotation_y(self.yaw)
-            * Mat4::from_rotation_x(self.pitch)
-            * Mat4::from_rotation_z(self.roll)
-            * Mat4::from_translation(-Vec3::new(TRACTOR_HALF.x, 0.0, TRACTOR_HALF.z))
-    }
-
-    fn forward(&self) -> Vec3 {
-        Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos())
-    }
-
-    fn right(&self) -> Vec3 {
-        Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
-    }
+fn new_tractor() -> Vehicle {
+    Vehicle::new(tractor_spec(), tractor_start_pos(), 0.0)
 }
 
 struct WreckYard {
     parts: Option<Parts>,
     player: Body,
-    tractor: Tractor,
+    tractor: Vehicle,
     driving: bool,
     grenades: Vec<Grenade>,
     shot_wait: f32,
@@ -150,7 +131,7 @@ impl WreckYard {
         Self {
             parts: None,
             player: new_player(),
-            tractor: Tractor::parked(),
+            tractor: new_tractor(),
             driving: false,
             grenades: Vec::new(),
             shot_wait: 0.0,
@@ -171,9 +152,15 @@ impl WreckYard {
         for grenade in self.grenades.drain(..) {
             engine.remove_model(grenade.model);
         }
-        engine.edit_model(self.parts().tractor, |grid| *grid = models::tractor());
+        let parts = self.parts();
+        engine.edit_model(parts.tractor, |grid| *grid = models::tractor_body());
+        for (id, &(_, rear)) in parts.wheels.iter().zip(&models::WHEELS) {
+            engine.edit_model(*id, |grid| {
+                *grid = if rear { models::rear_wheel() } else { models::front_wheel() };
+            });
+        }
         self.player = new_player();
-        self.tractor = Tractor::parked();
+        self.tractor = new_tractor();
         self.driving = false;
         self.wrecked = 0;
         self.place_models(engine);
@@ -191,7 +178,7 @@ impl WreckYard {
 
     fn camera_target(&self, world: &World) -> Vec3 {
         if self.driving {
-            return self.tractor.pos + Vec3::Y * 26.0;
+            return self.tractor.pos + Vec3::Y * (26.0 - BODY_ORIGIN_Y);
         }
         let head = self.head();
         let rise = match raycast(world, head, Vec3::Y, CAMERA_RISE) {
@@ -269,10 +256,14 @@ impl WreckYard {
 
     /// A grenade going off: a big hole in the world and in the tractor if it is close.
     fn explode(&mut self, engine: &mut Engine, at: Vec3) -> usize {
-        let tractor = self.parts().tractor;
-        let dented = engine.carve_model_sphere(tractor, at, GRENADE_RADIUS, GRENADE_POWER);
-        engine.debris.burst_at(&dented, at, 45.0, &engine.palette);
-        self.break_world(engine, at, GRENADE_RADIUS, GRENADE_POWER, 45.0) + dented.len()
+        let parts = self.parts();
+        let mut dented = 0;
+        for id in std::iter::once(parts.tractor).chain(parts.wheels) {
+            let knocked = engine.carve_model_sphere(id, at, GRENADE_RADIUS, GRENADE_POWER);
+            engine.debris.burst_at(&knocked, at, 45.0, &engine.palette);
+            dented += knocked.len();
+        }
+        self.break_world(engine, at, GRENADE_RADIUS, GRENADE_POWER, 45.0) + dented
     }
 
     fn throw_grenade(&mut self, engine: &mut Engine) {
@@ -309,116 +300,46 @@ impl WreckYard {
         }
     }
 
-    /// Height of the ground under a point, looking no higher than the tractor can climb.
-    fn ground_under(world: &World, at: Vec3) -> Option<f32> {
-        let top = (at.y + TRACTOR_CLEARANCE).ceil() as i32 - 1;
-        (0..=top)
-            .rev()
-            .find(|&y| world.is_solid(IVec3::new(at.x.floor() as i32, y, at.z.floor() as i32)))
-            .map(|y| y as f32 + 1.0)
-    }
+    /// One step of vehicle physics. Whatever the tractor is fast enough to break, it
+    /// breaks. Returns how many cubes it knocked out.
+    fn step_tractor(&mut self, engine: &mut Engine, controls: Controls, dt: f32) -> usize {
+        let removed = self.tractor.step(&mut engine.world, &engine.palette, controls, GRAVITY, dt);
 
-    /// The ground under a wheel whose footing is at height `y`: the highest under its
-    /// tread, so a hole has to be as big as the wheel before the wheel drops into it.
-    fn wheel_ground(world: &World, t: &Tractor, at: (f32, f32), y: f32) -> Option<f32> {
-        let (f, r) = (t.forward(), t.right());
-        let wheel = Vec3::new(t.pos.x, y, t.pos.z) + f * at.0 + r * at.1;
-        [(0.0, 0.0), (2.5, 1.5), (2.5, -1.5), (-2.5, 1.5), (-2.5, -1.5)]
-            .iter()
-            .filter_map(|&(a, b)| Self::ground_under(world, wheel + f * a + r * b))
-            .reduce(f32::max)
-    }
-
-    /// Gravity for the tractor. Each wheel falls to the ground under it, or climbs
-    /// slowly onto higher ground; the tractor then leans and sits as its wheels say.
-    fn settle_tractor(&mut self, world: &World, dt: f32) {
-        let t = &mut self.tractor;
-        let mut h = t.footing.map(|above| t.pos.y + above);
-        for (i, &at) in WHEELS.iter().enumerate() {
-            match Self::wheel_ground(world, t, at, h[i]) {
-                Some(ground) if ground >= h[i] => {
-                    h[i] = ground.min(h[i] + TRACTOR_CLIMB * dt);
-                    t.falling[i] = 0.0;
-                }
-                ground => {
-                    t.falling[i] += GRAVITY * dt;
-                    h[i] += t.falling[i] * dt;
-                    if ground.is_some_and(|g| h[i] <= g) {
-                        h[i] = ground.unwrap_or(h[i]);
-                        t.falling[i] = 0.0;
-                    }
-                }
-            }
-        }
-        // A wheel over a pit only hangs so far below the others.
-        let lowest = h.iter().copied().fold(f32::NEG_INFINITY, f32::max) - WHEEL_DROP;
-        for i in 0..4 {
-            if h[i] < lowest {
-                h[i] = lowest;
-                t.falling[i] = 0.0;
-            }
-        }
-        let limit = TRACTOR_MAX_TILT.sin();
-        t.pitch = (((h[0] + h[1]) - (h[2] + h[3])) * 0.5 / WHEELBASE).clamp(-limit, limit).asin();
-        t.roll = (((h[0] + h[2]) - (h[1] + h[3])) * 0.5 / TRACK).clamp(-limit, limit).asin();
-        // Leaning like that, the lowest it can sit without a wheel below its footing.
-        t.pos.y = WHEELS.iter().zip(h).map(|(&w, h)| h - t.rise(w)).fold(f32::NEG_INFINITY, f32::max);
-        t.footing = h.map(|h| h - t.pos.y);
-        if t.pos.y < LOST_BELOW {
-            *t = Tractor::parked();
-        }
-    }
-
-    /// One step of driving. `throttle` and `steer` run from -1 to 1 (steer: positive is
-    /// left). Whatever the tractor is fast enough to break, it breaks. Returns how many
-    /// cubes it knocked out.
-    fn drive(&mut self, engine: &mut Engine, throttle: f32, steer: f32, dt: f32) -> usize {
-        let t = &mut self.tractor;
-        if throttle != 0.0 {
-            t.speed += throttle * TRACTOR_PUSH * dt;
-        } else {
-            // Rolls to a stop on its own.
-            t.speed -= t.speed.signum() * (TRACTOR_PUSH * 0.6 * dt).min(t.speed.abs());
-        }
-        t.speed = t.speed.clamp(-TRACTOR_REVERSE_SPEED, TRACTOR_TOP_SPEED);
-        let new_yaw = t.yaw + steer * TRACTOR_TURN * (t.speed / TRACTOR_TOP_SPEED).clamp(-1.0, 1.0) * dt;
-        let step = Vec3::new(-new_yaw.sin(), 0.0, -new_yaw.cos()) * t.speed * dt;
-        let mut new_pos = t.pos + step;
-
-        // The body from the clearance height up. Counting what blocks the place it is
-        // in now as well means a tractor that got buried can still drive out. The box
-        // stays upright; leaning, it starts above the highest wheel, so a tractor with
-        // its nose in a hole does not plough up the flat ground under its tail.
-        let power = if t.speed.abs() >= RAM_SPEED { TRACTOR_POWER } else { 0 };
-        let half = TRACTOR_HALF - Vec3::Y * (TRACTOR_CLEARANCE * 0.5);
-        let raised = WHEELS.iter().map(|&w| t.rise(w)).fold(0.0, f32::max);
-        let lift = Vec3::Y * (TRACTOR_HALF.y + TRACTOR_CLEARANCE * 0.5 + raised);
-        let here = engine.world.carve_oriented_box(t.pos + lift, half, t.yaw, power, &engine.palette);
-        let there = engine.world.carve_oriented_box(new_pos + lift, half, new_yaw, power, &engine.palette);
+        // Keep the tractor on the map.
         let size = engine.world.size().as_vec3();
         let margin = TRACTOR_HALF.z + 2.0;
-        let off_the_map = new_pos.x < margin || new_pos.z < margin || new_pos.x > size.x - margin || new_pos.z > size.z - margin;
-        if there.blocked > here.blocked || off_the_map {
-            new_pos = t.pos;
-            t.speed *= -0.3;
-        } else {
-            t.yaw = new_yaw;
+        if self.tractor.pos.x < margin {
+            self.tractor.pos.x = margin;
+            self.tractor.vel.x = self.tractor.vel.x.max(0.0);
+        } else if self.tractor.pos.x > size.x - margin {
+            self.tractor.pos.x = size.x - margin;
+            self.tractor.vel.x = self.tractor.vel.x.min(0.0);
+        }
+        if self.tractor.pos.z < margin {
+            self.tractor.pos.z = margin;
+            self.tractor.vel.z = self.tractor.vel.z.max(0.0);
+        } else if self.tractor.pos.z > size.z - margin {
+            self.tractor.pos.z = size.z - margin;
+            self.tractor.vel.z = self.tractor.vel.z.min(0.0);
+        }
+        if self.tractor.pos.y < LOST_BELOW {
+            self.tractor.place(tractor_start_pos(), 0.0);
         }
 
-        t.pos = new_pos;
-        self.settle_tractor(&engine.world, dt);
-        let t = &mut self.tractor;
-
-        let mut removed = here.removed;
-        removed.extend(there.removed);
         if !removed.is_empty() {
-            t.speed -= t.speed.signum() * (removed.len() as f32 * RAM_DRAG).min(t.speed.abs() * 0.5);
-            let from = t.pos + Vec3::Y * 8.0 - t.forward() * t.speed.signum() * 10.0;
-            engine.debris.burst(&removed, from, 22.0 + t.speed.abs() * 0.5, &engine.palette);
+            let speed = self.tractor.speed();
+            let from = self.tractor.pos - Vec3::Y * 6.0 - self.tractor.forward() * speed.signum() * 10.0;
+            engine.debris.burst(&removed, from, 22.0 + speed.abs() * 0.5, &engine.palette);
             engine.settle(&removed);
             self.wrecked += removed.len();
         }
         removed.len()
+    }
+
+    /// One step of driving with throttle and steer in -1..1 (positive steer is left).
+    #[cfg(test)]
+    fn drive(&mut self, engine: &mut Engine, throttle: f32, steer: f32, dt: f32) -> usize {
+        self.step_tractor(engine, Controls { throttle, steer, brake: false }, dt)
     }
 
     /// Climbs into the tractor when close enough, or out of it. Returns whether anything changed.
@@ -434,21 +355,23 @@ impl WreckYard {
         // Step out beside the cab, or behind or in front if both sides are walled in.
         // With no room anywhere, stay in.
         let t = &self.tractor;
+        let forward = Vec3::new(t.forward().x, 0.0, t.forward().z).normalize_or(Vec3::NEG_Z);
+        let right = Vec3::new(-forward.z, 0.0, forward.x);
+        let base = t.pos - Vec3::Y * BODY_ORIGIN_Y;
         let beside = TRACTOR_HALF.x + PLAYER_HALF.x + 2.0;
         let beyond = TRACTOR_HALF.z + PLAYER_HALF.z + 2.0;
         let up = Vec3::Y * (PLAYER_HALF.y + 0.5);
         let spots = [
-            t.pos + t.right() * beside + up,
-            t.pos - t.right() * beside + up,
-            t.pos - t.forward() * beyond + up,
-            t.pos + t.forward() * beyond + up,
+            base + right * beside + up,
+            base - right * beside + up,
+            base - forward * beyond + up,
+            base + forward * beyond + up,
         ];
         let Some(&spot) = spots.iter().find(|&&s| !overlaps_solid(&engine.world, s, PLAYER_HALF)) else {
             return false;
         };
         self.player = Body::new(spot, PLAYER_HALF);
         self.player.step_height = 2.5;
-        self.tractor.speed = 0.0;
         self.driving = false;
         true
     }
@@ -475,7 +398,7 @@ impl WreckYard {
         step_body(&engine.world, &mut self.player, GRAVITY, dt);
         self.keep_out_of_tractor(&engine.world);
         // A parked tractor still settles onto the ground if it is blown away under it.
-        self.drive(engine, 0.0, 0.0, dt);
+        self.step_tractor(engine, Controls { brake: true, ..Default::default() }, dt);
         if self.player.pos.y < -30.0 {
             self.player = new_player();
         }
@@ -497,18 +420,21 @@ impl WreckYard {
     /// Never into a wall: squeezed between the two, the walker stays where they are.
     fn keep_out_of_tractor(&mut self, world: &World) {
         let t = &self.tractor;
-        let d = self.player.pos - t.pos;
+        let base = t.pos - Vec3::Y * BODY_ORIGIN_Y;
+        let forward = Vec3::new(t.forward().x, 0.0, t.forward().z).normalize_or(Vec3::NEG_Z);
+        let right = Vec3::new(-forward.z, 0.0, forward.x);
+        let d = self.player.pos - base;
         if d.y - PLAYER_HALF.y > TRACTOR_HALF.y * 2.0 - 1.0 || d.y + PLAYER_HALF.y < 0.0 {
             return;
         }
-        let (side, along) = (d.dot(t.right()), d.dot(-t.forward()));
+        let (side, along) = (d.dot(right), d.dot(-forward));
         let deep_side = TRACTOR_HALF.x + PLAYER_HALF.x - side.abs();
         let deep_along = TRACTOR_HALF.z + PLAYER_HALF.z - along.abs();
         if deep_side <= 0.0 || deep_along <= 0.0 {
             return;
         }
-        let sideways = t.right() * deep_side * if side < 0.0 { -1.0 } else { 1.0 };
-        let lengthways = -t.forward() * deep_along * if along < 0.0 { -1.0 } else { 1.0 };
+        let sideways = right * deep_side * if side < 0.0 { -1.0 } else { 1.0 };
+        let lengthways = -forward * deep_along * if along < 0.0 { -1.0 } else { 1.0 };
         let pushes = if deep_side < deep_along { [sideways, lengthways] } else { [lengthways, sideways] };
         let from = self.player.pos;
         if let Some(&push) = pushes.iter().find(|&&p| !overlaps_solid(world, from + p, PLAYER_HALF)) {
@@ -520,15 +446,23 @@ impl WreckYard {
         let axis = |plus: KeyCode, minus: KeyCode| {
             engine.input.key_down(plus) as i32 as f32 - engine.input.key_down(minus) as i32 as f32
         };
-        let throttle = axis(KeyCode::KeyW, KeyCode::KeyS);
-        let steer = axis(KeyCode::KeyA, KeyCode::KeyD);
-        self.drive(engine, throttle, steer, dt);
+        let controls = Controls {
+            throttle: axis(KeyCode::KeyW, KeyCode::KeyS),
+            steer: axis(KeyCode::KeyA, KeyCode::KeyD),
+            brake: engine.input.key_down(KeyCode::Space),
+        };
+        self.step_tractor(engine, controls, dt);
     }
 
     /// Moves the models to where the game says things are.
     fn place_models(&self, engine: &mut Engine) {
         let parts = self.parts();
-        engine.set_model_matrix(parts.tractor, self.tractor.matrix());
+        let body = self.tractor.matrix() * Mat4::from_translation(-Vec3::new(TRACTOR_HALF.x, BODY_ORIGIN_Y, TRACTOR_HALF.z));
+        engine.set_model_matrix(parts.tractor, body);
+        for (i, &(_, rear)) in models::WHEELS.iter().enumerate() {
+            let half = if rear { Vec3::new(3.0, 9.5, 9.5) } else { Vec3::new(2.0, 5.5, 5.5) };
+            engine.set_model_matrix(parts.wheels[i], self.tractor.wheel_matrix(i) * Mat4::from_translation(-half));
+        }
         engine.set_model_visible(parts.person, !self.driving);
         engine.set_model_visible(parts.gun, !self.driving);
         if self.driving {
@@ -567,10 +501,14 @@ impl Game for WreckYard {
         engine.debris.size = 0.8;
         engine.camera.far = 520.0;
         engine.camera.pitch = -0.12;
+        let wheels = models::WHEELS.map(|(_, rear)| {
+            engine.add_model(&if rear { models::rear_wheel() } else { models::front_wheel() })
+        });
         self.parts = Some(Parts {
             person: engine.add_model(&models::person()),
             gun: engine.add_model(&models::gun()),
-            tractor: engine.add_model(&models::tractor()),
+            tractor: engine.add_model(&models::tractor_body()),
+            wheels,
         });
         self.place_models(engine);
         let target = self.camera_target(&engine.world);
@@ -611,7 +549,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voxel_engine::{Voxel, TICK};
+    use voxel_engine::{IVec3, Voxel, TICK};
     use yard::{FLOOR, TANK_BOTTOM};
 
     fn game() -> (WreckYard, Engine) {
@@ -655,6 +593,18 @@ mod tests {
         engine.camera.follow(&engine.world, pivot, CAMERA_ON_FOOT);
     }
 
+    fn tractor_base(g: &WreckYard) -> Vec3 {
+        g.tractor.pos - Vec3::Y * BODY_ORIGIN_Y
+    }
+
+    fn tractor_cubes(g: &WreckYard, e: &Engine) -> usize {
+        let p = g.parts();
+        std::iter::once(p.tractor)
+            .chain(p.wheels)
+            .map(|id| e.model_grid(id).unwrap().solid_count())
+            .sum()
+    }
+
     #[test]
     fn the_yard_stands_still_until_touched() {
         let (mut g, mut e) = game();
@@ -663,7 +613,7 @@ mod tests {
         assert_eq!(g.wrecked, 0);
         assert!(g.player.on_ground);
         assert!((g.player.pos.y - (FLOOR as f32 + 9.0)).abs() < 0.1);
-        assert_eq!(g.tractor.pos, yard::tractor_start());
+        assert!((g.tractor.pos - tractor_start_pos()).length() < 0.05, "{}", g.tractor.pos);
     }
 
     #[test]
@@ -699,14 +649,14 @@ mod tests {
     #[test]
     fn shooting_the_tractor_knocks_cubes_off_it() {
         let (mut g, mut e) = game();
-        let t = g.tractor.pos;
+        let t = tractor_base(&g);
         g.player.pos = t + Vec3::new(-40.0, 9.01, 10.0);
-        let before = e.model_grid(g.parts().tractor).unwrap().solid_count();
+        let before = tractor_cubes(&g, &e);
         point_camera_at(&mut e, &g, t + Vec3::new(-13.0, 9.0, 11.0)); // a rear wheel
         let aim = g.aim_point(&e);
         let knocked = g.shoot(&mut e);
         assert!(knocked > 0, "aim {aim} head {} cam {} t {t}", g.head(), e.camera.pos);
-        assert_eq!(e.model_grid(g.parts().tractor).unwrap().solid_count(), before - knocked);
+        assert_eq!(tractor_cubes(&g, &e), before - knocked);
         assert_eq!(g.wrecked, 0, "only the yard counts");
     }
 
@@ -755,10 +705,10 @@ mod tests {
         let (mut g, mut e) = game();
         let before = bricks(&e.world);
         let mut slowed = false;
-        for _ in 0..150 {
-            let speed = g.tractor.speed;
+        for _ in 0..180 {
+            let speed = g.tractor.speed();
             let knocked = g.drive(&mut e, 1.0, 0.0, TICK);
-            slowed |= knocked > 0 && g.tractor.speed < speed;
+            slowed |= knocked > 0 && g.tractor.speed() < speed;
             e.step_effects(TICK);
         }
         assert!(g.tractor.pos.z < 170.0, "stuck at {}", g.tractor.pos);
@@ -780,25 +730,25 @@ mod tests {
     fn a_slow_tractor_only_bumps_the_wall() {
         let (mut g, mut e) = game();
         // Its nose a fraction of a cube from the bricks: no room for a run-up.
-        g.tractor.pos.z = 203.0 + TRACTOR_HALF.z - 0.3;
+        g.tractor.place(Vec3::new(270.0, FLOOR as f32 + BODY_ORIGIN_Y, 203.0 + TRACTOR_HULL_HALF.z + 0.3), 0.0);
         let before = bricks(&e.world);
         for _ in 0..120 {
             g.drive(&mut e, 1.0, 0.0, TICK);
         }
         assert_eq!(bricks(&e.world), before);
-        assert!(g.tractor.pos.z > 203.0 + TRACTOR_HALF.z - 0.6);
+        assert!(g.tractor.pos.z > 203.0 + TRACTOR_HULL_HALF.z - 0.6, "{}", g.tractor.pos);
         assert_eq!(g.wrecked, 0);
     }
 
     #[test]
     fn steel_stops_the_tractor() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(301.5, FLOOR as f32, 310.0);
+        g.tractor.place(Vec3::new(301.5, FLOOR as f32 + BODY_ORIGIN_Y, 310.0), 0.0);
         let steel = |w: &World| count(w, IVec3::new(295, FLOOR, 245), IVec3::new(308, FLOOR + 30, 258), &[yard::STEEL]);
         let before = steel(&e.world);
         for _ in 0..300 {
             g.drive(&mut e, 1.0, 0.0, TICK);
-            assert!(g.tractor.pos.z > 254.0 + TRACTOR_HALF.z - 0.5, "went into the post: {}", g.tractor.pos);
+            assert!(g.tractor.pos.z > 254.0 + TRACTOR_HULL_HALF.z - 1.5, "went into the post: {}", g.tractor.pos);
         }
         assert_eq!(steel(&e.world), before);
     }
@@ -806,25 +756,31 @@ mod tests {
     #[test]
     fn steering_turns_the_tractor_and_it_stays_on_the_map() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 345.0);
+        g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 345.0), 0.0);
         for _ in 0..90 {
             g.drive(&mut e, 1.0, 1.0, TICK);
         }
-        assert!(g.tractor.yaw > 0.8, "{}", g.tractor.yaw);
+        assert!(g.tractor.yaw() > 0.6, "{}", g.tractor.yaw());
         assert!(g.tractor.pos.x < 195.0, "left is -X when facing -Z: {}", g.tractor.pos);
+        // Front wheels steered left, and all wheels rolled forward.
+        assert!(g.tractor.wheel_steer(0) > 0.3 && g.tractor.wheel_steer(1) > 0.3);
+        assert_eq!(g.tractor.wheel_steer(2), 0.0);
+        for i in 0..4 {
+            assert!(g.tractor.wheel_angle(i) > 2.0, "wheel {i} did not spin: {}", g.tractor.wheel_angle(i));
+        }
         for _ in 0..1200 {
             g.drive(&mut e, 1.0, 0.0, TICK);
         }
         let (p, size) = (g.tractor.pos, e.world.size().as_vec3());
         assert!(p.x > 20.0 && p.z > 20.0 && p.x < size.x - 20.0 && p.z < size.z - 20.0, "{p}");
-        assert_eq!(p.y, FLOOR as f32);
+        assert!((p.y - (FLOOR as f32 + BODY_ORIGIN_Y)).abs() < 0.5, "{p}");
     }
 
     #[test]
     fn getting_in_and_out_of_the_tractor() {
         let (mut g, mut e) = game();
         assert!(!g.toggle_tractor(&e), "too far away to get in");
-        g.player.pos = g.tractor.pos + Vec3::new(20.0, 9.01, 0.0);
+        g.player.pos = tractor_base(&g) + Vec3::new(20.0, 9.01, 0.0);
         assert!(g.toggle_tractor(&e));
         assert!(g.driving);
         for _ in 0..30 {
@@ -833,7 +789,7 @@ mod tests {
         assert!(g.toggle_tractor(&e));
         assert!(!g.driving);
         assert!(!overlaps_solid(&e.world, g.player.pos, PLAYER_HALF));
-        assert!((g.player.pos - g.tractor.pos).length() < 30.0);
+        assert!((g.player.pos - tractor_base(&g)).length() < 30.0);
         run(&mut g, &mut e, 30);
         assert!(g.player.on_ground);
     }
@@ -841,7 +797,7 @@ mod tests {
     #[test]
     fn walking_into_the_parked_tractor_is_not_possible() {
         let (mut g, mut e) = game();
-        g.player.pos = g.tractor.pos + Vec3::new(5.0, 9.01, 0.0);
+        g.player.pos = tractor_base(&g) + Vec3::new(5.0, 9.01, 0.0);
         g.keep_out_of_tractor(&e.world);
         let side = (g.player.pos - g.tractor.pos).x;
         assert!(side >= TRACTOR_HALF.x + PLAYER_HALF.x - 0.01, "{side}");
@@ -853,7 +809,7 @@ mod tests {
                 e.world.set(IVec3::new(wall_x, y, z), yard::STEEL);
             }
         }
-        g.player.pos = g.tractor.pos + Vec3::new(12.0, 9.01, 0.0);
+        g.player.pos = tractor_base(&g) + Vec3::new(12.0, 9.01, 0.0);
         g.keep_out_of_tractor(&e.world);
         assert!(!overlaps_solid(&e.world, g.player.pos, PLAYER_HALF), "pushed into the wall at {}", g.player.pos);
     }
@@ -861,16 +817,17 @@ mod tests {
     #[test]
     fn the_tractor_drives_out_of_grenade_craters() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 320.0);
+        g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 320.0), 0.0);
+        let base = tractor_base(&g);
         for dx in [-13.0, 0.0, 13.0] {
             for dz in [-13.0, 0.0, 13.0] {
-                g.explode(&mut e, g.tractor.pos + Vec3::new(dx, -2.0, dz));
+                g.explode(&mut e, base + Vec3::new(dx, -2.0, dz));
             }
         }
         for _ in 0..60 {
             g.drive(&mut e, 0.0, 0.0, TICK);
         }
-        assert!(g.tractor.pos.y < FLOOR as f32 - 2.0, "it should have sunk: {}", g.tractor.pos);
+        assert!(tractor_base(&g).y < FLOOR as f32 - 2.0, "it should have sunk: {}", g.tractor.pos);
         // Rock it back and forth the way a player would.
         for round in 0..6 {
             let throttle = if round % 2 == 0 { 1.0 } else { -1.0 };
@@ -884,16 +841,11 @@ mod tests {
         assert!(g.tractor.pos.z < 250.0, "still stuck at {}", g.tractor.pos);
     }
 
-    /// How far each wheel is above the ground under it.
-    fn wheel_gaps(g: &WreckYard, e: &Engine) -> [f32; 4] {
-        let t = &g.tractor;
-        WHEELS.map(|w| t.wheel(w).y - WreckYard::wheel_ground(&e.world, t, w, t.wheel(w).y).unwrap())
-    }
-
     /// Grenades going off just under the ground at these (forward, right) spots of the tractor.
     fn crater_under(g: &mut WreckYard, e: &mut Engine, spots: &[(f32, f32)]) {
-        let t = &g.tractor;
-        let places: Vec<Vec3> = spots.iter().map(|&(f, r)| t.pos + t.forward() * f + t.right() * r - Vec3::Y * 2.0).collect();
+        let base = tractor_base(g);
+        let (f, r) = (g.tractor.forward(), g.tractor.right());
+        let places: Vec<Vec3> = spots.iter().map(|&(df, dr)| base + f * df + r * dr - Vec3::Y * 2.0).collect();
         for at in places {
             g.explode(e, at);
         }
@@ -902,7 +854,7 @@ mod tests {
     #[test]
     fn the_tractor_falls_into_a_crater_under_it() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 320.0);
+        g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 320.0), 0.0);
         let mut spots = Vec::new();
         for f in [-26.0, -13.0, 0.0, 13.0, 26.0] {
             for r in [-13.0, 0.0, 13.0] {
@@ -910,135 +862,121 @@ mod tests {
             }
         }
         crater_under(&mut g, &mut e, &spots);
-        let mut heights = vec![g.tractor.pos.y];
-        for _ in 0..120 {
-            g.drive(&mut e, 0.0, 0.0, TICK);
-            heights.push(g.tractor.pos.y);
+        let mut positions = vec![g.tractor.pos];
+        for _ in 0..180 {
+            g.step_tractor(&mut e, Controls { brake: true, ..Default::default() }, TICK);
+            positions.push(g.tractor.pos);
         }
         // It falls: a little in the first tick, more in each one after.
-        let drops: Vec<f32> = heights.windows(2).map(|w| w[0] - w[1]).collect();
+        let drops: Vec<f32> = positions.windows(2).map(|w| w[0].y - w[1].y).collect();
         assert!(drops[0] > 0.0 && drops[0] < 0.1, "first tick dropped {}", drops[0]);
-        for pair in drops[..5].windows(2) {
-            assert!(pair[1] > pair[0] + 0.01, "not speeding up: {:?}", &drops[..6]);
+        for pair in drops[..4].windows(2) {
+            assert!(pair[1] > pair[0] + 0.005, "not speeding up: {:?}", &drops[..6]);
         }
         // And lands on the bottom, where it stays.
-        let y = g.tractor.pos.y;
-        assert!(y < FLOOR as f32 - 3.0, "it should be down in the crater: {}", g.tractor.pos);
-        assert_eq!(heights[100], y, "still moving");
-        assert_eq!(g.tractor.falling, [0.0; 4]);
-        let gaps = wheel_gaps(&g, &e);
-        assert!(gaps.iter().all(|&gap| gap > -0.01), "a wheel is in the ground: {gaps:?}");
-        assert!(gaps.iter().any(|&gap| gap < 0.01), "no wheel is on the ground: {gaps:?}");
+        assert!(tractor_base(&g).y < FLOOR as f32 - 2.0, "it should be down in the crater: {}", g.tractor.pos);
+        let drift = (positions[180] - positions[120]).length();
+        assert!(drift < 0.1, "still moving: drifted {drift} from {} to {}", positions[120], positions[180]);
+        assert!((0..4).any(|i| g.tractor.wheel_grounded(i)) || g.tractor.hull_touching());
     }
 
     #[test]
     fn the_nose_drops_into_a_hole_under_the_front_wheels() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 320.0);
-        crater_under(&mut g, &mut e, &[WHEELS[0], WHEELS[1]]);
-        g.drive(&mut e, 0.0, 0.0, TICK);
-        assert!(g.tractor.pitch < 0.0 && g.tractor.pitch > -0.1, "it should tip over, not snap: {}", g.tractor.pitch);
+        g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 320.0), 0.0);
+        crater_under(&mut g, &mut e, &[(15.0, -8.0), (15.0, 8.0)]);
         for _ in 0..120 {
             g.drive(&mut e, 0.0, 0.0, TICK);
         }
-        let t = &g.tractor;
-        assert!(t.pitch < -0.2 && t.pitch >= -TRACTOR_MAX_TILT, "pitch {}", t.pitch);
-        assert!(t.roll.abs() < 0.05, "roll {}", t.roll);
-        // Front wheels down in the hole, rear wheels still on the yard.
-        assert!(t.wheel(WHEELS[0]).y < FLOOR as f32 - 4.0, "front wheel at {}", t.wheel(WHEELS[0]));
-        assert!((t.wheel(WHEELS[2]).y - FLOOR as f32).abs() < 0.5, "rear wheel at {}", t.wheel(WHEELS[2]));
-        assert!((t.wheel(WHEELS[3]).y - FLOOR as f32).abs() < 0.5, "rear wheel at {}", t.wheel(WHEELS[3]));
-        let gaps = wheel_gaps(&g, &e);
-        assert!(gaps.iter().all(|&gap| gap > -0.01 && gap < 1.0), "wheels off the ground: {gaps:?}");
+        // Nose pitches down (forward.y < 0) without rolling sideways.
+        assert!(g.tractor.forward().y < -0.15, "forward {}", g.tractor.forward());
+        assert!(g.tractor.right().y.abs() < 0.08, "right {}", g.tractor.right());
+        assert!(g.tractor.wheel_grounded(2) && g.tractor.wheel_grounded(3), "rear wheels off ground");
     }
 
     #[test]
     fn the_tractor_leans_into_a_hole_under_one_side() {
-        for (side, wheels) in [(1.0, [WHEELS[0], WHEELS[2]]), (-1.0, [WHEELS[1], WHEELS[3]])] {
+        for (side, spots) in [(1.0, [(15.0, 9.0), (-11.0, 10.0)]), (-1.0, [(15.0, -9.0), (-11.0, -10.0)])] {
             let (mut g, mut e) = game();
-            g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 320.0);
-            crater_under(&mut g, &mut e, &wheels);
+            g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 320.0), 0.0);
+            crater_under(&mut g, &mut e, &spots);
             for _ in 0..120 {
                 g.drive(&mut e, 0.0, 0.0, TICK);
             }
-            let t = &g.tractor;
-            // Positive roll lifts the right side, so a hole on the right makes it negative.
-            assert!(t.roll * side < -0.2 && t.roll.abs() <= TRACTOR_MAX_TILT, "side {side}: roll {}", t.roll);
-            assert!(t.pitch.abs() < 0.1, "side {side}: pitch {}", t.pitch);
-            let (low, high) = if side > 0.0 { (WHEELS[0], WHEELS[1]) } else { (WHEELS[1], WHEELS[0]) };
-            assert!(t.wheel(low).y < FLOOR as f32 - 4.0, "side {side}: low wheel at {}", t.wheel(low));
-            assert!((t.wheel(high).y - FLOOR as f32).abs() < 0.5, "side {side}: high wheel at {}", t.wheel(high));
+            // A hole on the right (+1) drops the right side (right().y < 0).
+            assert!(g.tractor.right().y * side < -0.15, "side {side}: right {}", g.tractor.right());
+            assert!(g.tractor.forward().y.abs() < 0.15, "side {side}: forward {}", g.tractor.forward());
         }
     }
 
     #[test]
     fn the_tractor_drives_through_a_crater_and_levels_out_again() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 345.0);
+        g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 345.0), 0.0);
         // A crater across its path, wide enough for both front wheels.
         crater_under(&mut g, &mut e, &[(50.0, -9.0), (50.0, 0.0), (50.0, 9.0)]);
-        let (mut steepest, mut highest) = (0.0f32, f32::MIN);
-        for _ in 0..240 {
-            let before = g.tractor.pos.y;
-            g.drive(&mut e, 0.6, 0.0, TICK);
-            let t = &g.tractor;
-            steepest = steepest.min(t.pitch);
-            highest = highest.max(t.pos.y);
-            assert!(t.pos.y - before <= TRACTOR_CLIMB * TICK + 1e-4, "popped up from {before} to {}", t.pos.y);
-            assert!(t.pitch.abs() <= TRACTOR_MAX_TILT && t.roll.abs() <= TRACTOR_MAX_TILT);
+        let mut steepest = 0.0f32;
+        for _ in 0..260 {
+            g.drive(&mut e, 0.7, 0.0, TICK);
+            steepest = steepest.min(g.tractor.forward().y);
+            assert!(g.tractor.up().y > 0.5, "rolled over: up {}", g.tractor.up());
         }
-        let t = &g.tractor;
-        assert!(steepest < -0.15, "the nose never dipped: {steepest}");
-        assert!(highest <= FLOOR as f32 + 0.5, "it rose above the yard: {highest}");
-        assert!(t.pos.z < 270.0, "stuck in the crater at {}", t.pos);
-        assert!((t.pos.y - FLOOR as f32).abs() < 0.01 && t.pitch.abs() < 0.01 && t.roll.abs() < 0.01, "not level: {} pitch {} roll {}", t.pos, t.pitch, t.roll);
+        assert!(steepest < -0.1, "the nose never dipped: {steepest}");
+        assert!(g.tractor.pos.z < 270.0, "stuck in the crater at {}", g.tractor.pos);
+        assert!(g.tractor.up().y > 0.99, "not level: up {}", g.tractor.up());
+        assert!((tractor_base(&g).y - FLOOR as f32).abs() < 0.5, "height {}", g.tractor.pos);
     }
 
     #[test]
     fn the_tractor_stays_level_on_flat_ground() {
         let (mut g, mut e) = game();
-        g.tractor.pos = Vec3::new(200.0, FLOOR as f32, 345.0);
+        // Clear anything above the ground so this tests flat ground, not tree stumps.
+        let size = e.world.size();
+        for y in FLOOR..size.y {
+            for z in 0..size.z {
+                for x in 0..size.x {
+                    e.world.set(IVec3::new(x, y, z), voxel_engine::EMPTY);
+                }
+            }
+        }
+        g.tractor.place(Vec3::new(200.0, FLOOR as f32 + BODY_ORIGIN_Y, 345.0), 0.0);
         for tick in 0..400 {
             let steer = if tick < 200 { 1.0 } else { -1.0 };
             g.drive(&mut e, 1.0, steer, TICK);
-            let t = &g.tractor;
-            assert_eq!((t.pos.y, t.pitch, t.roll), (FLOOR as f32, 0.0, 0.0), "at tick {tick}, {}", t.pos);
-            assert_eq!((t.footing, t.falling), ([0.0; 4], [0.0; 4]), "at tick {tick}");
+            assert!(g.tractor.up().y > 0.98, "at tick {tick}, up {}", g.tractor.up());
+            assert!((tractor_base(&g).y - FLOOR as f32).abs() < 0.5, "at tick {tick}, pos {}", g.tractor.pos);
         }
     }
 
     #[test]
-    fn the_tractor_is_drawn_leaning() {
+    fn the_tractor_and_its_wheels_are_drawn_together() {
         let (mut g, mut e) = game();
-        g.tractor.pitch = -0.3;
-        g.tractor.roll = 0.2;
-        g.tractor.yaw = 0.7;
-        g.place_models(&mut e);
-        let m = e.model_matrix(g.parts().tractor).unwrap();
-        let t = &g.tractor;
-        // The middle of the underside stays where the tractor is.
-        let middle = m.transform_point3(Vec3::new(TRACTOR_HALF.x, 0.0, TRACTOR_HALF.z));
-        assert!((middle - t.pos).length() < 1e-3, "{middle}");
-        // The cubes over each wheel are where the game thinks the wheel is: nose down, right side up.
-        for w in WHEELS {
-            let drawn = m.transform_point3(Vec3::new(TRACTOR_HALF.x + w.1, 0.0, TRACTOR_HALF.z - w.0));
-            assert!((drawn.y - t.wheel(w).y).abs() < 1e-3, "wheel {w:?} drawn at {drawn}, expected {}", t.wheel(w));
-            assert!((drawn - t.wheel(w)).length() < 2.0, "wheel {w:?} drawn at {drawn}, expected {}", t.wheel(w));
+        for _ in 0..40 {
+            g.drive(&mut e, 1.0, 1.0, TICK);
         }
-        assert!(t.wheel(WHEELS[0]).y < t.wheel(WHEELS[2]).y, "nose down");
-        assert!(t.wheel(WHEELS[0]).y > t.wheel(WHEELS[1]).y, "right side up");
+        g.place_models(&mut e);
+        let body = e.model_matrix(g.parts().tractor).unwrap();
+        let origin = body.transform_point3(Vec3::new(TRACTOR_HALF.x, BODY_ORIGIN_Y, TRACTOR_HALF.z));
+        assert!((origin - g.tractor.pos).length() < 1e-3, "{origin} vs {}", g.tractor.pos);
+        for (i, &(_, rear)) in models::WHEELS.iter().enumerate() {
+            let wm = e.model_matrix(g.parts().wheels[i]).unwrap();
+            let half = if rear { Vec3::new(3.0, 9.5, 9.5) } else { Vec3::new(2.0, 5.5, 5.5) };
+            let drawn_centre = wm.transform_point3(half);
+            let expected_centre = g.tractor.wheel_matrix(i).transform_point3(Vec3::ZERO);
+            assert!((drawn_centre - expected_centre).length() < 1e-3, "wheel {i}: {drawn_centre} vs {expected_centre}");
+            assert!(g.tractor.wheel_angle(i) > 0.5, "wheel {i} did not spin");
+        }
     }
 
     #[test]
     fn a_parked_tractor_that_falls_out_of_the_world_comes_back() {
         let (mut g, mut e) = game();
-        // Under the world there is nothing to land on.
-        g.tractor.pos.y = -6.0;
+        // Under the world there is nothing to land on (hull top must be below y = 0).
+        g.tractor.place(Vec3::new(270.0, -15.0, 240.0), 0.0);
         run(&mut g, &mut e, 5);
-        assert!(g.tractor.pos.y < -6.0 && g.tractor.pos.y > -7.0 && g.tractor.falling[0] < 0.0, "it should be falling: {}", g.tractor.pos);
+        assert!(g.tractor.pos.y < -15.0 && g.tractor.vel.y < 0.0, "it should be falling: {}", g.tractor.pos);
         run(&mut g, &mut e, 120);
-        assert_eq!(g.tractor.pos, yard::tractor_start());
-        assert_eq!(g.tractor.falling, [0.0; 4]);
+        assert!((g.tractor.pos - tractor_start_pos()).length() < 0.05, "{}", g.tractor.pos);
     }
 
     #[test]
@@ -1081,13 +1019,14 @@ mod tests {
     #[test]
     fn picture_of_the_tractor_in_a_hole() {
         let (mut g, mut e) = game();
-        let front = g.tractor.pos + g.tractor.forward() * 15.0;
+        let base = tractor_base(&g);
+        let front = base + g.tractor.forward() * 15.0;
         for side in [-9.0, 9.0] {
             g.explode(&mut e, front + g.tractor.right() * side - Vec3::Y * 2.0);
         }
         run(&mut g, &mut e, 120);
         e.crosshair = false;
-        e.camera.pos = g.tractor.pos + Vec3::new(-70.0, 25.0, -10.0);
+        e.camera.pos = tractor_base(&g) + Vec3::new(-70.0, 25.0, -10.0);
         e.camera.yaw = -1.45;
         e.camera.pitch = -0.2;
         let Some(pixels) = voxel_engine::snapshot(&e, 1280, 720) else {
@@ -1133,7 +1072,7 @@ mod tests {
             e.step_effects(TICK);
         }
         g.place_models(&mut e);
-        e.camera.pos = g.tractor.pos + Vec3::new(55.0, 30.0, -50.0);
+        e.camera.pos = tractor_base(&g) + Vec3::new(55.0, 30.0, -50.0);
         e.camera.yaw = 2.3;
         e.camera.pitch = -0.3;
         shot(&e, "yard-ram.bmp");
