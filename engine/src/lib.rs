@@ -23,3 +23,4 @@ pub use app::run;
 pub use camera::Camera;
 pub use engine::{ticks_for_frame, Config, Engine, Game, ModelId, TICK};
 pub use input::{Input, KeyCode, MouseButton};
+pub use renderer::{save_bmp, snapshot};

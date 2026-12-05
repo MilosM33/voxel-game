@@ -187,18 +187,34 @@ impl Renderer {
     /// Spreading this over frames is what keeps a big blast from stalling the game.
     pub fn remesh(&mut self, world: &mut World, palette: &Palette, max: usize) {
         for chunk in world.take_dirty(max) {
-            let mut mesh = mesh_chunk(world, chunk, palette);
-            if mesh.indices.is_empty() {
-                self.chunks.remove(&chunk);
-                continue;
-            }
-            let origin = (chunk * CHUNK).as_vec3();
-            for v in &mut mesh.vertices {
-                v.pos = (Vec3::from(v.pos) + origin).to_array();
-            }
-            let gpu = self.upload(&mesh);
-            self.chunks.insert(chunk, gpu);
+            self.remesh_chunk(world, palette, chunk);
         }
+    }
+
+    /// Builds every chunk's mesh from scratch, leaving the world's change tracking alone.
+    pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
+        let size = world.size_chunks();
+        for y in 0..size.y {
+            for z in 0..size.z {
+                for x in 0..size.x {
+                    self.remesh_chunk(world, palette, IVec3::new(x, y, z));
+                }
+            }
+        }
+    }
+
+    fn remesh_chunk(&mut self, world: &World, palette: &Palette, chunk: IVec3) {
+        let mut mesh = mesh_chunk(world, chunk, palette);
+        if mesh.indices.is_empty() {
+            self.chunks.remove(&chunk);
+            return;
+        }
+        let origin = (chunk * CHUNK).as_vec3();
+        for v in &mut mesh.vertices {
+            v.pos = (Vec3::from(v.pos) + origin).to_array();
+        }
+        let gpu = self.upload(&mesh);
+        self.chunks.insert(chunk, gpu);
     }
 
     fn upload(&self, mesh: &Mesh) -> GpuMesh {
@@ -281,6 +297,91 @@ impl Renderer {
     }
 }
 
+/// Draws the engine's current state without a window and returns the picture as
+/// RGBA pixels, top row first. For tests and screenshots; `None` if no GPU is available.
+pub fn snapshot(engine: &Engine, width: u32, height: u32) -> Option<Vec<[u8; 4]>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = Renderer::new(device, queue, format);
+    renderer.remesh_all(&engine.world, &engine.palette);
+
+    let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("snapshot"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth = renderer.create_depth_view(width, height);
+    let view = target.create_view(&Default::default());
+    renderer.draw(engine, &view, &depth, width as f32 / height as f32);
+
+    // Rows in the copy must be padded to a multiple of 256 bytes.
+    let row = width as usize * 4;
+    let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("snapshot"),
+        size: (padded_row * height as usize) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: None,
+            },
+        },
+        extent,
+    );
+    renderer.queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+    renderer.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+    let data = buffer.get_mapped_range(..).ok()?;
+    Some(
+        data.chunks_exact(padded_row)
+            .flat_map(|line| line[..row].chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]))
+            .collect(),
+    )
+}
+
+/// Writes RGBA pixels (top row first) as an uncompressed BMP picture.
+pub fn save_bmp(path: &std::path::Path, width: u32, height: u32, pixels: &[[u8; 4]]) -> std::io::Result<()> {
+    assert_eq!(pixels.len(), (width * height) as usize, "pixel count must match the size");
+    let mut out = Vec::with_capacity(54 + pixels.len() * 4);
+    out.extend(b"BM");
+    out.extend((54 + width * height * 4).to_le_bytes());
+    out.extend([0; 4]);
+    out.extend(54u32.to_le_bytes());
+    out.extend(40u32.to_le_bytes());
+    out.extend((width as i32).to_le_bytes());
+    out.extend((-(height as i32)).to_le_bytes()); // negative height: top row first
+    out.extend(1u16.to_le_bytes());
+    out.extend(32u16.to_le_bytes());
+    out.extend([0; 24]);
+    for p in pixels {
+        out.extend([p[2], p[1], p[0], 255]);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,72 +390,9 @@ mod tests {
     const W: u32 = 1280;
     const H: u32 = 720;
 
-    /// A device with no window, or `None` on machines without a usable GPU.
-    fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
-    }
-
-    /// Renders the engine offscreen and returns RGBA pixels, top row first.
-    fn render(renderer: &mut Renderer, engine: &mut Engine) -> Vec<[u8; 4]> {
-        renderer.remesh(&mut engine.world, &engine.palette, usize::MAX);
-        let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let depth = renderer.create_depth_view(W, H);
-        renderer.draw(engine, &target.create_view(&Default::default()), &depth, W as f32 / H as f32);
-
-        let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (W * H * 4) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None },
-            },
-            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
-        );
-        renderer.queue.submit([encoder.finish()]);
-        buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
-        renderer.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = buffer.get_mapped_range(..).unwrap();
-        data.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect()
-    }
-
-    /// Saves a picture next to the build output so a person can look at what was drawn.
-    fn save_bmp(name: &str, pixels: &[[u8; 4]]) {
-        let mut out = Vec::new();
-        let size = 54 + W * H * 4;
-        out.extend(b"BM");
-        out.extend(size.to_le_bytes());
-        out.extend([0; 4]);
-        out.extend(54u32.to_le_bytes());
-        out.extend(40u32.to_le_bytes());
-        out.extend((W as i32).to_le_bytes());
-        out.extend((-(H as i32)).to_le_bytes()); // negative height: top row first
-        out.extend(1u16.to_le_bytes());
-        out.extend(32u16.to_le_bytes());
-        out.extend([0; 24]);
-        for p in pixels {
-            out.extend([p[2], p[1], p[0], 255]);
-        }
+    fn save(name: &str, pixels: &[[u8; 4]]) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(name), out).unwrap();
+        save_bmp(&dir.join(name), W, H, pixels).unwrap();
     }
 
     fn scene() -> Engine {
@@ -378,16 +416,14 @@ mod tests {
 
     #[test]
     fn draws_sky_terrain_models_debris_and_crosshair() {
-        let Some((device, queue)) = headless_device() else {
+        let mut engine = scene();
+        let Some(before) = snapshot(&engine, W, H) else {
             eprintln!("no GPU available: skipping the offscreen render test");
             return;
         };
-        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
-        let mut engine = scene();
         let px = |pixels: &[[u8; 4]], x: u32, y: u32| pixels[(y * W + x) as usize];
 
-        let before = render(&mut renderer, &mut engine);
-        save_bmp("before.bmp", &before);
+        save("before.bmp", &before);
         // Top corner is sky.
         let sky = px(&before, 2, 2);
         assert!(sky[2] > sky[0] && sky[2] > 200, "sky pixel {sky:?}");
@@ -405,12 +441,55 @@ mod tests {
         assert!(!removed.is_empty());
         engine.debris.burst(&removed, Vec3::new(16.5, 5.0, 12.5), 6.0, &engine.palette);
         engine.debris.update(&engine.world, engine.gravity, 0.2);
-        let after = render(&mut renderer, &mut engine);
-        save_bmp("after.bmp", &after);
+        let after = snapshot(&engine, W, H).unwrap();
+        save("after.bmp", &after);
         assert_ne!(before, after);
         // Standing red column is gone; only small red debris remains.
         let red_before = before.iter().filter(|p| is_red(p)).count();
         let red_after = after.iter().filter(|p| is_red(p)).count();
         assert!(red_after > 0 && red_after < red_before, "red {red_before} -> {red_after}");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn odd_sizes_come_back_with_one_pixel_per_pixel() {
+        let engine = Engine::new(&Default::default());
+        assert!(snapshot(&engine, 0, 10).is_none());
+        if let Some(pixels) = snapshot(&engine, 33, 7) {
+            assert_eq!(pixels.len(), 33 * 7);
+        }
+    }
+
+    #[test]
+    fn snapshot_leaves_the_engine_untouched_and_is_repeatable() {
+        let mut engine = Engine::new(&Default::default());
+        engine.palette.set(1, [70, 160, 60], 1);
+        for x in 0..64 {
+            for z in 0..64 {
+                engine.world.set(IVec3::new(x, 0, z), 1);
+            }
+        }
+        engine.camera.pos = Vec3::new(32.0, 10.0, 32.0);
+        engine.camera.pitch = -1.0;
+        let dirty = engine.world.dirty_count();
+        let Some(first) = snapshot(&engine, 64, 64) else { return };
+        let second = snapshot(&engine, 64, 64).unwrap();
+        assert_eq!(engine.world.dirty_count(), dirty);
+        assert!(first.iter().any(|p| p[1] > p[2]), "no ground in the picture");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn bmp_has_header_and_all_pixels() {
+        let path = std::env::temp_dir().join("voxel_engine_bmp_test/out.bmp");
+        save_bmp(&path, 2, 1, &[[1, 2, 3, 255], [4, 5, 6, 255]]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..2], b"BM");
+        assert_eq!(bytes.len(), 54 + 8);
+        assert_eq!(&bytes[54..58], &[3, 2, 1, 255]); // stored blue first
     }
 }
