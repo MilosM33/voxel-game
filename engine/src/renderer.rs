@@ -1,7 +1,7 @@
-//! Draws an [`Engine`] with wgpu in three passes: a shadow map seen from the sun,
-//! the scene with those shadows, and a full-screen pass adding sunlit haze.
-//! Terrain has one mesh per chunk, each model has its own, and debris, the
-//! crosshair and the FPS number share one mesh rebuilt every frame.
+//! Draws an [`Engine`] with wgpu in five passes: a shadow map from the active light
+//! (sun or moon), a small atmosphere sky LUT, the linear HDR scene with shadows and
+//! directional horizon fog, a full-screen pass adding the sky, volumetric beams and
+//! filmic tone mapping, and a post-tonemap overlay pass for the crosshair and FPS counter.
 
 use std::collections::HashMap;
 
@@ -13,11 +13,15 @@ use wgpu::util::DeviceExt;
 use crate::engine::Engine;
 use crate::mesher::{mesh_chunk, Mesh, Vertex};
 use crate::palette::Palette;
+use crate::sky::Lighting;
 use crate::world::{World, CHUNK};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// The scene is drawn here first; the haze pass then copies it to the screen.
-const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The scene is drawn in linear HDR here before the final sky/beam/tonemap pass.
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Size of the sky atmosphere lookup texture (azimuth x non-linear elevation).
+const SKY_W: u32 = 256;
+const SKY_H: u32 = 128;
 /// Width and height of the shadow map in texels.
 const SHADOW_SIZE: u32 = 2048;
 /// How far, in cubes, a surface may sit behind the shadow map's depth and still be lit.
@@ -31,9 +35,13 @@ struct Globals {
     light_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     sun_dir: [f32; 4],
-    sky: [f32; 4],
+    moon_dir: [f32; 4],
+    light_dir: [f32; 4],
+    light_color: [f32; 4],
+    ambient_sky: [f32; 4],
+    ambient_ground: [f32; 4],
+    sun_transmittance: [f32; 4],
     fog: [f32; 4],
-    light: [f32; 4],
 }
 
 struct GpuMesh {
@@ -88,14 +96,20 @@ pub(crate) struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     shadow_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
     scene_pipeline: wgpu::RenderPipeline,
     haze_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
-    /// The shadow map as the scene pass reads it.
-    shadow_group: wgpu::BindGroup,
+    sky_view: wgpu::TextureView,
+    sky_sampler: wgpu::Sampler,
+    /// Last (sun, moon) directions baked into `sky_view`, so we only redraw when they move.
+    last_sky_dirs: Option<(Vec3, Vec3)>,
+    /// The shadow map and sky LUT as the scene pass reads them.
+    scene_group: wgpu::BindGroup,
     haze_layout: wgpu::BindGroupLayout,
     targets: Option<Targets>,
     chunks: HashMap<IVec3, GpuMesh>,
@@ -105,6 +119,8 @@ pub(crate) struct Renderer {
     instances: GrowBuffer,
     dynamic_vertices: GrowBuffer,
     dynamic_indices: GrowBuffer,
+    overlay_vertices: GrowBuffer,
+    overlay_indices: GrowBuffer,
     linear_target: bool,
 }
 
@@ -153,7 +169,7 @@ impl Renderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
         });
 
-        // The shadow map, and the sampler that compares a depth against it.
+        // The shadow map and the sky atmosphere LUT.
         let shadow_view = Self::depth_texture(&device, SHADOW_SIZE, SHADOW_SIZE);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
@@ -162,7 +178,16 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let shadow_entries = [
+        let sky_view = Self::texture(&device, SKY_W, SKY_H, SCENE_FORMAT);
+        let sky_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sky"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let shared_entries = [
             texture_entry(0, wgpu::TextureSampleType::Depth),
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
@@ -170,26 +195,37 @@ impl Renderer {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 count: None,
             },
+            texture_entry(2, wgpu::TextureSampleType::Float { filterable: true }),
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ];
-        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shadow map"),
-            entries: &shadow_entries,
+        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene inputs"),
+            entries: &shared_entries,
         });
-        let shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shadow map"),
-            layout: &shadow_layout,
+        let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene inputs"),
+            layout: &scene_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&shadow_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sky_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sky_sampler) },
             ],
         });
         let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("haze inputs"),
             entries: &[
-                shadow_entries[0],
-                shadow_entries[1],
-                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-                texture_entry(3, wgpu::TextureSampleType::Depth),
+                shared_entries[0],
+                shared_entries[1],
+                shared_entries[2],
+                shared_entries[3],
+                texture_entry(4, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(5, wgpu::TextureSampleType::Depth),
             ],
         });
 
@@ -239,9 +275,36 @@ impl Renderer {
             cache: None,
         });
 
+        let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky"),
+            layout: Some(&sky_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_screen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                compilation_options: Default::default(),
+                targets: &[Some(SCENE_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let scene_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&shadow_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&scene_layout)],
             immediate_size: 0,
         });
         let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -293,20 +356,54 @@ impl Renderer {
             cache: None,
         });
 
+        let overlay_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overlay"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            immediate_size: 0,
+        });
+        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay"),
+            layout: Some(&overlay_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_overlay"),
+                compilation_options: Default::default(),
+                buffers: &[vertex_buffers[0].clone()],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_overlay"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             instances: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             dynamic_vertices: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             dynamic_indices: GrowBuffer::new(&device, wgpu::BufferUsages::INDEX),
+            overlay_vertices: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
+            overlay_indices: GrowBuffer::new(&device, wgpu::BufferUsages::INDEX),
             device,
             queue,
             shadow_pipeline,
+            sky_pipeline,
             scene_pipeline,
             haze_pipeline,
+            overlay_pipeline,
             globals,
             globals_group,
             shadow_view,
             shadow_sampler,
-            shadow_group,
+            sky_view,
+            sky_sampler,
+            last_sky_dirs: None,
+            scene_group,
             haze_layout,
             targets: None,
             chunks: HashMap::new(),
@@ -364,8 +461,13 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                 },
-                wgpu::BindGroupEntry { binding: 2, resource: view(&color) },
-                wgpu::BindGroupEntry { binding: 3, resource: view(&depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: view(&self.sky_view) },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: view(&color) },
+                wgpu::BindGroupEntry { binding: 5, resource: view(&depth) },
             ],
         });
         self.targets = Some(Targets { color, depth, haze_inputs, width, height });
@@ -444,22 +546,27 @@ impl Renderer {
         let cam = &engine.camera;
         let aspect = targets.width as f32 / targets.height as f32;
         let sun = engine.sun_dir.try_normalize().unwrap_or(Vec3::Y);
-        let (light_view_proj, light_depth) = Self::light_matrix(&engine.world, sun);
+        let moon = engine.moon_dir.try_normalize().unwrap_or(-sun);
+        let lighting = Lighting::compute(sun, moon, engine.exposure);
+        let (light_view_proj, light_depth) = Self::light_matrix(&engine.world, lighting.shadow_dir);
         let view_proj = cam.view_proj(aspect);
-        let [r, g, b] = engine.sky;
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
-            camera_pos: cam.pos.extend(1.0).to_array(),
-            sun_dir: sun.extend(0.0).to_array(),
-            sky: [r, g, b, 1.0],
-            fog: [cam.far * 0.6, cam.far, self.linear_target as u32 as f32, engine.haze.max(0.0)],
-            light: [
-                engine.ambient.clamp(0.0, 1.0),
+            camera_pos: cam.pos.extend(engine.elapsed).to_array(),
+            sun_dir: sun.extend(lighting.night_factor).to_array(),
+            moon_dir: moon.extend(engine.clouds.clamp(0.0, 1.0)).to_array(),
+            light_dir: lighting.light_dir.extend(lighting.exposure).to_array(),
+            light_color: lighting.light_color.extend(self.linear_target as u32 as f32).to_array(),
+            ambient_sky: lighting.ambient_sky.extend(engine.ambient.clamp(0.0, 1.0)).to_array(),
+            ambient_ground: lighting.ambient_ground.extend(engine.haze.max(0.0)).to_array(),
+            sun_transmittance: lighting.sun_transmittance.extend(engine.haze_range.max(1.0)).to_array(),
+            fog: [
+                cam.far * 0.6,
+                cam.far,
                 SHADOW_BIAS / light_depth,
                 1.0 / SHADOW_SIZE as f32,
-                engine.haze_range.max(1.0),
             ],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
@@ -482,9 +589,13 @@ impl Renderer {
         self.models.retain(|id, _| engine.has_model(*id));
         self.instances.write(&self.device, &self.queue, bytemuck::cast_slice(&matrices));
 
-        let dynamic = engine.dynamic_mesh(targets.width, targets.height);
-        self.dynamic_vertices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.vertices));
-        self.dynamic_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.indices));
+        let debris = engine.debris_mesh();
+        self.dynamic_vertices.write(&self.device, &self.queue, bytemuck::cast_slice(&debris.vertices));
+        self.dynamic_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&debris.indices));
+
+        let overlay = engine.overlay_mesh(targets.width, targets.height);
+        self.overlay_vertices.write(&self.device, &self.queue, bytemuck::cast_slice(&overlay.vertices));
+        self.overlay_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&overlay.indices));
 
         let depth_attachment = |view| {
             Some(wgpu::RenderPassDepthStencilAttachment {
@@ -530,21 +641,32 @@ impl Renderer {
             pass.set_pipeline(&self.shadow_pipeline);
             draw_solids(&mut pass);
         }
+        if self.last_sky_dirs != Some((sun, moon)) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sky"),
+                color_attachments: &[color_attachment(&self.sky_view, wgpu::Color::BLACK)],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.draw(0..3, 0..1);
+            self.last_sky_dirs = Some((sun, moon));
+        }
         {
-            let sky = wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
-                color_attachments: &[color_attachment(&targets.color, sky)],
+                color_attachments: &[color_attachment(&targets.color, wgpu::Color::BLACK)],
                 depth_stencil_attachment: depth_attachment(&targets.depth),
                 ..Default::default()
             });
             pass.set_pipeline(&self.scene_pipeline);
-            pass.set_bind_group(1, &self.shadow_group, &[]);
+            pass.set_bind_group(1, &self.scene_group, &[]);
             draw_solids(&mut pass);
-            if !dynamic.indices.is_empty() {
+            if !debris.indices.is_empty() {
                 pass.set_vertex_buffer(0, self.dynamic_vertices.buffer.slice(..));
                 pass.set_index_buffer(self.dynamic_indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..dynamic.indices.len() as u32, 0, 0..1);
+                pass.draw_indexed(0..debris.indices.len() as u32, 0, 0..1);
             }
         }
         {
@@ -558,6 +680,24 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_bind_group(1, &targets.haze_inputs, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if !overlay.indices.is_empty() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.overlay_pipeline);
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_vertex_buffer(0, self.overlay_vertices.buffer.slice(..));
+            pass.set_index_buffer(self.overlay_indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..overlay.indices.len() as u32, 0, 0..1);
         }
         self.queue.submit([encoder.finish()]);
     }
@@ -689,9 +829,9 @@ mod tests {
         let px = |pixels: &[[u8; 4]], x: u32, y: u32| pixels[(y * W + x) as usize];
 
         save("before.bmp", &before);
-        // Top corner is sky.
+        // Top corner is sky (blue overhead).
         let sky = px(&before, 2, 2);
-        assert!(sky[2] > sky[0] && sky[2] > 200, "sky pixel {sky:?}");
+        assert!(sky[2] > sky[0] + 20 && sky[2] > 120, "sky pixel {sky:?}");
         // Low in the picture is green ground.
         let ground = px(&before, W / 2, H - 10);
         assert!(ground[1] > ground[0] && ground[1] > ground[2], "ground pixel {ground:?}");
@@ -821,6 +961,132 @@ mod light_tests {
         let (a, b) = (pixel_of(&e, &clear, in_beam), pixel_of(&e, &clear, above_beam));
         assert!(brightness(a).abs_diff(brightness(b)) < 20, "clear air differs: {a:?} {b:?}");
     }
+
+    #[test]
+    fn sky_at_noon_sunset_dusk_and_midnight() {
+        let mut e = Engine::new(&crate::engine::Config { world_chunks: IVec3::new(2, 1, 2), ..Default::default() });
+        e.palette.set(1, [80, 160, 70], 1);
+        e.palette.set(2, [190, 90, 65], 1);
+        for z in 0..64 {
+            for x in 0..64 {
+                for y in 0..4 {
+                    e.world.set(IVec3::new(x, y, z), 1);
+                }
+            }
+        }
+        // A pillar in the middle of the field so midnight ground shadow is visible.
+        for y in 4..16 {
+            for z in 28..34 {
+                for x in 28..34 {
+                    e.world.set(IVec3::new(x, y, z), 2);
+                }
+            }
+        }
+        let (w, h) = (640u32, 360u32);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
+        let px = |pixels: &[[u8; 4]], x: u32, y: u32| pixels[(y * w + x) as usize];
+
+        // 1. Noon: look slightly up towards the sun so both zenith, horizon and sun disc are visible.
+        e.clouds = 0.0; // clear sky for deterministic sky-colour assertions
+        e.crosshair = true;
+        e.show_fps = false;
+        e.set_time_of_day(12.0);
+        e.camera.pos = Vec3::new(32.0, 12.0, 8.0);
+        e.camera.yaw = std::f32::consts::PI; // facing +Z (where noon sun sits)
+        e.camera.pitch = 0.55;
+        let Some(noon) = snapshot(&e, w, h) else { return };
+        save_bmp(&dir.join("sky-noon.bmp"), w, h, &noon).unwrap();
+        // Zenith (top of frame, away from sun) is blue and darker than the horizon.
+        let zenith = px(&noon, 20, 8);
+        let horizon = px(&noon, 20, h - 8);
+        assert!(zenith[2] > zenith[0] + 25, "noon zenith should be blue: {zenith:?}");
+        assert!(brightness(horizon) > brightness(zenith), "horizon {horizon:?} brighter than zenith {zenith:?}");
+        // Sun disc is the brightest thing in the picture.
+        let max_px = noon.iter().copied().max_by_key(|&p| brightness(p)).unwrap();
+        assert!(brightness(max_px) >= 740, "sun disc should be near white: {max_px:?}");
+        let crosshair_noon = px(&noon, w / 2, h / 2);
+        assert_eq!(crosshair_noon, [255, 255, 255, 255]);
+
+        // 2. Sunset (17:53): look towards +X (where the sun sets) with clouds on for visual check.
+        e.clouds = 0.35;
+        e.set_time_of_day(17.88);
+        e.camera.pos = Vec3::new(8.0, 20.0, 32.0);
+        e.camera.yaw = -std::f32::consts::FRAC_PI_2; // facing +X (towards sunset)
+        e.camera.pitch = 0.05;
+        let sunset_towards = snapshot(&e, w, h).unwrap();
+        save_bmp(&dir.join("sky-sunset.bmp"), w, h, &sunset_towards).unwrap();
+        // Clear sky check for warm colour near sun vs opposite sky.
+        e.clouds = 0.0;
+        let sunset_clear = snapshot(&e, w, h).unwrap();
+        let near_sun = px(&sunset_clear, w / 2 + 24, h / 2 - 4);
+        assert!(near_sun[0] > near_sun[2] + 30, "sunset near sun should be warm: {near_sun:?}");
+        e.camera.yaw = std::f32::consts::FRAC_PI_2; // facing -X (opposite sunset)
+        let sunset_away = snapshot(&e, w, h).unwrap();
+        let opposite = px(&sunset_away, w / 2 + 24, h / 2 - 4);
+        assert!(
+            brightness(near_sun) > brightness(opposite),
+            "sunset near sun {near_sun:?} should be brighter than opposite {opposite:?}"
+        );
+
+        // 3. Dusk (18:20): save for visual inspection.
+        e.clouds = 0.35;
+        e.set_time_of_day(18.33);
+        e.camera.yaw = -std::f32::consts::FRAC_PI_2;
+        e.camera.pitch = 0.15;
+        let dusk = snapshot(&e, w, h).unwrap();
+        save_bmp(&dir.join("sky-dusk.bmp"), w, h, &dusk).unwrap();
+
+        // 4. Midnight (0:00): dark sky, crosshair keeps exact white, lit ground distinguishable from shadow.
+        e.clouds = 0.25;
+        e.set_time_of_day(0.0);
+        e.camera.pos = Vec3::new(32.0, 18.0, 54.0);
+        e.camera.yaw = 0.0; // looking -Z towards the pillar and the moon
+        e.camera.pitch = -0.15;
+        let midnight = snapshot(&e, w, h).unwrap();
+        save_bmp(&dir.join("sky-midnight.bmp"), w, h, &midnight).unwrap();
+        let night_sky = px(&midnight, 20, 10);
+        assert!(brightness(night_sky) < 160, "midnight sky should be dark: {night_sky:?}");
+        // Crosshair has the exact same colour at noon and midnight.
+        let crosshair_midnight = px(&midnight, w / 2, h / 2);
+        assert_eq!(crosshair_midnight, crosshair_noon);
+
+        // Look down at the ground around the pillar at midnight: lit ground > shadowed ground.
+        e.crosshair = false;
+        e.camera.pos = Vec3::new(31.0, 42.0, 31.0);
+        e.camera.yaw = 0.0;
+        e.camera.pitch = -1.55;
+        let night_ground = snapshot(&e, 256, 256).unwrap();
+        save_bmp(&dir.join("sky-midnight-ground.bmp"), 256, 256, &night_ground).unwrap();
+        // Ground pixels exist in both lit and shadowed luminance bands.
+        let mut lums: Vec<u32> = night_ground.iter().map(|&p| brightness(p)).collect();
+        lums.sort_unstable();
+        let dark_q = lums[lums.len() / 50];
+        let lit_q = lums[lums.len() * 9 / 10];
+        assert!(lit_q > dark_q + 40 && lit_q > 50, "midnight ground dark {dark_q} lit {lit_q}");
+    }
+
+    #[test]
+    fn beam_is_warmer_at_sunset_than_at_noon() {
+        let mut e = window_scene();
+        e.haze = 0.03;
+        e.haze_range = 100.0;
+        // High sun (noon-like, coming from +X/+Y).
+        e.sun_dir = Vec3::new(1.0, 1.2, 0.0).normalize();
+        let Some(noon_beam) = snapshot(&e, 256, 256) else { return };
+        // Low sun (sunset-like, coming from +X barely above horizon).
+        e.sun_dir = Vec3::new(1.0, 0.14, 0.0).normalize();
+        let sunset_beam = snapshot(&e, 256, 256).unwrap();
+        save("shaft-noon.bmp", 256, &noon_beam);
+        save("shaft-sunset.bmp", 256, &sunset_beam);
+        // Sample inside the shaft for each sun angle.
+        let p_noon = pixel_of(&e, &noon_beam, Vec3::new(35.0, 10.0, 32.0));
+        let p_sunset = pixel_of(&e, &sunset_beam, Vec3::new(30.0, 14.5, 32.0));
+        let warmth = |p: [u8; 4]| p[0] as f32 / (p[2].max(1) as f32);
+        assert!(
+            warmth(p_sunset) > warmth(p_noon) + 0.15,
+            "sunset beam {p_sunset:?} should be warmer than noon beam {p_noon:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -948,5 +1214,66 @@ mod snapshot_tests {
         assert_eq!(&bytes[..2], b"BM");
         assert_eq!(bytes.len(), 54 + 8);
         assert_eq!(&bytes[54..58], &[3, 2, 1, 255]); // stored blue first
+    }
+
+    /// Measures steady-state GPU frame time at 2560x1440 (Retina default window size).
+    #[test]
+    #[ignore]
+    fn frame_time_at_retina_resolution() {
+        let mut engine = Engine::new(&crate::engine::Config {
+            world_chunks: IVec3::new(12, 3, 12),
+            ..Default::default()
+        });
+        engine.palette.set(1, [96, 168, 78], 1);
+        for z in 0..384 {
+            for x in 0..384 {
+                engine.world.set(IVec3::new(x, 16, z), 1);
+            }
+        }
+        engine.set_time_of_day(16.25);
+        engine.day_length = 600.0;
+        engine.haze = 0.0045;
+        engine.haze_range = 40.0;
+        engine.camera.pos = Vec3::new(192.0, 35.0, 250.0);
+        engine.camera.far = 520.0;
+        engine.camera.pitch = -0.12;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut renderer = Renderer::new(device, queue, format);
+        renderer.remesh_all(&engine.world, &engine.palette);
+        let (w, h) = (2560, 1440);
+        renderer.resize(w, h);
+        let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bench"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        // Warmup
+        for _ in 0..5 {
+            engine.step_effects(1.0 / 60.0);
+            renderer.draw(&engine, &view);
+        }
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let frames = 30;
+        let t0 = std::time::Instant::now();
+        for _ in 0..frames {
+            engine.step_effects(1.0 / 60.0);
+            renderer.draw(&engine, &view);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        eprintln!("2560x1440 steady-state frame time (with sky LUT + HDR beams): {ms:.2} ms ({:.1} fps)", 1000.0 / ms);
+        assert!(ms < 16.6, "frame time {ms:.2} ms exceeds 60 Hz budget");
     }
 }

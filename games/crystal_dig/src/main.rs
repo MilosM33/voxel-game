@@ -35,6 +35,10 @@ const CAMERA_RISE: f32 = 1.2;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
 /// Falling below this height puts the player back at the start.
 const FALL_LIMIT: f32 = -20.0;
+/// Real seconds for a full 24-hour day (~10 minutes).
+const DAY_LENGTH: f32 = 600.0;
+/// Hours per second moved while `[` or `]` is held.
+const CLOCK_SPEED: f32 = 4.0;
 
 // Palette entries for things that are not terrain.
 const SKIN: Voxel = 7;
@@ -302,6 +306,10 @@ impl Game for CrystalDig {
         engine.palette.set(BOMB_SHELL, [34, 34, 40], 1);
         engine.palette.set(BOMB_FUSE_TIP, [246, 150, 40], 1);
         engine.gravity = GRAVITY;
+        engine.set_time_of_day(9.5);
+        engine.day_length = DAY_LENGTH;
+        engine.haze = 0.0025;
+        engine.haze_range = 30.0;
         engine.camera.far = 220.0;
         engine.camera.pitch = -0.35;
         self.player_model = Some(engine.add_model(&player_shape()));
@@ -311,6 +319,14 @@ impl Game for CrystalDig {
     fn update(&mut self, engine: &mut Engine, dt: f32) {
         if engine.input.key_pressed(KeyCode::KeyR) {
             self.restart(engine);
+        }
+        if engine.input.key_pressed(KeyCode::KeyT) {
+            engine.day_length = if engine.day_length > 0.0 { 0.0 } else { DAY_LENGTH };
+        }
+        let scrub = engine.input.key_down(KeyCode::BracketRight) as i32 as f32
+            - engine.input.key_down(KeyCode::BracketLeft) as i32 as f32;
+        if scrub != 0.0 {
+            engine.set_time_of_day(engine.time_of_day + scrub * CLOCK_SPEED * dt);
         }
         let look = engine.input.mouse_delta() * MOUSE_SENSITIVITY;
         engine.camera.look(-look.x, -look.y);
@@ -387,6 +403,7 @@ mod tests {
     fn run(game: &mut CrystalDig, engine: &mut Engine, ticks: usize) {
         for _ in 0..ticks {
             game.update(engine, TICK);
+            engine.step_effects(TICK);
         }
     }
 
