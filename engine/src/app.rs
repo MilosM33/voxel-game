@@ -80,6 +80,7 @@ impl Screen {
             engine.world.take_dirty(usize::MAX);
         }
         self.renderer.remesh(&mut engine.world, &engine.palette, REMESH_PER_FRAME);
+        engine.set_rendered_chunk_voxels(self.renderer.rendered_chunk_voxels());
 
         use wgpu::CurrentSurfaceTexture as Frame;
         let (frame, reconfigure) = match self.surface.get_current_texture() {

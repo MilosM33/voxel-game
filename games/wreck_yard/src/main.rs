@@ -1,9 +1,9 @@
 //! Wreck Yard: a voxel farm world where everything is built from small cubes and all of it
 //! breaks. Shoot it, blow it up, or drive the high-detail tractor through it.
 //!
-//! On foot: W A S D walk, Space jump, mouse aim, left button shoot, right button or G
-//! throw a grenade, E climb into the tractor when close. In the tractor: W S drive,
-//! A D steer, E get out. R rebuilds the farm.
+//! On foot: W A S D walk, Space jump, mouse aim, 1-5 or Q switch weapons, left button fire,
+//! right button or G throw a grenade (right button or F detonates planted C4), E climb into
+//! the tractor when close. In the tractor: W S drive, A D steer, E get out. R rebuilds the farm.
 
 mod models;
 mod palette;
@@ -28,6 +28,26 @@ const BULLET_RADIUS: f32 = 1.7;
 const BULLET_REACH: f32 = 420.0;
 const SHOT_GAP: f32 = 0.11;
 
+const SHOTGUN_POWER: u8 = 2;
+const SHOTGUN_RADIUS: f32 = 1.6;
+const SHOTGUN_GAP: f32 = 0.55;
+
+const ROCKET_POWER: u8 = 3;
+const ROCKET_RADIUS: f32 = 14.0;
+const ROCKET_SPEED: f32 = 140.0;
+const ROCKET_GAP: f32 = 0.8;
+const ROCKET_LIFE: f32 = 5.0;
+
+const C4_POWER: u8 = 3;
+const C4_RADIUS: f32 = 16.0;
+const C4_SPEED: f32 = 55.0;
+const C4_GAP: f32 = 0.45;
+
+const RAILGUN_POWER: u8 = 3;
+const RAILGUN_RADIUS: f32 = 2.4;
+const RAILGUN_RANGE: f32 = 160.0;
+const RAILGUN_GAP: f32 = 0.9;
+
 const GRENADE_POWER: u8 = 3;
 const GRENADE_RADIUS: f32 = 9.0;
 const GRENADE_FUSE: f32 = 2.5;
@@ -39,7 +59,8 @@ const TRACTOR_HALF: Vec3 = Vec3::new(10.5, 14.5, 18.0);
 /// Height of the vehicle's rigid-body origin (centre of the hull box) above the ground
 /// when standing on its wheels: the hull spans y = 5..26 of the model.
 const BODY_ORIGIN_Y: f32 = 15.5;
-const TRACTOR_HULL_HALF: Vec3 = Vec3::new(7.5, 10.5, 17.5);
+const TRACTOR_HULL_HALF: Vec3 = Vec3::new(9.5, 10.5, 18.0);
+const TRACTOR_DAMAGE_GAP: f32 = 0.12;
 const TRACTOR_MASS: f32 = 400.0;
 const WHEEL_REST: f32 = 3.5;
 const WHEEL_TRAVEL: f32 = 2.5;
@@ -71,10 +92,92 @@ struct Parts {
     wheel_half_grids: [Vec3; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Weapon {
+    Rifle,
+    Shotgun,
+    RocketLauncher,
+    C4,
+    Railgun,
+}
+
+impl Weapon {
+    fn next(self) -> Self {
+        match self {
+            Weapon::Rifle => Weapon::Shotgun,
+            Weapon::Shotgun => Weapon::RocketLauncher,
+            Weapon::RocketLauncher => Weapon::C4,
+            Weapon::C4 => Weapon::Railgun,
+            Weapon::Railgun => Weapon::Rifle,
+        }
+    }
+
+    fn cooldown(self) -> f32 {
+        match self {
+            Weapon::Rifle => SHOT_GAP,
+            Weapon::Shotgun => SHOTGUN_GAP,
+            Weapon::RocketLauncher => ROCKET_GAP,
+            Weapon::C4 => C4_GAP,
+            Weapon::Railgun => RAILGUN_GAP,
+        }
+    }
+
+    fn model(self) -> voxel_engine::VoxelGrid {
+        match self {
+            Weapon::Rifle => models::gun(),
+            Weapon::Shotgun => models::shotgun(),
+            Weapon::RocketLauncher => models::rocket_launcher(),
+            Weapon::C4 => models::c4_detonator(),
+            Weapon::Railgun => models::railgun(),
+        }
+    }
+
+    fn hold_pivot(self) -> Vec3 {
+        match self {
+            Weapon::Rifle => Vec3::new(1.0, 1.5, 9.0),
+            Weapon::Shotgun => Vec3::new(1.5, 1.5, 10.0),
+            Weapon::RocketLauncher => Vec3::new(2.0, 2.0, 10.0),
+            Weapon::C4 => Vec3::new(1.5, 1.5, 2.5),
+            Weapon::Railgun => Vec3::new(1.5, 1.5, 11.0),
+        }
+    }
+}
+
 struct Grenade {
     body: Body,
     model: ModelId,
     fuse: f32,
+}
+
+struct Rocket {
+    pos: Vec3,
+    vel: Vec3,
+    model: ModelId,
+    life: f32,
+}
+
+#[derive(Clone, Copy)]
+enum C4Anchor {
+    Flying(Body),
+    World(Vec3),
+    /// Stuck to the tractor in tractor-local space (relative to `tractor.matrix()`).
+    Tractor(Vec3),
+}
+
+struct C4Charge {
+    anchor: C4Anchor,
+    model: ModelId,
+    age: f32,
+}
+
+fn fmt_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else {
+        format!("{n}")
+    }
 }
 
 fn tractor_start_pos() -> Vec3 {
@@ -117,9 +220,13 @@ struct WreckYard {
     player: Body,
     tractor: Vehicle,
     driving: bool,
+    weapon: Weapon,
     grenades: Vec<Grenade>,
+    rockets: Vec<Rocket>,
+    c4_charges: Vec<C4Charge>,
     shot_wait: f32,
     grenade_wait: f32,
+    tractor_damage_wait: f32,
     /// Cubes knocked out of the farm so far.
     wrecked: usize,
 }
@@ -135,15 +242,28 @@ impl WreckYard {
             player: new_player(),
             tractor: new_tractor(),
             driving: false,
+            weapon: Weapon::Rifle,
             grenades: Vec::new(),
+            rockets: Vec::new(),
+            c4_charges: Vec::new(),
             shot_wait: 0.0,
             grenade_wait: 0.0,
+            tractor_damage_wait: 0.0,
             wrecked: 0,
         }
     }
 
     fn parts(&self) -> Parts {
         self.parts.expect("init runs before anything else")
+    }
+
+    fn select_weapon(&mut self, engine: &mut Engine, weapon: Weapon) {
+        if self.weapon == weapon {
+            return;
+        }
+        self.weapon = weapon;
+        let parts = self.parts();
+        engine.edit_model(parts.gun, |grid| *grid = weapon.model());
     }
 
     /// Puts the farm, the tractor and the player back as they were.
@@ -154,6 +274,12 @@ impl WreckYard {
         for grenade in self.grenades.drain(..) {
             engine.remove_model(grenade.model);
         }
+        for rocket in self.rockets.drain(..) {
+            engine.remove_model(rocket.model);
+        }
+        for charge in self.c4_charges.drain(..) {
+            engine.remove_model(charge.model);
+        }
         let parts = self.parts();
         engine.edit_model(parts.tractor, |grid| *grid = models::tractor_body());
         for (id, &(_, rear, left)) in parts.wheels.iter().zip(&models::WHEELS) {
@@ -162,13 +288,34 @@ impl WreckYard {
         self.player = new_player();
         self.tractor = new_tractor();
         self.driving = false;
+        self.tractor_damage_wait = 0.0;
         self.wrecked = 0;
         self.place_models(engine);
     }
 
-    fn title(&self) -> String {
-        let hint = if self.driving { "E: get out" } else { "E: tractor   G: grenade" };
-        format!("Wreck Yard   |   wrecked {} cubes   |   {hint}   R: rebuild", self.wrecked)
+    fn title(&self, engine: &Engine) -> String {
+        let mode = if self.driving {
+            "Driving".to_string()
+        } else {
+            match self.weapon {
+                Weapon::Rifle => "[1] Rifle".to_string(),
+                Weapon::Shotgun => "[2] Shotgun".to_string(),
+                Weapon::RocketLauncher => "[3] Rocket".to_string(),
+                Weapon::C4 => format!("[4] C4 ({})", self.c4_charges.len()),
+                Weapon::Railgun => "[5] Railgun".to_string(),
+            }
+        };
+        let voxels = format!(
+            "{} / {} rendered",
+            fmt_count(engine.total_solid_voxels()),
+            fmt_count(engine.rendered_voxels()),
+        );
+        let hint = if self.driving {
+            "E: get out  R: rebuild"
+        } else {
+            "1-5: weapon  G: grenade  E: tractor  R: rebuild"
+        };
+        format!("Wreck Yard  |  {mode}  |  {voxels}  |  wrecked {} cubes  |  {hint}", self.wrecked)
     }
 
     /// Where the gun fires from; inside the player's own box, so never inside a wall.
@@ -205,14 +352,38 @@ impl WreckYard {
         from + cam.forward() * distance
     }
 
-    /// Fires one bullet from the head towards whatever the crosshair is on.
-    /// Returns how many cubes it knocked out.
+    /// Fires the active weapon from the head towards whatever the crosshair is on.
+    /// Returns how many cubes it immediately knocked out.
     fn shoot(&mut self, engine: &mut Engine) -> usize {
-        let parts = self.parts();
         let head = self.head();
         let Some(dir) = (self.aim_point(engine) - head).try_normalize() else {
             return 0;
         };
+        match self.weapon {
+            Weapon::Rifle => self.fire_pellet(engine, head, dir, BULLET_RADIUS, BULLET_POWER, [1.0, 0.92, 0.5]),
+            Weapon::Shotgun => self.fire_shotgun(engine, head, dir),
+            Weapon::RocketLauncher => {
+                self.launch_rocket(engine, head, dir);
+                0
+            }
+            Weapon::C4 => {
+                self.throw_c4(engine, head, dir);
+                0
+            }
+            Weapon::Railgun => self.fire_railgun(engine, head, dir),
+        }
+    }
+
+    fn fire_pellet(
+        &mut self,
+        engine: &mut Engine,
+        head: Vec3,
+        dir: Vec3,
+        radius: f32,
+        power: u8,
+        tracer_color: [f32; 3],
+    ) -> usize {
+        let parts = self.parts();
         let in_world = raycast(&engine.world, head, dir, BULLET_REACH);
         let on_model = engine.raycast_models(head, dir, BULLET_REACH, &[parts.person, parts.gun]);
         let world_distance = in_world.map_or(f32::INFINITY, |h| h.distance);
@@ -221,7 +392,7 @@ impl WreckYard {
         match on_model {
             Some(hit) if hit.distance < world_distance => {
                 reach = hit.distance;
-                let removed = engine.carve_model_sphere(hit.id, hit.point + dir * 0.5, BULLET_RADIUS, BULLET_POWER);
+                let removed = engine.carve_model_sphere(hit.id, hit.point + dir * 0.5, radius, power);
                 engine.debris.burst_at(&removed, hit.point - dir * 2.0, 26.0, &engine.palette);
                 knocked = removed.len();
             }
@@ -229,15 +400,201 @@ impl WreckYard {
                 reach = world_distance.min(BULLET_REACH);
                 if in_world.is_some() {
                     let at = head + dir * (world_distance + 0.6);
-                    knocked = self.break_world(engine, at, BULLET_RADIUS, BULLET_POWER, 26.0);
+                    knocked = self.break_world(engine, at, radius, power, 26.0);
                 }
             }
         }
         let muzzle = head + dir * 6.0;
         let mut along = 0.0;
         while along < (reach - 6.0).min(160.0) {
-            engine.debris.spawn_timed(muzzle + dir * along, dir * 60.0, [1.0, 0.92, 0.5], 0.05);
+            engine.debris.spawn_timed(muzzle + dir * along, dir * 60.0, tracer_color, 0.05);
             along += 5.0;
+        }
+        knocked
+    }
+
+    fn fire_shotgun(&mut self, engine: &mut Engine, head: Vec3, dir: Vec3) -> usize {
+        let ref_up = if dir.y.abs() < 0.95 { Vec3::Y } else { Vec3::X };
+        let right = dir.cross(ref_up).normalize();
+        let up = right.cross(dir);
+        const OFFSETS: [(f32, f32); 9] = [
+            (0.0, 0.0),
+            (0.065, 0.0),
+            (-0.065, 0.0),
+            (0.0, 0.065),
+            (0.0, -0.065),
+            (0.048, 0.048),
+            (-0.048, 0.048),
+            (0.048, -0.048),
+            (-0.048, -0.048),
+        ];
+        let mut total = 0;
+        for (ox, oy) in OFFSETS {
+            let pdir = (dir + right * ox + up * oy).normalize();
+            total += self.fire_pellet(engine, head, pdir, SHOTGUN_RADIUS, SHOTGUN_POWER, [1.0, 0.72, 0.32]);
+        }
+        total
+    }
+
+    fn launch_rocket(&mut self, engine: &mut Engine, head: Vec3, dir: Vec3) {
+        let pos = head + dir * 4.0;
+        let model = engine.add_model(&models::rocket());
+        let yaw = (-dir.x).atan2(-dir.z);
+        let pitch = dir.y.clamp(-1.0, 1.0).asin();
+        let m = Mat4::from_translation(pos)
+            * Mat4::from_rotation_y(yaw)
+            * Mat4::from_rotation_x(pitch)
+            * Mat4::from_translation(-Vec3::new(1.5, 1.5, 3.5));
+        engine.set_model_matrix(model, m);
+        self.rockets.push(Rocket { pos, vel: dir * ROCKET_SPEED, model, life: ROCKET_LIFE });
+    }
+
+    fn update_rockets(&mut self, engine: &mut Engine, dt: f32) {
+        let parts = self.parts();
+        let mut blasts = Vec::new();
+        self.rockets.retain_mut(|r| {
+            r.life -= dt;
+            let Some(dir) = r.vel.try_normalize() else {
+                engine.remove_model(r.model);
+                return false;
+            };
+            let step_len = r.vel.length() * dt;
+            let in_world = raycast(&engine.world, r.pos, dir, step_len + 0.5);
+            let on_model = engine.raycast_models(r.pos, dir, step_len + 0.5, &[parts.person, parts.gun, r.model]);
+            let world_dist = in_world.map_or(f32::INFINITY, |h| h.distance);
+            let hit_point = match on_model {
+                Some(hit) if hit.distance < world_dist => Some(hit.point),
+                _ => in_world.map(|h| r.pos + dir * h.distance),
+            };
+            if let Some(at) = hit_point {
+                engine.remove_model(r.model);
+                blasts.push(at);
+                return false;
+            }
+            if r.life <= 0.0 || r.pos.y < -40.0 {
+                engine.remove_model(r.model);
+                return false;
+            }
+            r.pos += r.vel * dt;
+            let yaw = (-dir.x).atan2(-dir.z);
+            let pitch = dir.y.clamp(-1.0, 1.0).asin();
+            let m = Mat4::from_translation(r.pos)
+                * Mat4::from_rotation_y(yaw)
+                * Mat4::from_rotation_x(pitch)
+                * Mat4::from_translation(-Vec3::new(1.5, 1.5, 3.5));
+            engine.set_model_matrix(r.model, m);
+            // Spark & smoke trail
+            let tail = r.pos - dir * 3.5;
+            engine.debris.spawn_timed(tail, -dir * 12.0, [1.0, 0.55, 0.15], 0.15);
+            engine.debris.spawn_timed(tail - dir * 1.5, Vec3::Y * 4.0, [0.75, 0.75, 0.75], 0.35);
+            true
+        });
+        for at in blasts {
+            self.explode_at(engine, at, ROCKET_RADIUS, ROCKET_POWER);
+        }
+    }
+
+    fn throw_c4(&mut self, engine: &mut Engine, head: Vec3, dir: Vec3) {
+        let mut body = Body::new(head + dir * 3.0, Vec3::splat(0.8));
+        body.vel = dir * C4_SPEED + Vec3::Y * 10.0;
+        let model = engine.add_model(&models::c4_charge());
+        engine.set_model_transform(model, Transform { pos: body.pos - Vec3::Y * 0.8, yaw: 0.0, scale: 0.7 });
+        self.c4_charges.push(C4Charge { anchor: C4Anchor::Flying(body), model, age: 0.0 });
+    }
+
+    fn update_c4(&mut self, engine: &mut Engine, dt: f32) {
+        let parts = self.parts();
+        let tractor_mat = self.tractor.matrix();
+        let tractor_inv = tractor_mat.inverse();
+        let tractor_yaw = self.tractor.yaw();
+        self.c4_charges.retain_mut(|c| {
+            c.age += dt;
+            if let C4Anchor::Flying(mut body) = c.anchor {
+                let before = body.pos;
+                let wanted = body.vel * dt;
+                if let Some(dir) = wanted.try_normalize() {
+                    let dist = wanted.length() + 0.8;
+                    if let Some(hit) = engine.raycast_models(before, dir, dist, &[parts.person, parts.gun, c.model]) {
+                        let is_tractor = hit.id == parts.tractor || parts.wheels.contains(&hit.id);
+                        if is_tractor {
+                            let local = tractor_inv.transform_point3(hit.point);
+                            c.anchor = C4Anchor::Tractor(local);
+                        } else {
+                            c.anchor = C4Anchor::World(hit.point);
+                        }
+                    }
+                }
+                if matches!(c.anchor, C4Anchor::Flying(_)) {
+                    step_body(&engine.world, &mut body, GRAVITY, dt);
+                    let moved = body.pos - before;
+                    let stopped = body.on_ground
+                        || (moved.x - wanted.x).abs() > 0.01
+                        || (moved.z - wanted.z).abs() > 0.01
+                        || (wanted.y > 0.0 && body.vel.y <= 0.0);
+                    if body.pos.y < -40.0 {
+                        engine.remove_model(c.model);
+                        return false;
+                    }
+                    c.anchor = if stopped { C4Anchor::World(body.pos) } else { C4Anchor::Flying(body) };
+                }
+            }
+            let (pos, yaw) = match c.anchor {
+                C4Anchor::Flying(b) => (b.pos - Vec3::Y * 0.8, c.age * 5.0),
+                C4Anchor::World(p) => (p - Vec3::Y * 0.6, 0.0),
+                C4Anchor::Tractor(local) => (tractor_mat.transform_point3(local) - Vec3::Y * 0.6, tractor_yaw),
+            };
+            engine.set_model_transform(c.model, Transform { pos, yaw, scale: 0.7 });
+            true
+        });
+    }
+
+    fn detonate_c4(&mut self, engine: &mut Engine) -> usize {
+        let tractor_mat = self.tractor.matrix();
+        let charges: Vec<C4Charge> = self.c4_charges.drain(..).collect();
+        let mut total = 0;
+        for c in charges {
+            engine.remove_model(c.model);
+            let pos = match c.anchor {
+                C4Anchor::Flying(b) => b.pos,
+                C4Anchor::World(p) => p,
+                C4Anchor::Tractor(local) => tractor_mat.transform_point3(local),
+            };
+            total += self.explode_at(engine, pos, C4_RADIUS, C4_POWER);
+        }
+        total
+    }
+
+    fn fire_railgun(&mut self, engine: &mut Engine, head: Vec3, dir: Vec3) -> usize {
+        let parts = self.parts();
+        let mut knocked = 0;
+        let mut all_removed = Vec::new();
+        let mut dist = 4.0_f32;
+        let mut step_idx = 0usize;
+        while dist <= RAILGUN_RANGE {
+            let at = head + dir * dist;
+            let removed = engine.world.carve_sphere(at, RAILGUN_RADIUS, RAILGUN_POWER, &engine.palette);
+            if !removed.is_empty() {
+                engine.debris.burst(&removed, at, 36.0, &engine.palette);
+                self.wrecked += removed.len();
+                knocked += removed.len();
+                all_removed.extend_from_slice(&removed);
+            }
+            if (at - self.tractor.pos).length() < 30.0 {
+                for id in std::iter::once(parts.tractor).chain(parts.wheels) {
+                    let m_removed = engine.carve_model_sphere(id, at, RAILGUN_RADIUS, RAILGUN_POWER);
+                    if !m_removed.is_empty() {
+                        engine.debris.burst_at(&m_removed, at, 36.0, &engine.palette);
+                        knocked += m_removed.len();
+                    }
+                }
+            }
+            let color = if step_idx % 2 == 0 { [0.35, 0.92, 1.0] } else { [0.95, 0.98, 1.0] };
+            engine.debris.spawn_timed(at, dir * 20.0, color, 0.25);
+            dist += 2.0;
+            step_idx += 1;
+        }
+        if !all_removed.is_empty() {
+            engine.settle(&all_removed);
         }
         knocked
     }
@@ -252,16 +609,21 @@ impl WreckYard {
         removed.len()
     }
 
-    /// A grenade going off: a big hole in the world and in the tractor if it is close.
-    fn explode(&mut self, engine: &mut Engine, at: Vec3) -> usize {
+    /// An explosion of configurable radius and power: carves the world and the tractor if close.
+    fn explode_at(&mut self, engine: &mut Engine, at: Vec3, radius: f32, power: u8) -> usize {
         let parts = self.parts();
         let mut dented = 0;
         for id in std::iter::once(parts.tractor).chain(parts.wheels) {
-            let knocked = engine.carve_model_sphere(id, at, GRENADE_RADIUS, GRENADE_POWER);
+            let knocked = engine.carve_model_sphere(id, at, radius, power);
             engine.debris.burst_at(&knocked, at, 45.0, &engine.palette);
             dented += knocked.len();
         }
-        self.break_world(engine, at, GRENADE_RADIUS, GRENADE_POWER, 45.0) + dented
+        self.break_world(engine, at, radius, power, 45.0) + dented
+    }
+
+    /// A grenade going off: a big hole in the world and in the tractor if it is close.
+    fn explode(&mut self, engine: &mut Engine, at: Vec3) -> usize {
+        self.explode_at(engine, at, GRENADE_RADIUS, GRENADE_POWER)
     }
 
     fn throw_grenade(&mut self, engine: &mut Engine) {
@@ -300,6 +662,8 @@ impl WreckYard {
     /// One step of vehicle physics. Whatever the tractor is fast enough to break, it
     /// breaks. Returns how many cubes it knocked out.
     fn step_tractor(&mut self, engine: &mut Engine, controls: Controls, dt: f32) -> usize {
+        let pre_speed = self.tractor.speed();
+        self.tractor_damage_wait = (self.tractor_damage_wait - dt).max(0.0);
         let removed = self.tractor.step(&mut engine.world, &engine.palette, controls, GRAVITY, dt);
 
         // Keep the tractor on the map.
@@ -330,6 +694,57 @@ impl WreckYard {
             engine.settle(&removed);
             self.wrecked += removed.len();
         }
+
+        // Sync tractor & wheel matrices before applying collision self-damage.
+        self.place_tractor_models(engine);
+
+        if self.tractor_damage_wait <= 0.0 {
+            let parts = self.parts();
+            let mut damaged = false;
+            for impact in self.tractor.impacts() {
+                if impact.speed >= 12.0 && (impact.normal.y < 0.7 || impact.speed >= 30.0) {
+                    let at = impact.point - impact.normal * 0.5;
+                    let radius = ((impact.speed - 10.0) * 0.08).clamp(1.2, 2.8);
+                    let power = if impact.speed >= 18.0 { palette::HARD } else { palette::SOFT };
+                    for id in std::iter::once(parts.tractor).chain(parts.wheels) {
+                        let chipped = engine.carve_model_sphere(id, at, radius, power);
+                        if !chipped.is_empty() {
+                            engine.debris.burst_at(&chipped, at, 16.0 + impact.speed * 0.4, &engine.palette);
+                            damaged = true;
+                        }
+                    }
+                }
+            }
+            if !damaged && pre_speed >= RAM_SPEED && !removed.is_empty() {
+                let mut hard_sum = Vec3::ZERO;
+                let mut hard_count = 0usize;
+                for &(p, v) in &removed {
+                    if engine.palette.hardness(v) >= palette::HARD {
+                        hard_sum += p.as_vec3() + 0.5;
+                        hard_count += 1;
+                    }
+                }
+                if hard_count > 0 {
+                    let centroid = hard_sum / hard_count as f32;
+                    let to_center = (self.tractor.pos - centroid)
+                        .try_normalize()
+                        .unwrap_or(-self.tractor.forward());
+                    let at = centroid + to_center * 0.5;
+                    let radius = (1.0 + pre_speed * 0.025).clamp(1.2, 2.4);
+                    for id in std::iter::once(parts.tractor).chain(parts.wheels) {
+                        let chipped = engine.carve_model_sphere(id, at, radius, palette::HARD);
+                        if !chipped.is_empty() {
+                            engine.debris.burst_at(&chipped, at, 18.0 + pre_speed * 0.4, &engine.palette);
+                            damaged = true;
+                        }
+                    }
+                }
+            }
+            if damaged {
+                self.tractor_damage_wait = TRACTOR_DAMAGE_GAP;
+            }
+        }
+
         removed.len()
     }
 
@@ -396,13 +811,40 @@ impl WreckYard {
             self.player = new_player();
         }
 
+        for (key, weapon) in [
+            (KeyCode::Digit1, Weapon::Rifle),
+            (KeyCode::Digit2, Weapon::Shotgun),
+            (KeyCode::Digit3, Weapon::RocketLauncher),
+            (KeyCode::Digit4, Weapon::C4),
+            (KeyCode::Digit5, Weapon::Railgun),
+        ] {
+            if engine.input.key_pressed(key) {
+                self.select_weapon(engine, weapon);
+            }
+        }
+        if engine.input.key_pressed(KeyCode::KeyQ) {
+            let next = self.weapon.next();
+            self.select_weapon(engine, next);
+        }
+
         self.shot_wait -= dt;
         self.grenade_wait -= dt;
-        if engine.input.mouse_down(MouseButton::Left) && self.shot_wait <= 0.0 {
-            self.shot_wait = SHOT_GAP;
+        let fire = if self.weapon == Weapon::C4 {
+            engine.input.mouse_pressed(MouseButton::Left)
+        } else {
+            engine.input.mouse_down(MouseButton::Left)
+        };
+        if fire && self.shot_wait <= 0.0 {
+            self.shot_wait = self.weapon.cooldown();
             self.shoot(engine);
         }
-        let throw = engine.input.mouse_pressed(MouseButton::Right) || engine.input.key_pressed(KeyCode::KeyG);
+        let detonate = engine.input.key_pressed(KeyCode::KeyF)
+            || (self.weapon == Weapon::C4 && engine.input.mouse_pressed(MouseButton::Right));
+        if detonate && !self.c4_charges.is_empty() {
+            self.detonate_c4(engine);
+        }
+        let throw = (self.weapon != Weapon::C4 && engine.input.mouse_pressed(MouseButton::Right))
+            || engine.input.key_pressed(KeyCode::KeyG);
         if throw && self.grenade_wait <= 0.0 {
             self.grenade_wait = GRENADE_GAP;
             self.throw_grenade(engine);
@@ -445,8 +887,8 @@ impl WreckYard {
         self.step_tractor(engine, controls, dt);
     }
 
-    /// Moves the models to where the game says things are.
-    fn place_models(&self, engine: &mut Engine) {
+    /// Updates only the tractor body and wheel model matrices to match `self.tractor`.
+    fn place_tractor_models(&self, engine: &mut Engine) {
         let parts = self.parts();
         let body = self.tractor.matrix()
             * Mat4::from_translation(-(models::TRACTOR_GRID_ORIGIN + Vec3::Y * BODY_ORIGIN_Y))
@@ -458,6 +900,12 @@ impl WreckYard {
                 * Mat4::from_translation(-parts.wheel_half_grids[i]);
             engine.set_model_matrix(parts.wheels[i], wm);
         }
+    }
+
+    /// Moves the models to where the game says things are.
+    fn place_models(&self, engine: &mut Engine) {
+        self.place_tractor_models(engine);
+        let parts = self.parts();
         engine.set_model_visible(parts.person, !self.driving);
         engine.set_model_visible(parts.gun, !self.driving);
         if self.driving {
@@ -470,7 +918,7 @@ impl WreckYard {
             * Mat4::from_rotation_y(yaw)
             * Mat4::from_translation(Vec3::new(3.6, 10.0, -1.5))
             * Mat4::from_rotation_x(engine.camera.pitch)
-            * Mat4::from_translation(-Vec3::new(1.0, 1.5, 9.0));
+            * Mat4::from_translation(-self.weapon.hold_pivot());
         engine.set_model_matrix(parts.gun, gun);
     }
 }
@@ -486,11 +934,11 @@ impl Game for WreckYard {
         palette::setup_palette(&mut engine.palette);
         yard::build(&mut engine.world);
         engine.gravity = GRAVITY;
-        engine.set_time_of_day(16.25);
+        engine.set_time_of_day(14.5);
         engine.day_length = DAY_LENGTH;
         engine.ambient = 0.42;
-        engine.haze = 0.0045;
-        engine.haze_range = 40.0;
+        engine.haze = 0.0022;
+        engine.haze_range = 35.0;
         engine.debris.size = 0.8;
         engine.camera.far = 1100.0;
         engine.camera.yaw = -1.2; // look east-northeast toward the field & tractor
@@ -515,7 +963,7 @@ impl Game for WreckYard {
         self.place_models(engine);
         let target = self.camera_target(&engine.world);
         engine.camera.follow(&engine.world, target, CAMERA_ON_FOOT);
-        engine.set_title(&self.title());
+        engine.set_title(&self.title(engine));
     }
 
     fn update(&mut self, engine: &mut Engine, dt: f32) {
@@ -543,12 +991,14 @@ impl Game for WreckYard {
             self.update_on_foot(engine, dt);
         }
         self.update_grenades(engine, dt);
+        self.update_rockets(engine, dt);
+        self.update_c4(engine, dt);
         self.place_models(engine);
         engine.crosshair = !self.driving;
         let target = self.camera_target(&engine.world);
         let distance = if self.driving { CAMERA_DRIVING } else { CAMERA_ON_FOOT };
         engine.camera.follow(&engine.world, target, distance);
-        engine.set_title(&self.title());
+        engine.set_title(&self.title(engine));
     }
 }
 
@@ -788,11 +1238,83 @@ mod tests {
 
     #[test]
     fn title_tells_the_score_and_the_keys() {
-        let (mut g, _e) = game();
+        let (mut g, mut e) = game();
         g.wrecked = 42;
-        assert_eq!(g.title(), "Wreck Yard   |   wrecked 42 cubes   |   E: tractor   G: grenade   R: rebuild");
+        let t = g.title(&e);
+        assert!(t.contains("[1] Rifle"), "{t}");
+        assert!(t.contains("rendered"), "{t}");
+        assert!(t.contains("wrecked 42 cubes"), "{t}");
+        assert!(t.contains("1-5: weapon  G: grenade  E: tractor  R: rebuild"), "{t}");
+        g.select_weapon(&mut e, Weapon::C4);
+        assert!(g.title(&e).contains("[4] C4 (0)"), "{}", g.title(&e));
         g.driving = true;
-        assert!(g.title().contains("E: get out"));
+        let dt = g.title(&e);
+        assert!(dt.contains("Driving"), "{dt}");
+        assert!(dt.contains("E: get out"), "{dt}");
+    }
+
+    #[test]
+    fn switching_weapons_swaps_model_and_fires_each_weapon() {
+        let (mut g, mut e) = game();
+        let barn = yard::map_to_world(yard::BARN_M.0, yard::BARN_M.1, 0.0);
+        g.player.pos = Vec3::new(barn.x + 80.0, FLOOR as f32 + 9.01, barn.z);
+        let target = Vec3::new(barn.x + 50.0, FLOOR as f32 + 15.0, barn.z);
+        point_camera_at(&mut e, &g, target);
+
+        // Shotgun shreds the barn wall
+        g.select_weapon(&mut e, Weapon::Shotgun);
+        assert_eq!(e.model_grid(g.parts().gun).unwrap().size, models::shotgun().size);
+        let shotgun_hits = g.shoot(&mut e);
+        assert!(shotgun_hits > 15, "shotgun knocked {shotgun_hits}");
+
+        // Rocket launcher spawns a projectile that flies and explodes
+        g.select_weapon(&mut e, Weapon::RocketLauncher);
+        assert_eq!(e.model_grid(g.parts().gun).unwrap().size, models::rocket_launcher().size);
+        let before_rocket = g.wrecked;
+        g.shoot(&mut e);
+        assert_eq!(g.rockets.len(), 1);
+        run(&mut g, &mut e, 60);
+        assert!(g.rockets.is_empty(), "rocket did not detonate");
+        assert!(g.wrecked > before_rocket + 100, "rocket wrecked {}", g.wrecked - before_rocket);
+
+        // C4 throws a sticky charge that waits until detonated
+        g.select_weapon(&mut e, Weapon::C4);
+        let before_c4 = g.wrecked;
+        g.shoot(&mut e);
+        assert_eq!(g.c4_charges.len(), 1);
+        run(&mut g, &mut e, 60);
+        assert_eq!(g.c4_charges.len(), 1, "C4 should stay planted");
+        assert_eq!(g.wrecked, before_c4, "C4 should not explode before detonate");
+        let c4_hits = g.detonate_c4(&mut e);
+        assert!(g.c4_charges.is_empty());
+        assert!(c4_hits > 200, "C4 knocked {c4_hits}");
+
+        // Railgun punches a deep tunnel straight through the barn
+        g.select_weapon(&mut e, Weapon::Railgun);
+        let rail_hits = g.shoot(&mut e);
+        assert!(rail_hits > 80, "railgun knocked {rail_hits}");
+    }
+
+    #[test]
+    fn tractor_takes_collision_damage_when_ramming_hard_wall() {
+        let (mut g, mut e) = game();
+        let t = tractor_base(&g).as_ivec3();
+        // Build a thick stone wall directly north (-Z) of the tractor after a short run-up
+        let wall_z = t.z - 55;
+        for y in FLOOR..(FLOOR + 28) {
+            for z in (wall_z - 6)..=wall_z {
+                for x in (t.x - 16)..=(t.x + 16) {
+                    e.world.set(IVec3::new(x, y, z), palette::STONE1);
+                }
+            }
+        }
+        let before = tractor_cubes(&g, &e);
+        for _ in 0..140 {
+            g.drive(&mut e, 1.0, 0.0, TICK);
+            e.step_effects(TICK);
+        }
+        let after = tractor_cubes(&g, &e);
+        assert!(after < before, "tractor should take self-damage ramming stone wall ({before} -> {after})");
     }
 
     /// Saves visual verification pictures of the farm world and HD tractor.

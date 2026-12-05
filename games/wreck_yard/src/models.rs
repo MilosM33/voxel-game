@@ -592,6 +592,110 @@ pub fn grenade() -> VoxelGrid {
     g
 }
 
+/// A wider twin-barrel wooden-stock shotgun pointing along -Z.
+pub fn shotgun() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(3, 4, 13));
+    // Twin barrels + centre rib
+    fill(&mut g, 0..=0, 2..=3, 0..=7, GUNMETAL);
+    fill(&mut g, 2..=2, 2..=3, 0..=7, GUNMETAL);
+    fill(&mut g, 1..=1, 2..=2, 0..=7, STEEL);
+    // Wooden pump forend
+    fill(&mut g, 0..=2, 1..=1, 3..=6, WOOD2);
+    // Receiver
+    fill(&mut g, 0..=2, 1..=3, 7..=9, DARK);
+    // Grip & wooden stock
+    fill(&mut g, 1..=1, 0..=1, 9..=10, GRIP);
+    fill(&mut g, 0..=2, 0..=2, 10..=12, WOOD1);
+    g
+}
+
+/// An olive/dark bazooka rocket launcher pointing along -Z.
+pub fn rocket_launcher() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(4, 5, 16));
+    // Main olive tube
+    fill(&mut g, 0..=3, 2..=4, 1..=14, SHELL);
+    // Warning band
+    fill(&mut g, 0..=3, 2..=4, 3..=3, SHELL_BAND);
+    // Dark front muzzle & rear exhaust bell
+    fill(&mut g, 0..=3, 2..=4, 0..=0, DARK);
+    fill(&mut g, 1..=2, 3..=3, 0..=0, BLACK);
+    fill(&mut g, 0..=3, 2..=4, 15..=15, DARK);
+    fill(&mut g, 1..=2, 3..=3, 15..=15, BLACK);
+    // Grips & side sight
+    fill(&mut g, 1..=2, 0..=1, 7..=8, BLACK);
+    fill(&mut g, 1..=2, 0..=1, 3..=4, DARK);
+    fill(&mut g, 0..=0, 4..=4, 5..=6, RED);
+    g
+}
+
+/// A compact warhead rocket projectile pointing along -Z.
+pub fn rocket() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(3, 3, 7));
+    // Red warhead nose
+    g.set(IVec3::new(1, 1, 0), RED);
+    fill(&mut g, 0..=2, 1..=1, 1..=1, RED);
+    fill(&mut g, 1..=1, 0..=2, 1..=1, RED);
+    // Olive/steel fuselage
+    fill(&mut g, 0..=2, 1..=1, 2..=4, SHELL);
+    fill(&mut g, 1..=1, 0..=2, 2..=4, SHELL);
+    fill(&mut g, 1..=1, 1..=1, 2..=5, STEEL);
+    // Rear fins + orange thruster
+    fill(&mut g, 0..=2, 1..=1, 5..=6, DARK);
+    fill(&mut g, 1..=1, 0..=2, 5..=6, DARK);
+    g.set(IVec3::new(1, 1, 6), ORANGE);
+    g
+}
+
+/// A handheld C4 radio detonator with a red trigger button.
+pub fn c4_detonator() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(3, 5, 4));
+    // Handheld radio body
+    fill(&mut g, 0..=2, 0..=3, 1..=3, DARK);
+    // Yellow guard strip
+    fill(&mut g, 0..=2, 3..=3, 1..=1, SHELL_BAND);
+    // Red trigger button
+    g.set(IVec3::new(1, 4, 2), TAIL);
+    // Chrome antenna & status light
+    g.set(IVec3::new(2, 4, 1), CHROME);
+    g.set(IVec3::new(0, 2, 0), LIGHT);
+    g
+}
+
+/// A brick C4 explosive charge with straps and red/yellow detonator pack.
+pub fn c4_charge() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(4, 3, 5));
+    // Explosive brick
+    fill(&mut g, 0..=3, 0..=1, 0..=4, SHELL);
+    // Binding straps
+    fill(&mut g, 0..=3, 0..=1, 1..=1, BLACK);
+    fill(&mut g, 0..=3, 0..=1, 3..=3, BLACK);
+    // Yellow pack + blinking red LED on top
+    fill(&mut g, 1..=2, 2..=2, 2..=2, SHELL_BAND);
+    g.set(IVec3::new(1, 2, 2), TAIL);
+    g
+}
+
+/// A sleek dark-metal railgun with glowing blue/cyan accelerator coils pointing along -Z.
+pub fn railgun() -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(3, 4, 15));
+    // Dual dark metal rails
+    fill(&mut g, 0..=0, 2..=3, 0..=10, DARK);
+    fill(&mut g, 2..=2, 2..=3, 0..=10, DARK);
+    // Glowing cyan/blue coils down the centre channel
+    for z in 1..=9 {
+        let c = if z % 2 == 1 { GLASS } else { WATER2 };
+        fill(&mut g, 1..=1, 2..=3, z..=z, c);
+    }
+    // Receiver & capacitor core
+    fill(&mut g, 0..=2, 1..=3, 10..=13, GUNMETAL);
+    fill(&mut g, 0..=0, 2..=2, 11..=12, GLASS);
+    fill(&mut g, 2..=2, 2..=2, 11..=12, GLASS);
+    // Pistol grip & rear stock
+    fill(&mut g, 1..=1, 0..=1, 10..=11, BLACK);
+    fill(&mut g, 0..=2, 1..=2, 13..=14, DARK);
+    g
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +712,12 @@ mod tests {
         assert!(total > 100_000, "total {total}");
         assert!(person().solid_count() > 200);
         assert!(gun().solid_count() > 30);
+        assert!(shotgun().solid_count() > 40);
+        assert!(rocket_launcher().solid_count() > 100);
+        assert!(rocket().solid_count() > 15);
+        assert!(c4_detonator().solid_count() > 20);
+        assert!(c4_charge().solid_count() > 30);
+        assert!(railgun().solid_count() > 60);
         assert!(cloud(160).solid_count() > 500);
     }
 

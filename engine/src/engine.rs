@@ -124,9 +124,9 @@ impl Default for Config {
 }
 
 /// Largest connected part that can break loose; bigger ones stay where they are.
-const DETACH_LIMIT: usize = 60_000;
+const DETACH_LIMIT: usize = 250_000;
 /// Loose parts smaller than this just turn into debris.
-const MIN_CHUNK_CUBES: usize = 8;
+const MIN_CHUNK_CUBES: usize = 32;
 /// Most loose chunks simulated at once; beyond this the oldest is settled early.
 pub const MAX_LOOSE_CHUNKS: usize = 24;
 /// Seconds after which a chunk is settled wherever it is.
@@ -147,6 +147,7 @@ pub struct ModelId(u32);
 struct Model {
     grid: VoxelGrid,
     mesh: Mesh,
+    solid_count: usize,
     /// Goes up every time the cubes change, so the renderer knows to rebuild its copy.
     version: u64,
     /// Grid coordinates to world coordinates.
@@ -209,6 +210,7 @@ pub struct Engine {
     /// Whether to draw the frames-per-second number in the top-left corner of the screen.
     pub show_fps: bool,
     fps: f32,
+    rendered_chunk_voxels: usize,
     /// Seconds elapsed in `step_effects`, used to drift clouds smoothly.
     pub(crate) elapsed: f32,
     models: HashMap<u32, Model>,
@@ -243,6 +245,7 @@ impl Engine {
             crosshair: true,
             show_fps: true,
             fps: 0.0,
+            rendered_chunk_voxels: 0,
             elapsed: 0.0,
             models: HashMap::new(),
             chunks: Vec::new(),
@@ -274,6 +277,7 @@ impl Engine {
             Model {
                 grid: grid.clone(),
                 mesh: mesh_grid(grid, &self.palette),
+                solid_count: grid.solid_count(),
                 version: self.next_version,
                 matrix: Transform::default().matrix(grid.size),
                 visible: true,
@@ -310,6 +314,7 @@ impl Engine {
     pub fn edit_model(&mut self, id: ModelId, edit: impl FnOnce(&mut VoxelGrid)) {
         if let Some(m) = self.models.get_mut(&id.0) {
             edit(&mut m.grid);
+            m.solid_count = m.grid.solid_count();
             m.mesh = mesh_grid(&m.grid, &self.palette);
             self.next_version += 1;
             m.version = self.next_version;
@@ -403,7 +408,19 @@ impl Engine {
                 }
             }
         }
-        if !removed.is_empty() {
+        if removed.is_empty() {
+            return removed;
+        }
+        model.solid_count -= removed.len();
+        let remaining = model.solid_count;
+        if remaining < MIN_CHUNK_CUBES {
+            if let Some(chunk_idx) = self.chunks.iter().position(|c| c.model == id) {
+                let chunk = self.chunks.remove(chunk_idx);
+                self.burst_chunk(chunk);
+                return removed;
+            }
+        }
+        if let Some(model) = self.models.get_mut(&id.0) {
             model.mesh = mesh_grid(&model.grid, &self.palette);
             self.next_version += 1;
             model.version = self.next_version;
@@ -434,7 +451,11 @@ impl Engine {
             self.chunks.push(LooseChunk { body, model });
             if self.chunks.len() > MAX_LOOSE_CHUNKS {
                 let oldest = self.chunks.remove(0);
-                self.bake_chunk(oldest);
+                if oldest.body.at_rest() {
+                    self.bake_chunk(oldest);
+                } else {
+                    self.burst_chunk(oldest);
+                }
             }
         }
     }
@@ -465,9 +486,12 @@ impl Engine {
             if gone {
                 let chunk = self.chunks.remove(i);
                 self.remove_model(chunk.model);
-            } else if resting || old {
+            } else if resting {
                 let chunk = self.chunks.remove(i);
                 self.bake_chunk(chunk);
+            } else if old {
+                let chunk = self.chunks.remove(i);
+                self.burst_chunk(chunk);
             } else {
                 self.set_model_matrix(model, matrix);
                 i += 1;
@@ -479,6 +503,30 @@ impl Engine {
     fn bake_chunk(&mut self, chunk: LooseChunk) {
         if let Some(model) = self.models.remove(&chunk.model.0) {
             chunk.body.bake(&model.grid, &mut self.world);
+        }
+    }
+
+    /// Removes a chunk's model and bursts its solid voxels into debris instead of baking mid-air.
+    fn burst_chunk(&mut self, chunk: LooseChunk) {
+        let Some(model) = self.models.remove(&chunk.model.0) else {
+            return;
+        };
+        let matrix = chunk.body.matrix();
+        let size = model.grid.size;
+        let mut cubes = Vec::new();
+        for y in 0..size.y {
+            for z in 0..size.z {
+                for x in 0..size.x {
+                    let p = IVec3::new(x, y, z);
+                    let voxel = model.grid.get(p);
+                    if voxel != EMPTY {
+                        cubes.push((matrix.transform_point3(p.as_vec3() + 0.5), voxel));
+                    }
+                }
+            }
+        }
+        if !cubes.is_empty() {
+            self.debris.burst_at(&cubes, chunk.body.pos - Vec3::Y, 3.0, &self.palette);
         }
     }
 
@@ -505,6 +553,7 @@ impl Engine {
         }
         self.debris.clear();
         self.world = world;
+        self.rendered_chunk_voxels = 0;
         self.full_remesh = true;
     }
 
@@ -529,6 +578,22 @@ impl Engine {
 
     pub(crate) fn set_fps(&mut self, fps: f32) {
         self.fps = fps;
+    }
+
+    /// Total solid voxels in the world plus all visible models.
+    pub fn total_solid_voxels(&self) -> usize {
+        self.world.solid_count()
+            + self.models.values().filter(|m| m.visible).map(|m| m.solid_count).sum::<usize>()
+    }
+
+    /// Exposed (rendered) voxels across meshed world chunks plus all visible models.
+    pub fn rendered_voxels(&self) -> usize {
+        self.rendered_chunk_voxels
+            + self.models.values().filter(|m| m.visible).map(|m| m.mesh.rendered_voxels).sum::<usize>()
+    }
+
+    pub(crate) fn set_rendered_chunk_voxels(&mut self, count: usize) {
+        self.rendered_chunk_voxels = count;
     }
 
     /// Debris cubes that change every frame, drawn inside the lit HDR scene pass.
@@ -993,7 +1058,7 @@ mod tests {
             let x = (i % 8) * 6 + 2;
             let z = (i / 8) * 6 + 2;
             let mut removed = Vec::new();
-            for y in 30..33 {
+            for y in 30..38 {
                 for dz in 0..2 {
                     for dx in 0..2 {
                         e.world.set(IVec3::new(x + dx, y, z + dz), WOOD);

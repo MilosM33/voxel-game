@@ -20,6 +20,7 @@ pub struct Vertex {
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    pub rendered_voxels: usize,
 }
 
 /// Face normal and two edge directions `u`, `v` with `u x v = normal`,
@@ -66,6 +67,33 @@ pub fn mesh_region(
     if !any {
         return mesh;
     }
+    let dx = 1usize;
+    let dz = pad.x as usize;
+    let dy = (pad.x * pad.z) as usize;
+    let mut rendered_voxels = 0usize;
+    for y in 1..=size.y as usize {
+        let y_off = y * dy;
+        for z in 1..=size.z as usize {
+            let row = y_off + z * dz;
+            for x in 1..=size.x as usize {
+                let i = row + x;
+                if voxels[i] != EMPTY
+                    && (voxels[i - dx] == EMPTY
+                        || voxels[i + dx] == EMPTY
+                        || voxels[i - dz] == EMPTY
+                        || voxels[i + dz] == EMPTY
+                        || voxels[i - dy] == EMPTY
+                        || voxels[i + dy] == EMPTY)
+                {
+                    rendered_voxels += 1;
+                }
+            }
+        }
+    }
+    if rendered_voxels == 0 {
+        return mesh;
+    }
+    mesh.rendered_voxels = rendered_voxels;
     let at = |p: IVec3| voxels[index(p)];
     let solid = |p: IVec3| voxels[index(p)] != EMPTY;
 
@@ -202,6 +230,7 @@ pub fn append_box(mesh: &mut Mesh, centre: Vec3, edge: f32, color: [f32; 3]) {
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
     }
+    mesh.rendered_voxels += 1;
 }
 
 /// Adds a copy of `src` moved by `matrix` (rotation, uniform scale and translation).
@@ -213,6 +242,7 @@ pub fn append_transformed(dst: &mut Mesh, src: &Mesh, matrix: Mat4) {
         color: v.color,
     }));
     dst.indices.extend(src.indices.iter().map(|i| first + i));
+    dst.rendered_voxels += src.rendered_voxels;
 }
 
 #[cfg(test)]

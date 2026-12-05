@@ -48,8 +48,8 @@ const STEER_RATE: f32 = 2.5;
 /// Hull against the world.
 const HULL_FRICTION: f32 = 0.5;
 /// Spacing of the hull's contact points.
-const HULL_SPACING: f32 = 2.0;
-const HULL_PUSH: f32 = 0.6;
+const HULL_SPACING: f32 = 1.0;
+const HULL_PUSH: f32 = 0.9;
 const ANGULAR_DAMPING: f32 = 0.5;
 /// Extra damping per second while it lies on its hull with no wheel on the ground.
 const HULL_SLIDE_DAMPING: f32 = 1.0;
@@ -112,6 +112,14 @@ pub struct Controls {
     /// -1 to 1, positive turns left.
     pub steer: f32,
     pub brake: bool,
+}
+
+/// A solid collision experienced by the vehicle during its last `step`.
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleImpact {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub speed: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +191,7 @@ pub struct Vehicle {
     ram_lo: Vec3,
     ram_hi: Vec3,
     hull_contacts: usize,
+    impacts: Vec<VehicleImpact>,
     still_for: f32,
     sleep: Option<Sleep>,
 }
@@ -235,6 +244,7 @@ impl Vehicle {
             ram_lo,
             ram_hi,
             hull_contacts: 0,
+            impacts: Vec::new(),
             still_for: 0.0,
             sleep: None,
         };
@@ -255,6 +265,7 @@ impl Vehicle {
             wheel.steer = 0.0;
         }
         self.hull_contacts = 0;
+        self.impacts.clear();
         self.still_for = 0.0;
         self.sleep = None;
     }
@@ -327,6 +338,11 @@ impl Vehicle {
         self.hull_contacts > 0
     }
 
+    /// Solid collisions experienced during the last `step`.
+    pub fn impacts(&self) -> &[VehicleImpact] {
+        &self.impacts
+    }
+
     /// Whether it stands still and is no longer being simulated. It wakes by itself when
     /// driven, moved, or when the ground under it changes.
     pub fn asleep(&self) -> bool {
@@ -343,6 +359,7 @@ impl Vehicle {
         gravity: f32,
         dt: f32,
     ) -> Vec<(IVec3, Voxel)> {
+        self.impacts.clear();
         if !(dt > 0.0) || !dt.is_finite() {
             return Vec::new();
         }
@@ -600,6 +617,9 @@ impl Vehicle {
                 let n = tyre.stop_normal;
                 let closing = -self.point_vel(tyre.stop_at).dot(n);
                 if closing > 0.0 {
+                    if closing >= 6.0 && n.y < 0.7 {
+                        self.record_impact(self.pos + tyre.stop_at, n, closing);
+                    }
                     let push = closing / self.give(inv_inertia, tyre.stop_at, n);
                     self.apply_impulse(inv_inertia, tyre.stop_at, n * push);
                     tyre.load += push * n.dot(up).max(0.0);
@@ -723,16 +743,22 @@ impl Vehicle {
                     continue;
                 }
                 let depth = if dir > 0 { 1.0 - inside[axis] } else { inside[axis] };
-                if any.map_or(true, |(_, d)| depth < d) {
+                let against = (to_local * side.as_vec3()) * facing;
+                if against.max_element() <= 0.3 && any.map_or(true, |(_, d)| depth < d) {
                     any = Some((side.as_vec3(), depth));
                 }
-                let against = (to_local * side.as_vec3()) * facing;
                 if against.min_element() < -0.3 && best.map_or(true, |(_, d)| depth < d) {
                     best = Some((side.as_vec3(), depth));
                 }
             }
-            // Buried with no air next to it: head up.
-            let (normal, depth) = best.or(any).unwrap_or((Vec3::Y, 1.0));
+            // Buried with no air next to it: push back inward along -facing (or opposite velocity).
+            let (normal, depth) = best.or(any).unwrap_or_else(|| {
+                let n = (-(turn * facing))
+                    .try_normalize()
+                    .or_else(|| (-self.vel).try_normalize())
+                    .unwrap_or(Vec3::Y);
+                (n, 1.0)
+            });
             contacts.push((r, normal, depth));
         }
         self.hull_contacts = contacts.len();
@@ -743,10 +769,12 @@ impl Vehicle {
         // First each flat patch of contacts as one, at its middle: hitting a wall or the
         // ground squarely must not favour whichever point happens to be handled first.
         let mut patches = [(Vec3::ZERO, 0.0f32); 6];
-        for &(r, n, _) in &contacts {
-            let patch = if n.x != 0.0 { 0 } else if n.y != 0.0 { 2 } else { 4 } + (n.min_element() < 0.0) as usize;
+        let mut max_depth = [0.0f32; 6];
+        for &(r, n, depth) in &contacts {
+            let patch = cardinal_patch(n);
             patches[patch].0 += r;
             patches[patch].1 += 1.0;
+            max_depth[patch] = max_depth[patch].max(depth);
         }
         for (patch, &(sum, count)) in patches.iter().enumerate() {
             if count > 0.0 {
@@ -762,9 +790,28 @@ impl Vehicle {
                 self.stop_at_contact(inv_inertia, r, n);
             }
         }
-        // Lift the hull most of the way out of the deepest overlap.
-        let &(_, normal, depth) = contacts.iter().max_by(|a, b| a.2.total_cmp(&b.2)).expect("contacts is not empty");
-        self.pos += normal * depth * HULL_PUSH;
+        // Push the hull out along each cardinal direction that had contacts.
+        let push = Vec3::new(
+            max_depth[0] - max_depth[1],
+            max_depth[2] - max_depth[3],
+            max_depth[4] - max_depth[5],
+        );
+        self.pos += push * HULL_PUSH;
+    }
+
+    fn record_impact(&mut self, point: Vec3, normal: Vec3, speed: f32) {
+        const IMPACT_MERGE_DIST_SQ: f32 = 3.0 * 3.0;
+        for existing in &mut self.impacts {
+            if existing.point.distance_squared(point) <= IMPACT_MERGE_DIST_SQ {
+                if speed > existing.speed {
+                    existing.point = point;
+                    existing.normal = normal;
+                    existing.speed = speed;
+                }
+                return;
+            }
+        }
+        self.impacts.push(VehicleImpact { point, normal, speed });
     }
 
     /// Stops the body's point at `r` moving into a surface facing `n`, and rubs off its
@@ -773,6 +820,9 @@ impl Vehicle {
         let approach = self.point_vel(r).dot(n);
         if approach >= 0.0 {
             return;
+        }
+        if -approach >= 6.0 {
+            self.record_impact(self.pos + r, n, -approach);
         }
         let push = -approach / self.give(inv_inertia, r, n);
         self.apply_impulse(inv_inertia, r, n * push);
@@ -902,8 +952,23 @@ fn weight_shares(wheels: &[WheelSpec]) -> Vec<f32> {
     }
 }
 
+/// Maps a normal vector to its dominant cardinal direction index:
+/// 0: +X, 1: -X, 2: +Y, 3: -Y, 4: +Z, 5: -Z.
+fn cardinal_patch(n: Vec3) -> usize {
+    let a = n.abs();
+    let axis = if a.x >= a.y && a.x >= a.z {
+        0
+    } else if a.y >= a.z {
+        1
+    } else {
+        2
+    };
+    axis * 2 + (n[axis] < 0.0) as usize
+}
+
 /// Distance along a ray (`dir` of length 1) to the first solid cube, if there is one
-/// within `max`. A ray that starts inside a solid cube finds nothing. This is
+/// within `max`. A ray that starts inside a solid cube returns `Some(0.0)` so the wheel
+/// registers full compression instead of losing ground contact. This is
 /// [`crate::raycast`] without the parts a probe does not need: hundreds are cast per tick.
 fn first_solid(world: &World, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
     // Nothing is solid outside the world, and far outside it numbers stop being exact.
@@ -913,7 +978,7 @@ fn first_solid(world: &World, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> 
     }
     let mut cell = origin.floor().as_ivec3();
     if world.is_solid(cell) {
-        return None;
+        return Some(0.0);
     }
     let mut next = [f32::INFINITY; 3];
     let mut pace = [f32::INFINITY; 3];

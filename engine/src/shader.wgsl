@@ -491,9 +491,10 @@ fn fs_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
         let jitter = fract(52.9829189 * fract(dot(frag.xy, vec2<f32>(0.06711056, 0.00583715))));
         let cos_light = dot(dir, globals.light_dir.xyz);
-        // Dual-lobe phase: strong forward flare towards the sun plus clean side visibility in gaps.
-        let phase = 0.65 * phase_hg(cos_light, 0.68) * 4.0 * PI + 0.35;
-        let direct_scatter = globals.light_color.rgb * phase * 0.78;
+        // Dual-lobe phase: warm forward glow towards the sun without blinding washout,
+        // plus clean side visibility for shafts through gaps.
+        let phase = min(0.55 * phase_hg(cos_light, 0.50) * 4.0 * PI + 0.45, 3.0);
+        let direct_scatter = globals.light_color.rgb * phase * 0.42;
         let ambient_scatter = globals.ambient_sky.rgb * 0.05;
 
         var in_scatter = vec3<f32>(0.0);

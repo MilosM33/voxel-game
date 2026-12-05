@@ -27,6 +27,7 @@ pub struct World {
     chunks: Vec<Vec<Voxel>>,
     dirty_flag: Vec<bool>,
     dirty_queue: VecDeque<usize>,
+    solid_count: usize,
 }
 
 impl World {
@@ -39,7 +40,12 @@ impl World {
             chunks: vec![vec![EMPTY; CHUNK_VOLUME]; n],
             dirty_flag: vec![true; n],
             dirty_queue: (0..n).collect(),
+            solid_count: 0,
         }
+    }
+
+    pub fn solid_count(&self) -> usize {
+        self.solid_count
     }
 
     /// Size in voxels.
@@ -95,8 +101,14 @@ impl World {
         let c = p >> CHUNK_SHIFT;
         let ci = self.chunk_index(c).unwrap();
         let li = Self::local_index(p);
-        if self.chunks[ci][li] == v {
+        let old = self.chunks[ci][li];
+        if old == v {
             return true;
+        }
+        if old == EMPTY {
+            self.solid_count += 1;
+        } else if v == EMPTY {
+            self.solid_count -= 1;
         }
         self.chunks[ci][li] = v;
         self.mark_dirty(c);

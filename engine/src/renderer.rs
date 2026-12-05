@@ -48,6 +48,7 @@ struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    rendered_voxels: usize,
 }
 
 /// A buffer that is rewritten every frame and only reallocated when it must grow.
@@ -113,6 +114,7 @@ pub(crate) struct Renderer {
     haze_layout: wgpu::BindGroupLayout,
     targets: Option<Targets>,
     chunks: HashMap<IVec3, GpuMesh>,
+    chunk_rendered_voxels: usize,
     /// GPU copies of model meshes, with the model version they were built from.
     models: HashMap<u32, (u64, GpuMesh)>,
     /// One matrix per drawn object this frame; slot 0 is "no movement".
@@ -407,6 +409,7 @@ impl Renderer {
             haze_layout,
             targets: None,
             chunks: HashMap::new(),
+            chunk_rendered_voxels: 0,
             models: HashMap::new(),
             linear_target: format.has_srgb_suffix(),
         }
@@ -481,10 +484,15 @@ impl Renderer {
         }
     }
 
+    pub fn rendered_chunk_voxels(&self) -> usize {
+        self.chunk_rendered_voxels
+    }
+
     /// Throws away all chunk meshes and builds every one from scratch,
     /// leaving the world's change tracking alone.
     pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
         self.chunks.clear();
+        self.chunk_rendered_voxels = 0;
         let size = world.size_chunks();
         for y in 0..size.y {
             for z in 0..size.z {
@@ -498,7 +506,9 @@ impl Renderer {
     fn remesh_chunk(&mut self, world: &World, palette: &Palette, chunk: IVec3) {
         let mut mesh = mesh_chunk(world, chunk, palette);
         if mesh.indices.is_empty() {
-            self.chunks.remove(&chunk);
+            if let Some(old) = self.chunks.remove(&chunk) {
+                self.chunk_rendered_voxels -= old.rendered_voxels;
+            }
             return;
         }
         let origin = (chunk * CHUNK).as_vec3();
@@ -506,7 +516,11 @@ impl Renderer {
             v.pos = (Vec3::from(v.pos) + origin).to_array();
         }
         let gpu = self.upload(&mesh);
-        self.chunks.insert(chunk, gpu);
+        let rendered = gpu.rendered_voxels;
+        if let Some(old) = self.chunks.insert(chunk, gpu) {
+            self.chunk_rendered_voxels -= old.rendered_voxels;
+        }
+        self.chunk_rendered_voxels += rendered;
     }
 
     fn upload(&self, mesh: &Mesh) -> GpuMesh {
@@ -521,6 +535,7 @@ impl Renderer {
             vertices: make(bytemuck::cast_slice(&mesh.vertices), wgpu::BufferUsages::VERTEX),
             indices: make(bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
             index_count: mesh.indices.len() as u32,
+            rendered_voxels: mesh.rendered_voxels,
         }
     }
 

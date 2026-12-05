@@ -30,4 +30,4 @@ pub use input::{Input, KeyCode, MouseButton};
 pub use renderer::{save_bmp, snapshot};
 pub use collapse::find_detached;
 pub use rigid::RigidBody;
-pub use vehicle::{Controls, Vehicle, VehicleSpec, WheelSpec};
+pub use vehicle::{Controls, Vehicle, VehicleImpact, VehicleSpec, WheelSpec};

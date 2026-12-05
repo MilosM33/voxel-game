@@ -6,6 +6,7 @@
 //! Scale: 1 voxel = 0.1 m.
 //! World coordinates: +X east, +Y up, -Z north (+Z south).
 
+use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
 use voxel_engine::{IVec3, Vec3, Voxel, World, EMPTY};
@@ -303,6 +304,46 @@ impl Stamp {
             },
             |x, y, z| hsh(x, y, z, 0.0),
         );
+    }
+
+    /// Keeps only solid voxels 6-connected to the bottom layers (`iz <= 3`),
+    /// removing any floating disconnected leaf/needle/apple specks.
+    fn prune_to_base(&mut self) {
+        let total = self.data.len();
+        let mut visited = vec![false; total];
+        let mut queue = VecDeque::new();
+        let base_z = self.nz.min(4);
+        for iz in 0..base_z {
+            for iy in 0..self.ny {
+                for ix in 0..self.nx {
+                    let i = self.idx(ix, iy, iz);
+                    if self.data[i] != EMPTY {
+                        visited[i] = true;
+                        queue.push_back((ix, iy, iz));
+                    }
+                }
+            }
+        }
+        const DIRS: [(i32, i32, i32); 6] =
+            [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
+        while let Some((x, y, z)) = queue.pop_front() {
+            for (dx, dy, dz) in DIRS {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                if nx < 0 || nx >= self.nx || ny < 0 || ny >= self.ny || nz < 0 || nz >= self.nz {
+                    continue;
+                }
+                let ni = self.idx(nx, ny, nz);
+                if !visited[ni] && self.data[ni] != EMPTY {
+                    visited[ni] = true;
+                    queue.push_back((nx, ny, nz));
+                }
+            }
+        }
+        for (i, v) in self.data.iter_mut().enumerate() {
+            if !visited[i] {
+                *v = EMPTY;
+            }
+        }
     }
 
     /// Stamps all non-empty voxels into `world` at map metres `(ox, oy, oz)` rotated by `rot_deg` (0, 90, 180, 270).
@@ -1172,6 +1213,7 @@ fn pine(seed: u64) -> Stamp {
             |x, y, z| hsh(x, y, z, 0.0),
         );
     }
+    t.prune_to_base();
     t
 }
 
@@ -1251,6 +1293,7 @@ fn leafy(seed: u64, kind: LeafyKind) -> Stamp {
             );
         }
     }
+    t.prune_to_base();
     t
 }
 
@@ -1268,6 +1311,7 @@ fn bush(seed: u64) -> Stamp {
         });
         t.ball(&[fl], cx, cy, rr * 0.75, rr, rr, rr * 0.9, 0.0, 0.0, |x, y, z| hsh(x, y, z, sf + 9.0) < 0.04, |_, _, _| 0.0);
     }
+    t.prune_to_base();
     t
 }
 
@@ -1724,7 +1768,7 @@ pub fn build(world: &mut World) {
         tries += 1;
         let x = (r.uniform(1.6, 58.4) * 10.0).round() / 10.0;
         let y = (r.uniform(29.8, 42.8) * 10.0).round() / 10.0;
-        if !is_free(&pts, x, y, 2.5) {
+        if !is_free(&pts, x, y, 3.4) {
             continue;
         }
         pts.push((x, y));
@@ -1834,6 +1878,24 @@ mod tests {
                     assert_eq!(a.get(IVec3::new(x, y, z)), b.get(IVec3::new(x, y, z)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn trees_and_bushes_have_no_floating_voxels() {
+        let stamps = [
+            pine(100),
+            leafy(110, LeafyKind::Oak),
+            leafy(60, LeafyKind::Apple),
+            leafy(120, LeafyKind::Birch),
+            bush(130),
+        ];
+        for mut s in stamps {
+            let before = s.data.iter().filter(|&&v| v != EMPTY).count();
+            assert!(before > 50, "stamp unexpectedly empty: {before}");
+            s.prune_to_base();
+            let after = s.data.iter().filter(|&&v| v != EMPTY).count();
+            assert_eq!(before, after, "disconnected floating voxels remained");
         }
     }
 }
