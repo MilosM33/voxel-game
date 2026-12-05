@@ -46,7 +46,20 @@ struct Globals {
     sun_transmittance: vec4<f32>,
     // x: distance-fog start, y: distance-fog end, z: shadow depth bias, w: shadow texel uv
     fog: vec4<f32>,
+    // xyz: world size in chunks. w is unused.
+    world_chunks: vec4<u32>,
 };
+
+// The world volume, so a merged face can be painted per cube. Stored as (x, z, y):
+// a chunk's memory order is x, then z, then y, and this matches that without a transpose.
+@group(2) @binding(0) var voxel_vol: texture_3d<u32>;
+struct Palette {
+    colors: array<vec4<f32>, 256>,
+};
+@group(2) @binding(1) var<uniform> palette: Palette;
+// One texel per 2³ cubes: 0 when that block is empty, so a ray jumps it in one step.
+// Wheat is spaced wider than this, so a ray through the field skips most of the air.
+@group(2) @binding(2) var brick_vol: texture_3d<u32>;
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
@@ -122,6 +135,71 @@ fn sky_uv(dir: vec3<f32>) -> vec2<f32> {
 
 fn sample_sky(dir: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(sky_lut, sky_sampler, sky_uv(dir), 0.0).rgb;
+}
+
+// ---- world voxel lookup (merged terrain faces) ----
+
+fn load_voxel(p: vec3<i32>) -> u32 {
+    if (any(p < vec3<i32>(0))) {
+        return 0u;
+    }
+    let edge = globals.world_chunks.xyz * 32u;
+    if (any(vec3<u32>(p) >= edge)) {
+        return 0u;
+    }
+    return textureLoad(voxel_vol, vec3<i32>(p.x, p.z, p.y), 0).r;
+}
+
+struct FaceAxes {
+    u: vec3<i32>,
+    v: vec3<i32>,
+}
+
+fn face_axes(normal: vec3<f32>) -> FaceAxes {
+    // Must match mesher::FACES: (u, v) with u × v = normal.
+    if (normal.x > 0.5) { return FaceAxes(vec3<i32>(0, 1, 0), vec3<i32>(0, 0, 1)); }
+    if (normal.x < -0.5) { return FaceAxes(vec3<i32>(0, 0, 1), vec3<i32>(0, 1, 0)); }
+    if (normal.y > 0.5) { return FaceAxes(vec3<i32>(0, 0, 1), vec3<i32>(1, 0, 0)); }
+    if (normal.y < -0.5) { return FaceAxes(vec3<i32>(1, 0, 0), vec3<i32>(0, 0, 1)); }
+    if (normal.z > 0.5) { return FaceAxes(vec3<i32>(1, 0, 0), vec3<i32>(0, 1, 0)); }
+    return FaceAxes(vec3<i32>(0, 1, 0), vec3<i32>(1, 0, 0));
+}
+
+const AO_BRIGHTNESS: array<f32, 4> = array<f32, 4>(1.0, 0.8, 0.65, 0.5);
+
+fn ao_level(side_u: bool, side_v: bool, diagonal: bool) -> u32 {
+    if (side_u && side_v) {
+        return 3u;
+    }
+    var level = 0u;
+    if (side_u) { level += 1u; }
+    if (side_v) { level += 1u; }
+    if (diagonal) { level += 1u; }
+    return level;
+}
+
+// Same corner darkening the mesher used to bake, evaluated per voxel on a merged face.
+// The eight samples are the ring around the open cell in front of the face; the four
+// corners share them, so each voxel face costs eight volume reads rather than twelve.
+fn ao_brightness(ip: vec3<i32>, normal: vec3<f32>, world: vec3<f32>) -> f32 {
+    let axes = face_axes(normal);
+    let frac = world - vec3<f32>(ip);
+    let fu = clamp(dot(frac, vec3<f32>(axes.u)), 0.0, 1.0);
+    let fv = clamp(dot(frac, vec3<f32>(axes.v)), 0.0, 1.0);
+    let o = ip + vec3<i32>(normal);
+    let u = axes.u;
+    let v = axes.v;
+    let n_u = load_voxel(o - u) != 0u;
+    let p_u = load_voxel(o + u) != 0u;
+    let n_v = load_voxel(o - v) != 0u;
+    let p_v = load_voxel(o + v) != 0u;
+    let b00 = AO_BRIGHTNESS[ao_level(n_u, n_v, load_voxel(o - u - v) != 0u)];
+    let b10 = AO_BRIGHTNESS[ao_level(p_u, n_v, load_voxel(o + u - v) != 0u)];
+    let b01 = AO_BRIGHTNESS[ao_level(n_u, p_v, load_voxel(o - u + v) != 0u)];
+    let b11 = AO_BRIGHTNESS[ao_level(p_u, p_v, load_voxel(o + u + v) != 0u)];
+    // fu runs along both edges; fv blends the two edges. Using fv on the
+    // upper edge pins that whole edge to b11.
+    return mix(mix(b00, b10, fu), mix(b01, b11, fu), fv);
 }
 
 // ---- atmosphere scattering (sky LUT pass) ----
@@ -276,6 +354,45 @@ fn fs_sky(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
 // ---- pass 3: scene pass (linear HDR) ----
 
+const FACE_NORMAL: array<vec3<f32>, 6> = array<vec3<f32>, 6>(
+    vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(-1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 1.0, 0.0),
+    vec3<f32>(0.0, -1.0, 0.0),
+    vec3<f32>(0.0, 0.0, 1.0),
+    vec3<f32>(0.0, 0.0, -1.0),
+);
+
+fn shade(albedo: vec3<f32>, normal: vec3<f32>, world_pos: vec3<f32>) -> vec4<f32> {
+    let light_dir = globals.light_dir.xyz;
+    let facing = max(dot(normal, light_dir), 0.0);
+
+    // One hardware 2x2 comparison. The shadow map is already about one voxel per
+    // texel, so extra taps mostly re-read the same neighbourhood.
+    var lit = 0.0;
+    if (facing > 0.0 && dot(globals.light_color.rgb, globals.light_color.rgb) > 1e-8) {
+        lit = sunlight(world_pos + normal * 0.35, vec2<f32>(0.0));
+    }
+
+    // Hemisphere sky fill: upward faces catch sky colour, downward faces catch ground bounce.
+    let hemi = mix(globals.ambient_ground.rgb, globals.ambient_sky.rgb, normal.y * 0.5 + 0.5);
+    let ambient_light = hemi * globals.ambient_sky.w;
+    let direct_light = globals.light_color.rgb * facing * lit;
+    var color = albedo * (ambient_light + direct_light);
+
+    // Distance fog blends into the simulated sky colour in the view direction.
+    let to_surf = world_pos - globals.camera_pos.xyz;
+    let dist = length(to_surf);
+    let fog = smoothstep(globals.fog.x, globals.fog.y, dist);
+    if (fog > 0.0) {
+        let view_dir = to_surf / max(dist, 1e-4);
+        let fog_sky = sample_sky(view_dir);
+        color = mix(color, fog_sky, fog);
+    }
+
+    return vec4<f32>(color, 1.0);
+}
+
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
@@ -294,40 +411,233 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let albedo = srgb_to_linear(in.color);
-    let normal = normalize(in.normal);
-    let light_dir = globals.light_dir.xyz;
-    let facing = max(dot(normal, light_dir), 0.0);
+    return shade(srgb_to_linear(in.color), normalize(in.normal), in.world_pos);
+}
 
-    var lit = 0.0;
-    if (facing > 0.0 && dot(globals.light_color.rgb, globals.light_color.rgb) > 1e-8) {
-        let lifted = in.world_pos + normal * 0.35;
-        let texel = globals.fog.w;
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                lit += sunlight(lifted, vec2<f32>(f32(x), f32(y)) * texel);
-            }
+// xyz: voxel-edge position (exact integers, so 16-bit is lossless), w: face index.
+struct SurfaceIn {
+    @location(0) packed: vec4<u32>,
+};
+
+@vertex
+fn vs_world(in: SurfaceIn) -> VertexOut {
+    var out: VertexOut;
+    let pos = vec3<f32>(in.packed.xyz);
+    let normal = FACE_NORMAL[in.packed.w];
+    out.clip = globals.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
+    out.normal = normal;
+    out.color = vec3<f32>(1.0);
+    return out;
+}
+
+@vertex
+fn vs_shadow_world(in: SurfaceIn) -> @builtin(position) vec4<f32> {
+    return globals.light_view_proj * vec4<f32>(vec3<f32>(in.packed.xyz), 1.0);
+}
+
+// A far cluster is one box. The fragment walks the voxel volume, so every cube is
+// still there, but the cluster is a handful of triangles instead of a million.
+struct ProxyIn {
+    @location(0) corner: vec4<f32>,
+    @location(1) origin: vec4<f32>,
+    @location(2) mask: vec4<u32>,
+};
+
+struct ProxyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) @interpolate(flat) origin: vec3<f32>,
+    @location(2) @interpolate(flat) mask0: u32,
+    @location(3) @interpolate(flat) mask1: u32,
+};
+
+struct ProxyFrag {
+    @builtin(frag_depth) depth: f32,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_proxy(in: ProxyIn) -> ProxyOut {
+    var out: ProxyOut;
+    let world = in.origin.xyz + in.corner.xyz * 128.0;
+    out.clip = globals.view_proj * vec4<f32>(world, 1.0);
+    out.world_pos = world;
+    out.origin = in.origin.xyz;
+    out.mask0 = in.mask.x;
+    out.mask1 = in.mask.y;
+    return out;
+}
+
+// The box face the ray actually entered. An oblique ray's longest axis is often a
+// different one, and using that axis lights and shadows the wrong side of the cube.
+fn box_face_normal(enter: vec3<f32>, origin: vec3<f32>) -> vec3<f32> {
+    let rel = enter - origin;
+    var best = rel.x;
+    var normal = vec3<f32>(-1.0, 0.0, 0.0);
+    if (rel.y < best) { best = rel.y; normal = vec3<f32>(0.0, -1.0, 0.0); }
+    if (rel.z < best) { best = rel.z; normal = vec3<f32>(0.0, 0.0, -1.0); }
+    let far = vec3<f32>(128.0) - rel;
+    if (far.x < best) { best = far.x; normal = vec3<f32>(1.0, 0.0, 0.0); }
+    if (far.y < best) { best = far.y; normal = vec3<f32>(0.0, 1.0, 0.0); }
+    if (far.z < best) { normal = vec3<f32>(0.0, 0.0, 1.0); }
+    return normal;
+}
+
+const BRICK: i32 = 2;
+
+fn brick_empty(cell: vec3<i32>) -> bool {
+    let b = cell / BRICK;
+    return textureLoad(brick_vol, vec3<i32>(b.x, b.z, b.y), 0).r == 0u;
+}
+
+struct Skip {
+    t: f32,
+    normal: vec3<f32>,
+}
+
+// Step out through the far side of an axis-aligned block. `normal` is the face crossed.
+fn skip_box(enter: vec3<f32>, dir: vec3<f32>, base: vec3<f32>, size: f32) -> Skip {
+    var best = 1e20;
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
+    if (dir.x > 1e-6) {
+        let tt = (base.x + size - enter.x) / dir.x;
+        if (tt < best) { best = tt; normal = vec3<f32>(-1.0, 0.0, 0.0); }
+    } else if (dir.x < -1e-6) {
+        let tt = (base.x - enter.x) / dir.x;
+        if (tt < best) { best = tt; normal = vec3<f32>(1.0, 0.0, 0.0); }
+    }
+    if (dir.y > 1e-6) {
+        let tt = (base.y + size - enter.y) / dir.y;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, -1.0, 0.0); }
+    } else if (dir.y < -1e-6) {
+        let tt = (base.y - enter.y) / dir.y;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, 1.0, 0.0); }
+    }
+    if (dir.z > 1e-6) {
+        let tt = (base.z + size - enter.z) / dir.z;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, 0.0, -1.0); }
+    } else if (dir.z < -1e-6) {
+        let tt = (base.z - enter.z) / dir.z;
+        if (tt < best) { best = tt; normal = vec3<f32>(0.0, 0.0, 1.0); }
+    }
+    return Skip(best + 0.02, normal);
+}
+
+fn chunk_occupied(mask0: u32, mask1: u32, chunk: vec3<i32>) -> bool {
+    let bit = u32(chunk.x + 4 * chunk.z + 16 * chunk.y);
+    let word = select(mask0, mask1, bit >= 32u);
+    return ((word >> (bit & 31u)) & 1u) != 0u;
+}
+
+struct March {
+    hit: bool,
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+fn march_cluster(enter: vec3<f32>, dir: vec3<f32>, origin: vec3<f32>, mask0: u32, mask1: u32) -> March {
+    let origin_i = vec3<i32>(floor(origin + vec3<f32>(0.5)));
+    let end = origin_i + vec3<i32>(128);
+    var t = 0.02;
+    var normal = box_face_normal(enter, origin);
+    for (var hop = 0; hop < 64; hop++) {
+        let pos = enter + dir * t;
+        let cell0 = vec3<i32>(floor(pos));
+        if (any(cell0 < origin_i) || any(cell0 >= end)) { break; }
+        let chunk = (cell0 - origin_i) / 32;
+        if (!chunk_occupied(mask0, mask1, chunk)) {
+            let skipped = skip_box(enter, dir, vec3<f32>(origin_i + chunk * 32), 32.0);
+            if (!(skipped.t > t)) { break; }
+            t = skipped.t;
+            normal = skipped.normal;
+            continue;
         }
-        lit = lit / 9.0;
+        let chunk_min = origin_i + chunk * 32;
+        let chunk_max = chunk_min + vec3<i32>(32);
+        // Empty 2³ blocks are one hop. A straight line crosses at most 32+32+32 cells.
+        var stepped_out = false;
+        for (var step = 0; step < 128; step++) {
+            let p = enter + dir * t;
+            let cell = vec3<i32>(floor(p));
+            if (any(cell < chunk_min) || any(cell >= chunk_max) || any(cell < origin_i) || any(cell >= end)) {
+                stepped_out = true;
+                break;
+            }
+            if (brick_empty(cell)) {
+                let skipped = skip_box(enter, dir, vec3<f32>((cell / BRICK) * BRICK), f32(BRICK));
+                if (!(skipped.t > t)) { break; }
+                t = skipped.t;
+                normal = skipped.normal;
+                continue;
+            }
+            if (load_voxel(cell) != 0u) {
+                // The face we crossed into this cell. +Z sits on cell.z + 1, -Z on cell.z.
+                let face = vec3<f32>(cell) + vec3<f32>(0.5) + normal * 0.5;
+                return March(true, face, normal);
+            }
+            var best = 1e20;
+            var axis = 0;
+            if (abs(dir.x) > 1e-6) {
+                let plane = select(f32(cell.x), f32(cell.x + 1), dir.x > 0.0);
+                let tt = (plane - enter.x) / dir.x;
+                if (tt > t && tt < best) { best = tt; axis = 0; }
+            }
+            if (abs(dir.y) > 1e-6) {
+                let plane = select(f32(cell.y), f32(cell.y + 1), dir.y > 0.0);
+                let tt = (plane - enter.y) / dir.y;
+                if (tt > t && tt < best) { best = tt; axis = 1; }
+            }
+            if (abs(dir.z) > 1e-6) {
+                let plane = select(f32(cell.z), f32(cell.z + 1), dir.z > 0.0);
+                let tt = (plane - enter.z) / dir.z;
+                if (tt > t && tt < best) { best = tt; axis = 2; }
+            }
+            if (best > 1e19) { break; }
+            t = best + 0.001;
+            if (axis == 0) { normal = vec3<f32>(-sign(dir.x), 0.0, 0.0); }
+            else if (axis == 1) { normal = vec3<f32>(0.0, -sign(dir.y), 0.0); }
+            else { normal = vec3<f32>(0.0, 0.0, -sign(dir.z)); }
+        }
+        // The walk already crossed into the next chunk. Jumping back to this
+        // chunk's exit would stop the ray and leave a hole.
+        if (stepped_out) { continue; }
+        let skipped = skip_box(enter, dir, vec3<f32>(chunk_min), 32.0);
+        if (!(skipped.t > t)) { break; }
+        t = skipped.t;
+        normal = skipped.normal;
     }
+    return March(false, enter, normal);
+}
 
-    // Hemisphere sky fill: upward faces catch sky colour, downward faces catch ground bounce.
-    let hemi = mix(globals.ambient_ground.rgb, globals.ambient_sky.rgb, normal.y * 0.5 + 0.5);
-    let ambient_light = hemi * globals.ambient_sky.w;
-    let direct_light = globals.light_color.rgb * facing * lit;
-    var color = albedo * (ambient_light + direct_light);
-
-    // Distance fog blends into the simulated sky colour in the view direction.
-    let to_surf = in.world_pos - globals.camera_pos.xyz;
-    let dist = length(to_surf);
-    let fog = smoothstep(globals.fog.x, globals.fog.y, dist);
-    if (fog > 0.0) {
-        let view_dir = to_surf / max(dist, 1e-4);
-        let fog_sky = sample_sky(view_dir);
-        color = mix(color, fog_sky, fog);
+@fragment
+fn fs_proxy(in: ProxyOut) -> ProxyFrag {
+    let eye = globals.camera_pos.xyz;
+    let dir = normalize(in.world_pos - eye);
+    let hit = march_cluster(in.world_pos, dir, in.origin, in.mask0, in.mask1);
+    if (!hit.hit) {
+        discard;
     }
+    let normal = normalize(hit.normal);
+    let ip = vec3<i32>(floor(hit.pos - normal * 0.5));
+    let rgb = palette.colors[load_voxel(ip)].rgb;
+    let ao = ao_brightness(ip, normal, hit.pos);
+    let clip = globals.view_proj * vec4<f32>(hit.pos, 1.0);
+    var out: ProxyFrag;
+    out.depth = clip.z / max(clip.w, 1e-6);
+    out.color = shade(srgb_to_linear(rgb * ao), normal, hit.pos);
+    return out;
+}
 
-    return vec4<f32>(color, 1.0);
+@fragment
+fn fs_world(in: VertexOut) -> @location(0) vec4<f32> {
+    let normal = normalize(in.normal);
+    // Half a voxel into the solid, so the sample stays on this cube at the face boundary.
+    let ip = vec3<i32>(floor(in.world_pos - normal * 0.5));
+    let voxel = load_voxel(ip);
+    let rgb = palette.colors[voxel].rgb;
+    let ao = ao_brightness(ip, normal, in.world_pos);
+    return shade(srgb_to_linear(rgb * ao), normal, in.world_pos);
 }
 
 // ---- procedural sky details (stars, clouds, sun & moon discs) ----
@@ -456,7 +766,7 @@ fn render_sky_pixel(dir: vec3<f32>) -> vec3<f32> {
 
 // ---- pass 4: final pass (sky + HDR volumetric beams + tone map + dither) ----
 
-const HAZE_STEPS: i32 = 16;
+const HAZE_STEPS: i32 = 8;
 
 @fragment
 fn fs_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {

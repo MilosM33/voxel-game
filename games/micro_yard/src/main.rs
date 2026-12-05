@@ -139,6 +139,9 @@ struct MicroYard {
     grenade_wait: f32,
     wrecked: usize,
     paused_clock: bool,
+    /// Last (driving, tool, wrecked) shown in the window title. Formatting it every tick
+    /// is pure overhead while the player is just looking around.
+    caption_key: Option<(bool, Tool, usize)>,
 }
 
 impl MicroYard {
@@ -156,7 +159,17 @@ impl MicroYard {
             grenade_wait: 0.0,
             wrecked: 0,
             paused_clock: false,
+            caption_key: None,
         }
+    }
+
+    fn refresh_title(&mut self, engine: &mut Engine) {
+        let key = (self.driving, self.tool, self.wrecked);
+        if self.caption_key == Some(key) {
+            return;
+        }
+        self.caption_key = Some(key);
+        engine.set_title(&self.title());
     }
 
     fn parts(&self) -> Parts {
@@ -226,7 +239,7 @@ impl MicroYard {
         engine.camera.far = 3600.0;
         self.place_models(engine);
         self.place_camera(engine);
-        engine.set_title(&self.title());
+        self.refresh_title(engine);
     }
 
     fn place_camera(&self, engine: &mut Engine) {
@@ -680,7 +693,7 @@ impl Game for MicroYard {
         self.update_grenades(engine, dt);
         self.place_models(engine);
         self.place_camera(engine);
-        engine.set_title(&self.title());
+        self.refresh_title(engine);
     }
 }
 

@@ -16,6 +16,23 @@ pub struct Vertex {
     pub color: [f32; 3],
 }
 
+/// A world-surface vertex. Colour and corner darkening are resolved in the shader
+/// from the voxel grid, so adjacent faces can merge even when their colours differ.
+/// `normal` is an index into [`FACES`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SurfaceVertex {
+    pub pos: [f32; 3],
+    pub normal: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct SurfaceMesh {
+    pub vertices: Vec<SurfaceVertex>,
+    pub indices: Vec<u32>,
+    pub rendered_voxels: usize,
+}
+
 #[derive(Default)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
@@ -204,6 +221,160 @@ fn push_quad(
     mesh.indices.extend(order.map(|i| first + i));
 }
 
+/// Meshes one world chunk by occupancy alone. Positions are relative to the chunk's
+/// corner. Faces that share a plane merge into large rectangles; the shader paints
+/// each voxel its own colour, so nothing visible is lost and flat areas stay one quad.
+pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
+    if world.chunk_is_empty(chunk) {
+        return SurfaceMesh::default();
+    }
+    mesh_surface(|p| world.is_solid(p), chunk * CHUNK, IVec3::splat(CHUNK))
+}
+
+/// Occupancy greedy mesh of the box `[min, min + size)`. `solid` is also asked about
+/// the one-voxel border, so faces on the box edge are hidden when a neighbour fills them.
+pub fn mesh_surface(solid_at: impl Fn(IVec3) -> bool, min: IVec3, size: IVec3) -> SurfaceMesh {
+    let pad = size + 2;
+    let index = |p: IVec3| ((p.x + 1) + pad.x * ((p.z + 1) + pad.z * (p.y + 1))) as usize;
+    let mut solid = vec![false; (pad.x * pad.y * pad.z) as usize];
+    let mut any = false;
+    for y in -1..=size.y {
+        for z in -1..=size.z {
+            for x in -1..=size.x {
+                let p = IVec3::new(x, y, z);
+                let on = solid_at(min + p);
+                solid[index(p)] = on;
+                any |= on;
+            }
+        }
+    }
+    let mut mesh = SurfaceMesh::default();
+    if !any {
+        return mesh;
+    }
+    let dx = 1usize;
+    let dz = pad.x as usize;
+    let dy = (pad.x * pad.z) as usize;
+    let mut rendered_voxels = 0usize;
+    for y in 1..=size.y as usize {
+        let y_off = y * dy;
+        for z in 1..=size.z as usize {
+            let row = y_off + z * dz;
+            for x in 1..=size.x as usize {
+                let i = row + x;
+                if solid[i]
+                    && (!solid[i - dx]
+                        || !solid[i + dx]
+                        || !solid[i - dz]
+                        || !solid[i + dz]
+                        || !solid[i - dy]
+                        || !solid[i + dy])
+                {
+                    rendered_voxels += 1;
+                }
+            }
+        }
+    }
+    if rendered_voxels == 0 {
+        return mesh;
+    }
+    mesh.rendered_voxels = rendered_voxels;
+    let at = |p: IVec3| solid[index(p)];
+
+    for (face, (normal, u, v)) in FACES.into_iter().enumerate() {
+        let axis = |d: IVec3| d.abs().to_array().iter().position(|&c| c == 1).unwrap();
+        let (na, ua, va) = (axis(normal), axis(u), axis(v));
+        let (nu, nv) = (size[ua], size[va]);
+        let mut mask = vec![false; (nu * nv) as usize];
+        for layer in 0..size[na] {
+            for iv in 0..nv {
+                for iu in 0..nu {
+                    let mut p = IVec3::ZERO;
+                    p[na] = layer;
+                    p[ua] = iu;
+                    p[va] = iv;
+                    mask[(iu + nu * iv) as usize] = at(p) && !at(p + normal);
+                }
+            }
+            for iv in 0..nv {
+                let mut iu = 0;
+                while iu < nu {
+                    if !mask[(iu + nu * iv) as usize] {
+                        iu += 1;
+                        continue;
+                    }
+                    let mut w = 1;
+                    while iu + w < nu && mask[(iu + w + nu * iv) as usize] {
+                        w += 1;
+                    }
+                    let mut h = 1;
+                    while iv + h < nv && (0..w).all(|k| mask[(iu + k + nu * (iv + h)) as usize]) {
+                        h += 1;
+                    }
+                    for dv in 0..h {
+                        for du in 0..w {
+                            mask[(iu + du + nu * (iv + dv)) as usize] = false;
+                        }
+                    }
+                    let mut p = IVec3::ZERO;
+                    p[na] = layer;
+                    p[ua] = iu;
+                    p[va] = iv;
+                    let mut extent = IVec3::ONE;
+                    extent[ua] = w;
+                    extent[va] = h;
+                    push_surface_quad(&mut mesh, p, extent, face as u32, (normal, u, v));
+                    iu += w;
+                }
+            }
+        }
+    }
+    weld_surface(&mut mesh);
+    mesh
+}
+
+fn push_surface_quad(
+    mesh: &mut SurfaceMesh,
+    p: IVec3,
+    extent: IVec3,
+    face: u32,
+    (normal, u, v): (IVec3, IVec3, IVec3),
+) {
+    let base = p + normal.max(IVec3::ZERO);
+    let first = mesh.vertices.len() as u32;
+    for (cu, cv) in CORNERS {
+        mesh.vertices.push(SurfaceVertex {
+            pos: (base + u * extent * cu + v * extent * cv).as_vec3().to_array(),
+            normal: face,
+        });
+    }
+    mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+}
+
+/// One vertex per distinct corner of a face. Quads on the same plane share edges.
+fn weld_surface(mesh: &mut SurfaceMesh) {
+    if mesh.vertices.len() < 8 {
+        return;
+    }
+    let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
+        std::collections::HashMap::with_capacity(mesh.vertices.len());
+    let mut verts = Vec::with_capacity(mesh.vertices.len() / 2);
+    for index in &mut mesh.indices {
+        let v = mesh.vertices[*index as usize];
+        let key = (v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.normal);
+        let new = if let Some(&i) = map.get(&key) {
+            i
+        } else {
+            let i = verts.len() as u32;
+            map.insert(key, i);
+            verts.push(v);
+            i
+        };
+        *index = new;
+    }
+    mesh.vertices = verts;
+}
+
 /// Meshes one world chunk. Positions are relative to the chunk's corner.
 pub fn mesh_chunk(world: &World, chunk: IVec3, palette: &Palette) -> Mesh {
     if world.chunk_is_empty(chunk) {
@@ -311,6 +482,64 @@ mod tests {
         // top, bottom and four sides: six rectangles
         assert_eq!(m.vertices.len(), 6 * 4);
         assert_eq!(area(&m), 64.0 * 2.0 + 8.0 * 4.0);
+    }
+
+    fn surface_area(m: &SurfaceMesh) -> f32 {
+        let normals = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+        m.indices
+            .chunks(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(m.vertices[t[i] as usize].pos));
+                let n = normals[m.vertices[t[0] as usize].normal as usize];
+                let area = (b - a).cross(c - a).length() * 0.5;
+                assert!((b - a).cross(c - a).normalize().dot(n) > 0.99, "face must point outward");
+                area
+            })
+            .sum()
+    }
+
+    #[test]
+    fn surface_mesh_merges_across_colours_without_dropping_faces() {
+        let mut g = VoxelGrid::new(v(8, 1, 8));
+        for z in 0..8 {
+            for x in 0..8 {
+                g.set(v(x, 0, z), if x < 4 { 1 } else { 2 });
+            }
+        }
+        let coloured = mesh_grid(&g, &Palette::new());
+        let surface = mesh_surface(|p| g.get(p) != EMPTY, IVec3::ZERO, g.size);
+        // One rectangle per side of the slab, instead of a split along the colour change.
+        assert_eq!(surface.indices.len(), 6 * 6);
+        assert!(coloured.indices.len() > surface.indices.len());
+        assert_eq!(surface_area(&surface), area(&coloured));
+    }
+
+    #[test]
+    fn surface_mesh_covers_a_bumpy_shape() {
+        let mut g = VoxelGrid::new(v(6, 6, 6));
+        let mut faces = 0.0;
+        for x in 0..6 {
+            for y in 0..=x {
+                for z in 0..6 {
+                    g.set(v(x, y, z), if (x + z) % 2 == 0 { 1 } else { 2 });
+                }
+            }
+        }
+        for x in 0..6 {
+            for y in 0..6 {
+                for z in 0..6 {
+                    let p = v(x, y, z);
+                    if g.get(p) != EMPTY {
+                        for n in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                            faces += (g.get(p + n) == EMPTY) as i32 as f32;
+                        }
+                    }
+                }
+            }
+        }
+        let m = mesh_surface(|p| g.get(p) != EMPTY, IVec3::ZERO, g.size);
+        assert_eq!(surface_area(&m), faces);
+        assert!(m.indices.len() as f32 / 6.0 < faces, "rectangles should merge");
     }
 
     #[test]

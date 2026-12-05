@@ -43,8 +43,9 @@ impl Screen {
             ..Default::default()
         }))
         .map_err(|e| format!("no suitable graphics adapter: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
-            .map_err(|e| e.to_string())?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&crate::renderer::device_descriptor(&adapter)))
+                .map_err(|e| e.to_string())?;
 
         let size = window.inner_size();
         let mut config = surface
