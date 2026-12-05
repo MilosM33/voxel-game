@@ -132,24 +132,31 @@ fn fs_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let far = globals.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
         let surface = far.xyz / far.w;
         let eye = globals.camera_pos.xyz;
-        let reach = min(distance(surface, eye), globals.light.w);
+        let reach = distance(surface, eye);
         let dir = normalize(surface - eye);
 
+        // The haze thins out with distance from the eye (to nothing at a few times
+        // `range`), so beams close by are strong while far scenery is not fogged out.
         // Walk through the air between the eye and the surface and measure how much of
-        // it is in sunlight. Starting each pixel at a different offset hides the steps.
+        // the haze is in sunlight. Starting each pixel at a different offset hides the steps.
+        let range = globals.light.w;
+        let walk = min(reach, range * 4.0);
         let jitter = fract(52.9829189 * fract(dot(frag.xy, vec2<f32>(0.06711056, 0.00583715))));
         var sunlit = 0.0;
+        var weight = 0.0;
         for (var i = 0; i < HAZE_STEPS; i++) {
-            let t = (f32(i) + jitter) / f32(HAZE_STEPS) * reach;
-            sunlit += sunlight(eye + dir * t, vec2<f32>(0.0));
+            let t = (f32(i) + jitter) / f32(HAZE_STEPS) * walk;
+            let w = exp(-t / range);
+            sunlit += w * sunlight(eye + dir * t, vec2<f32>(0.0));
+            weight += w;
         }
-        sunlit = sunlit / f32(HAZE_STEPS);
+        sunlit = sunlit / weight;
 
         // Sunlit haze glows, more so looking towards the sun; shaded haze is dim sky.
         let towards_sun = max(dot(dir, globals.sun_dir.xyz), 0.0);
-        let glow = (globals.sky.rgb * 0.5 + SUN_COLOR * 0.5) * (0.6 + 0.9 * pow(towards_sun, 6.0));
-        let air = mix(globals.sky.rgb * 0.3, glow, sunlit);
-        let through = exp(-haze * reach);
+        let glow = mix(globals.sky.rgb, SUN_COLOR, 0.35) * (0.85 + 0.9 * pow(towards_sun, 6.0));
+        let air = mix(globals.sky.rgb * 0.35, glow, sunlit);
+        let through = exp(-haze * range * (1.0 - exp(-reach / range)));
         color = color * through + air * (1.0 - through);
     }
     // Colours are authored as ordinary sRGB; an sRGB screen expects linear values.

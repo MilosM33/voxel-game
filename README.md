@@ -1,15 +1,38 @@
 # Voxel engine
 
-A small voxel engine in Rust for simple games, built around destructible terrain,
-with one demo game. Draws with `wgpu` (Metal on macOS, Vulkan or DirectX elsewhere).
+A small voxel engine in Rust for simple games where everything is built from small
+cubes and everything breaks: shoot a wall and a hole appears, drive through it and it
+comes apart, cut the legs off a tower and it falls over. Sun shadows and shafts of
+light through hazy air. Two demo games. Draws with `wgpu` (Metal on macOS, Vulkan or
+DirectX elsewhere).
 
 ## Run
 
 ```sh
-cargo run --release -p crystal_dig          # the demo game
+cargo run --release -p wreck_yard           # farm yard to shoot, blow up and drive through
+cargo run --release -p crystal_dig          # dig for crystals in a floating island
 cargo run --release -p voxel_engine --example flat   # a flat field to fly over and blast
 cargo test --workspace
 ```
+
+## Wreck Yard
+
+A farm yard: a barn, brick walls, a fence, a water tower on legs, trees, crates and a
+tractor, each built from thousands of small cubes. Bullets chip wood and brick, a
+grenade also digs into the ground, and the tractor goes through wood and brick if it
+has a run-up. Anything cut loose from the ground falls and tumbles. The steel post
+breaks nothing. The window title counts the cubes wrecked.
+
+| Input | Action |
+|---|---|
+| Click | Grab the mouse (Escape lets go) |
+| Mouse | Look |
+| W A S D | Walk; in the tractor: drive and steer |
+| Space | Jump |
+| Hold left button | Shoot |
+| Right button or G | Throw a grenade |
+| E | Climb into the tractor when next to it, or out |
+| R | Rebuild the yard |
 
 ## Crystal Dig
 
@@ -30,14 +53,17 @@ rock needs a bomb, and you have ten. Progress is shown in the window title.
 ## Layout
 
 - `engine/` — the `voxel_engine` library.
-  - `world.rs` — voxels in 16×16×16 chunks; `set`, `dig`, `carve_sphere`, `carve_box`, `fill_sphere`.
-  - `palette.rs` — a colour and a hardness per voxel type.
-  - `mesher.rs` — voxels to triangles, with darkened corners.
+  - `world.rs` — voxels in 32×32×32 chunks; `set`, `dig`, `carve_sphere`, `carve_box`, `carve_oriented_box` (for rams), `fill_sphere`.
+  - `palette.rs` — a colour and a hardness per voxel type; anchor types hold structures up.
+  - `mesher.rs` — voxels to triangles, flat areas merged into large faces, with darkened corners.
   - `physics.rs`, `raycast.rs` — collision and picking against the voxel grid.
   - `debris.rs` — cubes that fly out of destroyed terrain.
-  - `engine.rs` — `Engine`, the `Game` trait, models.
-  - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing and the window loop.
-- `games/crystal_dig/` — the demo game.
+  - `model.rs` — a movable object made of cubes (a vehicle, a person, a gun).
+  - `collapse.rs` — finds parts no longer connected to the ground.
+  - `rigid.rs` — broken-off parts as tumbling solid chunks.
+  - `engine.rs` — `Engine`, the `Game` trait, models, `settle`.
+  - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing (shadows, haze) and the window loop.
+- `games/wreck_yard/`, `games/crystal_dig/` — the demo games.
 - `docs/superpowers/` — the design and the build plan.
 
 ## Writing a game
@@ -67,6 +93,7 @@ impl Game for MyGame {
                 let centre = hit.voxel.as_vec3() + 0.5;
                 let removed = engine.world.carve_sphere(centre, 3.0, 1, &engine.palette);
                 engine.debris.burst(&removed, centre, 8.0, &engine.palette);
+                engine.settle(&removed);                       // what lost its support falls
             }
         }
     }
@@ -79,7 +106,17 @@ fn main() {
 
 The engine draws the world, models (`engine.add_model`) and debris itself. A voxel breaks
 when the `power` of a dig or blast is at least its hardness; hardness `UNBREAKABLE` never breaks.
-Terrain left hanging after a blast stays where it is.
+
+- **Falling parts.** After removing cubes, call `engine.settle(&removed)`. Whatever is no
+  longer connected to the ground (the bottom layer, or a voxel type marked with
+  `palette.set_anchor`) breaks off, tumbles as one solid chunk, and becomes part of the
+  world again where it comes to rest. Without the call, parts stay hanging.
+- **Objects.** `engine.add_model(&grid)` places a `VoxelGrid` in the world; move it with
+  `set_model_transform`, hit it with `raycast_models`, knock cubes off with
+  `carve_model_sphere`.
+- **Light.** `engine.sun_dir` and `engine.ambient` set the sun and the shade. `engine.haze`
+  above zero makes the air visible, so sun through a gap shows as a beam; `engine.haze_range`
+  is how far from the eye the haze reaches.
 
 Game rules can be tested without a window: build an `Engine` with `Engine::new`, call your
 `update`, and check the world. `voxel_engine::snapshot` renders a picture offscreen.

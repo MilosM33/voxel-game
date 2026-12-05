@@ -129,6 +129,10 @@ pub struct Engine {
     /// How hazy the air is: 0 is clear; around 0.005 gives visible shafts of light
     /// where the sun shines through gaps.
     pub haze: f32,
+    /// How far the haze reaches: it thins out with distance from the eye and is all
+    /// but gone at four times this. A short range with thick haze gives strong beams
+    /// nearby without fogging out the distance.
+    pub haze_range: f32,
     /// Whether to draw a small cross at the centre of the screen.
     pub crosshair: bool,
     models: HashMap<u32, Model>,
@@ -153,6 +157,7 @@ impl Engine {
             sun_dir: Vec3::new(0.45, 0.8, 0.3),
             ambient: 0.4,
             haze: 0.0,
+            haze_range: 200.0,
             crosshair: true,
             models: HashMap::new(),
             chunks: Vec::new(),

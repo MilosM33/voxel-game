@@ -2495,6 +2495,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wreck_yard"
+version = "0.1.0"
+dependencies = [
+ "voxel_engine",
+]
+
+[[package]]
 name = "x11-dl"
 version = "2.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

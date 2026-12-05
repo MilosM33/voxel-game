@@ -459,7 +459,7 @@ impl Renderer {
                 engine.ambient.clamp(0.0, 1.0),
                 SHADOW_BIAS / light_depth,
                 1.0 / SHADOW_SIZE as f32,
-                cam.far,
+                engine.haze_range.max(1.0),
             ],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
