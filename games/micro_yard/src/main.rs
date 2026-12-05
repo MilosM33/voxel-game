@@ -14,8 +14,8 @@ mod palette;
 use std::f32::consts::PI;
 
 use voxel_engine::{
-    overlaps_solid, raycast, step_body, Body, Config, Controls, Engine, Game, KeyCode, Mat4, ModelId,
-    MouseButton, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
+    overlaps_solid, raycast, step_body, Body, Config, Controls, Engine, Game, KeyCode, Mat4,
+    ModelId, MouseButton, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
 };
 
 const GRAVITY: f32 = -680.0;
@@ -93,8 +93,16 @@ fn tractor_spec() -> VehicleSpec {
         .iter()
         .map(|&(centre, rear, _)| WheelSpec {
             mount: Vec3::new(centre.x, centre.y - BODY_ORIGIN_Y + WHEEL_REST, centre.z),
-            radius: if rear { models::REAR_WHEEL_RADIUS } else { models::FRONT_WHEEL_RADIUS },
-            width: if rear { models::REAR_WHEEL_WIDTH } else { models::FRONT_WHEEL_WIDTH },
+            radius: if rear {
+                models::REAR_WHEEL_RADIUS
+            } else {
+                models::FRONT_WHEEL_RADIUS
+            },
+            width: if rear {
+                models::REAR_WHEEL_WIDTH
+            } else {
+                models::FRONT_WHEEL_WIDTH
+            },
             rest: WHEEL_REST,
             travel: WHEEL_TRAVEL,
             driven: rear,
@@ -165,7 +173,10 @@ impl MicroYard {
 
     fn title(&self) -> String {
         if self.driving {
-            format!("Micro Yard — {} cut | W A S D: drive & mow  Space: brake  E: get out  R: rebuild", self.wrecked)
+            format!(
+                "Micro Yard — {} cut | W A S D: drive & mow  Space: brake  E: get out  R: rebuild",
+                self.wrecked
+            )
         } else {
             let tool_name = match self.tool {
                 Tool::Scythe => "Scythe (LMB slash)",
@@ -211,7 +222,14 @@ impl MicroYard {
             wheels[i] = engine.add_model(grid);
             wheel_half_grids[i] = grid.size.as_vec3() * 0.5;
         }
-        self.parts = Some(Parts { person, gun, scythe, tractor, wheels, wheel_half_grids });
+        self.parts = Some(Parts {
+            person,
+            gun,
+            scythe,
+            tractor,
+            wheels,
+            wheel_half_grids,
+        });
         self.player = new_player();
         self.tractor = new_tractor();
         self.driving = false;
@@ -223,7 +241,8 @@ impl MicroYard {
         engine.camera.yaw = -0.22;
         engine.camera.pitch = -0.02;
         engine.camera.near = 2.0;
-        engine.camera.far = 3600.0;
+        // The yard is 4096 on a side; keep a far corner inside the clip plane.
+        engine.camera.far = 9000.0;
         self.place_models(engine);
         self.place_camera(engine);
         engine.set_title(&self.title());
@@ -248,7 +267,12 @@ impl MicroYard {
         let parts = self.parts();
         let in_world = raycast(&engine.world, from, dir, BULLET_REACH);
         let world_dist = in_world.map_or(BULLET_REACH, |h| h.distance);
-        let on_model = engine.raycast_models(from, dir, world_dist, &[parts.person, parts.gun, parts.scythe]);
+        let on_model = engine.raycast_models(
+            from,
+            dir,
+            world_dist,
+            &[parts.person, parts.gun, parts.scythe],
+        );
         let mut knocked = 0;
         let reach = match on_model {
             Some(hit) => {
@@ -256,7 +280,11 @@ impl MicroYard {
                 for id in std::iter::once(parts.tractor).chain(parts.wheels) {
                     let chips = engine.carve_model_sphere(id, at, BULLET_RADIUS, BULLET_POWER);
                     if !chips.is_empty() {
-                        let sample: Vec<_> = chips.iter().step_by((chips.len() / 48).max(1)).copied().collect();
+                        let sample: Vec<_> = chips
+                            .iter()
+                            .step_by((chips.len() / 48).max(1))
+                            .copied()
+                            .collect();
                         engine.debris.burst_at(&sample, at, 140.0, &engine.palette);
                         knocked += chips.len();
                     }
@@ -274,14 +302,22 @@ impl MicroYard {
         let muzzle = from + dir * 24.0;
         let mut along = 0.0;
         while along < (reach - 24.0).min(600.0) {
-            engine.debris.spawn_timed(muzzle + dir * along, dir * 260.0, [1.0, 0.92, 0.5], 0.04);
+            engine
+                .debris
+                .spawn_timed(muzzle + dir * along, dir * 260.0, [1.0, 0.92, 0.5], 0.04);
             along += 28.0;
         }
         knocked
     }
 
     /// Spawns a lush golden straw & chaff scatter particle burst where wheat or foliage is cut.
-    fn scatter_cut_particles(&self, engine: &mut Engine, removed: &[(voxel_engine::IVec3, voxel_engine::Voxel)], origin: Vec3, sweep_dir: Vec3) {
+    fn scatter_cut_particles(
+        &self,
+        engine: &mut Engine,
+        removed: &[(voxel_engine::IVec3, voxel_engine::Voxel)],
+        origin: Vec3,
+        sweep_dir: Vec3,
+    ) {
         if removed.is_empty() {
             return;
         }
@@ -321,8 +357,13 @@ impl MicroYard {
         // Sweep 5 spheres across a horizontal arc in front of the player (power = SOFT: cuts wheat/foliage only!)
         for step in -2i32..=2 {
             let frac = step as f32 * 0.5;
-            let center = from + fwd * (SCYTHE_REACH * (0.72 - frac.abs() * 0.14)) + right * (frac * 36.0) - Vec3::Y * 14.0;
-            let cut = engine.world.carve_sphere(center, SCYTHE_RADIUS, palette::SOFT, &engine.palette);
+            let center =
+                from + fwd * (SCYTHE_REACH * (0.72 - frac.abs() * 0.14)) + right * (frac * 36.0)
+                    - Vec3::Y * 14.0;
+            let cut =
+                engine
+                    .world
+                    .carve_sphere(center, SCYTHE_RADIUS, palette::SOFT, &engine.palette);
             all_removed.extend(cut);
         }
         if all_removed.is_empty() {
@@ -336,8 +377,17 @@ impl MicroYard {
         n
     }
 
-    fn break_world(&mut self, engine: &mut Engine, at: Vec3, radius: f32, power: u8, speed: f32) -> usize {
-        let removed = engine.world.carve_sphere(at, radius, power, &engine.palette);
+    fn break_world(
+        &mut self,
+        engine: &mut Engine,
+        at: Vec3,
+        radius: f32,
+        power: u8,
+        speed: f32,
+    ) -> usize {
+        let removed = engine
+            .world
+            .carve_sphere(at, radius, power, &engine.palette);
         if removed.is_empty() {
             return 0;
         }
@@ -355,7 +405,11 @@ impl MicroYard {
         for id in std::iter::once(parts.tractor).chain(parts.wheels) {
             let knocked = engine.carve_model_sphere(id, at, GRENADE_RADIUS, GRENADE_POWER);
             if !knocked.is_empty() {
-                let sample: Vec<_> = knocked.iter().step_by((knocked.len() / 90).max(1)).copied().collect();
+                let sample: Vec<_> = knocked
+                    .iter()
+                    .step_by((knocked.len() / 90).max(1))
+                    .copied()
+                    .collect();
                 engine.debris.burst_at(&sample, at, 260.0, &engine.palette);
                 dented += knocked.len();
             }
@@ -368,7 +422,11 @@ impl MicroYard {
         let mut body = Body::new(engine.camera.pos + aim * 26.0, Vec3::splat(4.5));
         body.vel = aim * GRENADE_THROW + Vec3::Y * 95.0;
         let model = engine.add_model(&models::grenade());
-        self.grenades.push(Grenade { body, model, fuse: GRENADE_FUSE });
+        self.grenades.push(Grenade {
+            body,
+            model,
+            fuse: GRENADE_FUSE,
+        });
     }
 
     fn update_grenades(&mut self, engine: &mut Engine, dt: f32) {
@@ -389,7 +447,11 @@ impl MicroYard {
             }
             engine.set_model_transform(
                 g.model,
-                Transform { pos: g.body.pos - Vec3::new(4.0, 5.0, 4.0), yaw: g.fuse * 9.0, scale: 1.0 },
+                Transform {
+                    pos: g.body.pos - Vec3::new(4.0, 5.0, 4.0),
+                    yaw: g.fuse * 9.0,
+                    scale: 1.0,
+                },
             );
             true
         });
@@ -414,11 +476,19 @@ impl MicroYard {
             };
             let mow_center = self.tractor.pos - Vec3::Y * 16.0 + fwd * lead;
             let mow_half = Vec3::new(68.0, 58.0, 106.0);
-            let mowed = engine.world.carve_oriented_box(mow_center, mow_half, yaw, palette::SOFT, &engine.palette);
+            let mowed = engine.world.carve_oriented_box(
+                mow_center,
+                mow_half,
+                yaw,
+                palette::SOFT,
+                &engine.palette,
+            );
             mowed_soft = mowed.removed;
         }
 
-        let ram_removed = self.tractor.step(&mut engine.world, &engine.palette, controls, GRAVITY, dt);
+        let ram_removed =
+            self.tractor
+                .step(&mut engine.world, &engine.palette, controls, GRAVITY, dt);
 
         // Keep tractor inside world bounds
         let size = engine.world.size().as_vec3();
@@ -442,7 +512,12 @@ impl MicroYard {
         }
 
         let speed = self.tractor.speed();
-        let fwd = self.tractor.forward() * if speed.abs() > 1.0 { speed.signum() } else { 1.0 };
+        let fwd = self.tractor.forward()
+            * if speed.abs() > 1.0 {
+                speed.signum()
+            } else {
+                1.0
+            };
         let from = self.tractor.pos - Vec3::Y * 32.0 + fwd * 55.0;
 
         if !mowed_soft.is_empty() {
@@ -479,7 +554,10 @@ impl MicroYard {
             base - forward * beyond + up,
             base + forward * beyond + up,
         ];
-        let Some(&spot) = spots.iter().find(|&&s| !overlaps_solid(&engine.world, s, PLAYER_HALF)) else {
+        let Some(&spot) = spots
+            .iter()
+            .find(|&&s| !overlaps_solid(&engine.world, s, PLAYER_HALF))
+        else {
             return false;
         };
         self.player = Body::new(spot, PLAYER_HALF);
@@ -505,9 +583,16 @@ impl MicroYard {
         }
         let sideways = right * deep_side * if side < 0.0 { -1.0 } else { 1.0 };
         let lengthways = -forward * deep_along * if along < 0.0 { -1.0 } else { 1.0 };
-        let pushes = if deep_side < deep_along { [sideways, lengthways] } else { [lengthways, sideways] };
+        let pushes = if deep_side < deep_along {
+            [sideways, lengthways]
+        } else {
+            [lengthways, sideways]
+        };
         let from = self.player.pos;
-        if let Some(&push) = pushes.iter().find(|&&p| !overlaps_solid(world, from + p, PLAYER_HALF)) {
+        if let Some(&push) = pushes
+            .iter()
+            .find(|&&p| !overlaps_solid(world, from + p, PLAYER_HALF))
+        {
             self.player.pos += push;
         }
     }
@@ -533,7 +618,14 @@ impl MicroYard {
         }
         step_body(&engine.world, &mut self.player, GRAVITY, dt);
         self.keep_out_of_tractor(&engine.world);
-        self.step_tractor(engine, Controls { brake: true, ..Default::default() }, dt);
+        self.step_tractor(
+            engine,
+            Controls {
+                brake: true,
+                ..Default::default()
+            },
+            dt,
+        );
         if self.player.pos.y < LOST_BELOW {
             self.player = new_player();
         }
@@ -556,7 +648,8 @@ impl MicroYard {
                 }
             }
         }
-        let throw = engine.input.mouse_pressed(MouseButton::Right) || engine.input.key_pressed(KeyCode::KeyG);
+        let throw = engine.input.mouse_pressed(MouseButton::Right)
+            || engine.input.key_pressed(KeyCode::KeyG);
         if throw && self.grenade_wait <= 0.0 {
             self.grenade_wait = GRENADE_GAP;
             self.throw_grenade(engine);
@@ -581,24 +674,35 @@ impl MicroYard {
             * Mat4::from_translation(-(models::TRACTOR_GRID_ORIGIN + Vec3::Y * BODY_ORIGIN_Y));
         engine.set_model_matrix(parts.tractor, body);
         for i in 0..4 {
-            let wm = self.tractor.wheel_matrix(i) * Mat4::from_translation(-parts.wheel_half_grids[i]);
+            let wm =
+                self.tractor.wheel_matrix(i) * Mat4::from_translation(-parts.wheel_half_grids[i]);
             engine.set_model_matrix(parts.wheels[i], wm);
         }
         let show_body = !self.driving && !self.first_person;
         let show_fp_scythe = !self.driving && self.first_person && self.tool == Tool::Scythe;
         engine.set_model_visible(parts.person, show_body);
         engine.set_model_visible(parts.gun, show_body && self.tool == Tool::Rifle);
-        engine.set_model_visible(parts.scythe, show_fp_scythe || (show_body && self.tool == Tool::Scythe));
+        engine.set_model_visible(
+            parts.scythe,
+            show_fp_scythe || (show_body && self.tool == Tool::Scythe),
+        );
 
         if show_fp_scythe {
             // Held first-person scythe in bottom-right view with smooth horizontal slash animation
             let t = 1.0 - (self.swing_timer / SCYTHE_SWING_TIME).clamp(0.0, 1.0);
-            let slash = if self.swing_timer > 0.0 { (t * PI).sin() } else { 0.0 };
+            let slash = if self.swing_timer > 0.0 {
+                (t * PI).sin()
+            } else {
+                0.0
+            };
             let cam_m = Mat4::from_translation(self.head())
                 * Mat4::from_rotation_y(engine.camera.yaw)
                 * Mat4::from_rotation_x(engine.camera.pitch);
-            let local = Mat4::from_translation(Vec3::new(14.0 - slash * 22.0, -14.0 + slash * 3.0, -24.0 - slash * 8.0))
-                * Mat4::from_rotation_y(0.35 + slash * 1.35)
+            let local = Mat4::from_translation(Vec3::new(
+                14.0 - slash * 22.0,
+                -14.0 + slash * 3.0,
+                -24.0 - slash * 8.0,
+            )) * Mat4::from_rotation_y(0.35 + slash * 1.35)
                 * Mat4::from_rotation_x(-0.22)
                 * Mat4::from_rotation_z(-0.28 - slash * 0.35)
                 * Mat4::from_scale(Vec3::splat(1.25))
@@ -607,16 +711,27 @@ impl MicroYard {
         } else if show_body {
             let feet = self.player.pos - Vec3::Y * PLAYER_HALF.y;
             let yaw = engine.camera.yaw;
-            engine.set_model_transform(parts.person, Transform { pos: feet, yaw, scale: 5.8 });
+            engine.set_model_transform(
+                parts.person,
+                Transform {
+                    pos: feet,
+                    yaw,
+                    scale: 5.8,
+                },
+            );
             let hand = Mat4::from_translation(feet)
                 * Mat4::from_rotation_y(yaw)
                 * Mat4::from_translation(Vec3::new(20.0, 58.0, -8.0))
                 * Mat4::from_rotation_x(engine.camera.pitch);
             if self.tool == Tool::Rifle {
-                let gun = hand * Mat4::from_scale(Vec3::splat(5.2)) * Mat4::from_translation(-Vec3::new(1.0, 1.5, 9.0));
+                let gun = hand
+                    * Mat4::from_scale(Vec3::splat(5.2))
+                    * Mat4::from_translation(-Vec3::new(1.0, 1.5, 9.0));
                 engine.set_model_matrix(parts.gun, gun);
             } else {
-                let sc = hand * Mat4::from_scale(Vec3::splat(1.8)) * Mat4::from_translation(-Vec3::new(13.0, 3.0, 22.0));
+                let sc = hand
+                    * Mat4::from_scale(Vec3::splat(1.8))
+                    * Mat4::from_translation(-Vec3::new(13.0, 3.0, 22.0));
                 engine.set_model_matrix(parts.scythe, sc);
             }
         }
@@ -708,22 +823,25 @@ mod tests {
 
         // Settle the tractor on the ground for a few ticks
         for _ in 0..10 {
-            game.step_tractor(&mut engine, Controls { brake: true, ..Default::default() }, 1.0 / 60.0);
+            game.step_tractor(
+                &mut engine,
+                Controls {
+                    brake: true,
+                    ..Default::default()
+                },
+                1.0 / 60.0,
+            );
         }
         game.place_models(&mut engine);
         game.place_camera(&mut engine);
 
-        // Render preview snapshot before shooting/driving
-        if let Some(img) = voxel_engine::snapshot(&mut engine, 960, 540) {
-            assert_eq!(img.len(), 960 * 540);
-            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
-            let _ = voxel_engine::save_bmp(&dir.join("micro-yard-start.bmp"), 960, 540, &img);
-        }
-
         // Shoot at the tractor with the rifle and verify cubes chip off it
         game.tool = Tool::Rifle;
         let knocked = game.shoot(&mut engine);
-        assert!(knocked > 5, "expected cubes chipped off tractor, got {knocked}");
+        assert!(
+            knocked > 5,
+            "expected cubes chipped off tractor, got {knocked}"
+        );
 
         // Slash wheat strands with the scythe and verify wheat is cut + scatter particles spawn
         game.tool = Tool::Scythe;
@@ -732,8 +850,14 @@ mod tests {
         engine.camera.yaw = -PI * 0.5; // look +X into tall wheat field
         engine.camera.pitch = -0.2;
         let wheat_cut = game.swing_scythe(&mut engine);
-        assert!(wheat_cut > 10, "expected scythe to cut wheat strands, got {wheat_cut}");
-        assert!(!engine.debris.is_empty(), "expected golden wheat scatter particles");
+        assert!(
+            wheat_cut > 10,
+            "expected scythe to cut wheat strands, got {wheat_cut}"
+        );
+        assert!(
+            !engine.debris.is_empty(),
+            "expected golden wheat scatter particles"
+        );
 
         // Climb into the tractor and drive into the wheat field — verify tractor mows wheat!
         game.player.pos = game.tractor.pos + Vec3::new(-90.0, 0.0, 0.0);
@@ -743,15 +867,173 @@ mod tests {
         let before = game.tractor.pos;
         let mut mowed_total = 0;
         for _ in 0..90 {
-            mowed_total += game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, 1.0 / 60.0);
+            mowed_total += game.step_tractor(
+                &mut engine,
+                Controls {
+                    throttle: 1.0,
+                    steer: -0.42,
+                    brake: false,
+                },
+                1.0 / 60.0,
+            );
         }
         let moved = (game.tractor.pos - before).length();
         assert!(moved > 120.0, "tractor got stuck in wheat: moved={moved}");
-        assert!(mowed_total > 500, "tractor should mow wheat cleanly as it drives through the field, got {mowed_total}");
-        assert!(game.tractor.speed() > 80.0, "tractor should keep full driving speed through wheat, got {}", game.tractor.speed());
+        assert!(
+            mowed_total > 500,
+            "tractor should mow wheat cleanly as it drives through the field, got {mowed_total}"
+        );
+        assert!(
+            game.tractor.speed() > 80.0,
+            "tractor should keep full driving speed through wheat, got {}",
+            game.tractor.speed()
+        );
 
         // Climb back out
         assert!(game.toggle_tractor(&engine), "should climb out of tractor");
         assert!(!game.driving);
+    }
+
+    /// Pictures of the enlarged yard. The full mesh does not fit in memory, so each
+    /// shot is a crop of the built world — wide enough to show several fields.
+    #[test]
+    fn enlarged_yard_snapshots() {
+        use voxel_engine::IVec3;
+
+        let mut src = World::new(courtyard::WORLD_CHUNKS);
+        courtyard::build(&mut src);
+
+        struct Shot {
+            name: &'static str,
+            origin: IVec3,
+            size: IVec3,
+            pos: Vec3,
+            yaw: f32,
+            pitch: f32,
+            far: f32,
+            haze: f32,
+        }
+        let shots = [
+            // Opening farm: road, wheat edge, birches, the west house.
+            Shot {
+                name: "micro-yard-hero",
+                origin: IVec3::new(4, 0, 8),
+                size: IVec3::new(40, 11, 40),
+                pos: Vec3::new(400.0, 150.0, 620.0),
+                yaw: -0.35,
+                pitch: -0.16,
+                far: 2500.0,
+                haze: 0.00022,
+            },
+            // Across the new east fields. The clip plane stops inside the crop
+            // so the frame is countryside, not the edge of the copied region.
+            Shot {
+                name: "micro-yard-overview",
+                origin: IVec3::new(18, 0, 6),
+                size: IVec3::new(64, 11, 64),
+                pos: Vec3::new(874.0, 320.0, 958.0),
+                yaw: -2.15,
+                pitch: -0.42,
+                far: 1200.0,
+                haze: 0.00005,
+            },
+            // Standing in the new wheat, same stalks and verge flowers.
+            Shot {
+                name: "micro-yard-wheat",
+                origin: IVec3::new(40, 0, 8),
+                size: IVec3::new(40, 11, 40),
+                pos: Vec3::new(220.0, 130.0, 480.0),
+                yaw: -1.35,
+                pitch: -0.12,
+                far: 2500.0,
+                haze: 0.00022,
+            },
+        ];
+
+        let crops: Vec<World> = shots
+            .iter()
+            .map(|s| crop_world(&src, s.origin, s.size))
+            .collect();
+        drop(src);
+
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        for (shot, crop) in shots.into_iter().zip(crops) {
+            let mut engine = Engine::new(&Config {
+                title: "Micro Yard".into(),
+                world_chunks: shot.size,
+                debris_cap: 64,
+            });
+            palette::setup_palette(&mut engine.palette);
+            engine.set_time_of_day(10.8);
+            engine.day_length = 0.0;
+            engine.ambient = 0.44;
+            engine.haze = shot.haze;
+            engine.haze_range = 600.0;
+            engine.clouds = 0.55;
+            engine.camera.near = 2.0;
+            engine.camera.far = shot.far;
+            engine.camera.pos = shot.pos;
+            engine.camera.yaw = shot.yaw;
+            engine.camera.pitch = shot.pitch;
+            engine.replace_world(crop);
+            let Some(img) = voxel_engine::snapshot(&mut engine, 1280, 720) else {
+                eprintln!("no GPU; skipped {}", shot.name);
+                continue;
+            };
+            assert_eq!(img.len(), 1280 * 720);
+            assert!(
+                landscape_pixels(&img) > 800,
+                "{} did not show the yard",
+                shot.name
+            );
+            voxel_engine::save_bmp(&dir.join(format!("{}.bmp", shot.name)), 1280, 720, &img)
+                .unwrap();
+        }
+    }
+
+    fn crop_world(
+        src: &voxel_engine::World,
+        origin: voxel_engine::IVec3,
+        size: voxel_engine::IVec3,
+    ) -> voxel_engine::World {
+        let mut dst = voxel_engine::World::new(size);
+        for cy in 0..size.y {
+            for cz in 0..size.z {
+                for cx in 0..size.x {
+                    let sc = origin + voxel_engine::IVec3::new(cx, cy, cz);
+                    if src.chunk_is_empty(sc) {
+                        continue;
+                    }
+                    let base = sc * voxel_engine::CHUNK;
+                    let dst_base = voxel_engine::IVec3::new(cx, cy, cz) * voxel_engine::CHUNK;
+                    for ly in 0..voxel_engine::CHUNK {
+                        for lz in 0..voxel_engine::CHUNK {
+                            for lx in 0..voxel_engine::CHUNK {
+                                let p = base + voxel_engine::IVec3::new(lx, ly, lz);
+                                let v = src.get(p);
+                                if v != voxel_engine::EMPTY {
+                                    dst.set(dst_base + voxel_engine::IVec3::new(lx, ly, lz), v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        dst
+    }
+
+    /// Green, gold or sky pixels, stepped so a blank frame fails.
+    fn landscape_pixels(img: &[[u8; 4]]) -> usize {
+        img.iter()
+            .step_by(17)
+            .filter(|p| {
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                (g > r + 8 && g > 50)
+                    || (r > 150 && g > 120 && b < 140)
+                    || (b > 90 && b > r && g > 70)
+            })
+            .count()
     }
 }
