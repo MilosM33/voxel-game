@@ -11,7 +11,7 @@ use glam::{IVec3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::engine::Engine;
-use crate::mesher::{mesh_chunk, Mesh, Vertex};
+use crate::mesher::{mesh_chunk_surface, Mesh, SurfaceMesh, SurfaceVertex, Vertex};
 use crate::palette::Palette;
 use crate::sky::Lighting;
 use crate::world::{World, CHUNK};
@@ -46,7 +46,14 @@ struct Globals {
     ambient_ground: [f32; 4],
     sun_transmittance: [f32; 4],
     fog: [f32; 4],
+    /// xyz: world size in chunks, w: chunks stored in one voxel slab.
+    world_chunks: [u32; 4],
 }
+
+/// Rebuild the cached world shadow once the light has turned by about a third of a degree.
+const SHADOW_HOLD: f32 = 0.99998;
+/// `write_texture` rows must start on this stride.
+const TEXEL_ROW_ALIGN: usize = 256;
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
@@ -86,6 +93,213 @@ impl GrowBuffer {
     }
 }
 
+/// Palette indices for the whole world, so a merged face can be coloured per voxel.
+/// A 3D texture keeps a voxel and its neighbours on the same cache line; the old
+/// storage-buffer indirection re-decoded a chunk slot for every one of those reads.
+struct VoxelPool {
+    layout: wgpu::BindGroupLayout,
+    group: wgpu::BindGroup,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    palette_buf: wgpu::Buffer,
+    size: IVec3,
+    /// Chunks that currently hold texels, so emptying one zeroes it and a fresh world does not.
+    uploaded: HashSet<IVec3>,
+    staging: Vec<u8>,
+}
+
+impl VoxelPool {
+    fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxels"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let palette_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("palette"),
+            size: (256 * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (texture, view) = Self::volume(device, 1, 1, 1);
+        let group = Self::bind(device, &layout, &view, &palette_buf);
+        Self {
+            layout,
+            group,
+            texture,
+            view,
+            palette_buf,
+            size: IVec3::ONE,
+            uploaded: HashSet::new(),
+            staging: Vec::with_capacity(TEXEL_ROW_ALIGN * (CHUNK as usize) * (CHUNK as usize)),
+        }
+    }
+
+    fn volume(device: &wgpu::Device, width: u32, height: u32, depth: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxels"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: depth },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        (texture, view)
+    }
+
+    fn bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        view: &wgpu::TextureView,
+        palette: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("voxels"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: palette.as_entire_binding() },
+            ],
+        })
+    }
+
+    fn reset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: IVec3) {
+        let limit = device.limits().max_texture_dimension_3d;
+        let width = (size.x.max(1) * CHUNK) as u32;
+        let height = (size.z.max(1) * CHUNK) as u32;
+        let depth = (size.y.max(1) * CHUNK) as u32;
+        assert!(
+            width <= limit && height <= limit && depth <= limit,
+            "world {width}x{depth}x{height} exceeds the 3D texture limit {limit}"
+        );
+        let (texture, view) = Self::volume(device, width, height, depth);
+        if device.features().contains(wgpu::Features::CLEAR_TEXTURE) {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.clear_texture(&texture, &Default::default());
+            queue.submit([encoder.finish()]);
+        } else {
+            let row_pitch = (width as usize).next_multiple_of(TEXEL_ROW_ALIGN);
+            let zeros = vec![0u8; row_pitch * height as usize * depth as usize];
+            queue.write_texture(
+                texture.as_image_copy(),
+                &zeros,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_pitch as u32),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: depth },
+            );
+        }
+        self.texture = texture;
+        self.view = view;
+        self.group = Self::bind(device, &self.layout, &self.view, &self.palette_buf);
+        self.size = size;
+        self.uploaded.clear();
+    }
+
+    fn free_chunk(&mut self, queue: &wgpu::Queue, chunk: IVec3) {
+        if self.uploaded.remove(&chunk) {
+            self.staging.clear();
+            self.staging.resize(TEXEL_ROW_ALIGN * (CHUNK as usize) * (CHUNK as usize), 0);
+            self.write_chunk(queue, chunk, &self.staging);
+        }
+    }
+
+    /// Copies one chunk into the volume. The chunk's bytes are already x, then z, then y.
+    fn upload(&mut self, queue: &wgpu::Queue, chunk: IVec3, voxels: &[u8]) {
+        let n = CHUNK as usize;
+        self.staging.clear();
+        self.staging.resize(TEXEL_ROW_ALIGN * n * n, 0);
+        for y in 0..n {
+            for z in 0..n {
+                let src = n * (z + n * y);
+                let dst = (y * n + z) * TEXEL_ROW_ALIGN;
+                self.staging[dst..dst + n].copy_from_slice(&voxels[src..src + n]);
+            }
+        }
+        self.write_chunk(queue, chunk, &self.staging);
+        self.uploaded.insert(chunk);
+    }
+
+    fn write_chunk(&self, queue: &wgpu::Queue, chunk: IVec3, data: &[u8]) {
+        let mut copy = self.texture.as_image_copy();
+        copy.origin = wgpu::Origin3d {
+            x: (chunk.x * CHUNK) as u32,
+            y: (chunk.z * CHUNK) as u32,
+            z: (chunk.y * CHUNK) as u32,
+        };
+        queue.write_texture(
+            copy,
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(TEXEL_ROW_ALIGN as u32),
+                rows_per_image: Some(CHUNK as u32),
+            },
+            wgpu::Extent3d { width: CHUNK as u32, height: CHUNK as u32, depth_or_array_layers: CHUNK as u32 },
+        );
+    }
+}
+
+/// Voxel corners sit on integer coordinates, so 16 bits keeps them exactly and halves
+/// the vertex data the GPU has to read.
+fn pack_surface(vertices: &[SurfaceVertex]) -> Vec<[u16; 4]> {
+    vertices
+        .iter()
+        .map(|v| [v.pos[0] as u16, v.pos[1] as u16, v.pos[2] as u16, v.normal as u16])
+        .collect()
+}
+
+fn palette_rgba(palette: &Palette) -> [[f32; 4]; 256] {
+    let mut colors = [[0.0; 4]; 256];
+    for (i, color) in colors.iter_mut().enumerate() {
+        let rgb = palette.color(i as u8);
+        *color = [rgb[0], rgb[1], rgb[2], 1.0];
+    }
+    colors
+}
+
+/// Asks the adapter for buffers large enough for the meshes, and for a fast
+/// texture clear when the voxel volume is recreated.
+pub(crate) fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let supported = adapter.limits();
+    let base = wgpu::Limits::default();
+    let mut required = base.clone();
+    required.max_buffer_size = supported.max_buffer_size.min(1024 << 20).max(base.max_buffer_size);
+    required.max_storage_buffer_binding_size =
+        supported.max_storage_buffer_binding_size.min(1024 << 20).max(base.max_storage_buffer_binding_size);
+    let mut required_features = wgpu::Features::empty();
+    if adapter.features().contains(wgpu::Features::CLEAR_TEXTURE) {
+        required_features |= wgpu::Features::CLEAR_TEXTURE;
+    }
+    wgpu::DeviceDescriptor { required_features, required_limits: required, ..Default::default() }
+}
+
 /// The textures the scene is drawn into before the haze pass; remade when the size changes.
 struct Targets {
     color: wgpu::TextureView,
@@ -100,28 +314,37 @@ pub(crate) struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     shadow_pipeline: wgpu::RenderPipeline,
+    world_shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     scene_pipeline: wgpu::RenderPipeline,
+    world_pipeline: wgpu::RenderPipeline,
     haze_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
+    shadow_tex: wgpu::Texture,
     shadow_view: wgpu::TextureView,
-    shadow_sampler: wgpu::Sampler,
+    world_shadow_tex: wgpu::Texture,
+    world_shadow_view: wgpu::TextureView,
+    /// Nearest compare for the light-shaft march: one tap per step instead of a 2x2 filter.
+    haze_shadow_sampler: wgpu::Sampler,
     sky_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
     /// Last (sun, moon) directions baked into `sky_view`, so we only redraw when they move.
     last_sky_dirs: Option<(Vec3, Vec3)>,
-    /// True when the shadow map must be re-rendered (chunk/model/light changed).
+    /// True when the world shadow must be re-rendered (chunk geometry changed).
     shadow_dirty: bool,
-    last_shadow_dir: Option<Vec3>,
+    /// Light direction and matrix the world shadow map was built with.
+    baked_dir: Option<Vec3>,
+    baked_light: Option<(Mat4, f32)>,
     last_shadow_models: Vec<(u32, u64, [f32; 16])>,
     /// The shadow map and sky LUT as the scene pass reads them.
     scene_group: wgpu::BindGroup,
     haze_layout: wgpu::BindGroupLayout,
     targets: Option<Targets>,
-    /// Cached CPU greedy meshes per non-empty 32^3 chunk (world-space vertex positions).
-    chunk_meshes: HashMap<IVec3, Mesh>,
+    /// Cached occupancy meshes per non-empty 32^3 chunk (world-space vertex positions).
+    chunk_meshes: HashMap<IVec3, SurfaceMesh>,
+    voxels: VoxelPool,
     /// Merged GPU vertex/index buffers per 4x4x4 chunk cluster (~50x fewer draw calls).
     clusters: HashMap<IVec3, GpuMesh>,
     /// Clusters whose GPU buffers need re-concatenation before the next draw.
@@ -183,12 +406,30 @@ impl Renderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
         });
 
-        // The shadow map and the sky atmosphere LUT.
-        let shadow_view = Self::depth_texture(&device, SHADOW_SIZE, SHADOW_SIZE);
+        // The shadow map the scene samples, and the terrain-only copy it is rebuilt from.
+        let (shadow_tex, shadow_view) = Self::depth_target(
+            &device,
+            SHADOW_SIZE,
+            SHADOW_SIZE,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let (world_shadow_tex, world_shadow_view) = Self::depth_target(
+            &device,
+            SHADOW_SIZE,
+            SHADOW_SIZE,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let haze_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("haze shadow"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
@@ -243,6 +484,13 @@ impl Renderer {
             ],
         });
 
+        let voxels = VoxelPool::new(&device);
+        let surface_attributes = wgpu::vertex_attr_array![0 => Uint16x4];
+        let surface_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[u16; 4]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &surface_attributes,
+        })];
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
         let instance_attributes =
             wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
@@ -280,6 +528,22 @@ impl Renderer {
                 entry_point: Some("vs_shadow"),
                 compilation_options: Default::default(),
                 buffers: &vertex_buffers,
+            },
+            primitive: solid,
+            depth_stencil: depth_stencil.clone(),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        let world_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow_world"),
+                compilation_options: Default::default(),
+                buffers: &surface_buffers,
             },
             primitive: solid,
             depth_stencil: depth_stencil.clone(),
@@ -331,11 +595,37 @@ impl Renderer {
                 buffers: &vertex_buffers,
             },
             primitive: solid,
-            depth_stencil,
+            depth_stencil: depth_stencil.clone(),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(SCENE_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let world_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&scene_layout), Some(&voxels.layout)],
+            immediate_size: 0,
+        });
+        let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world"),
+            layout: Some(&world_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_world"),
+                compilation_options: Default::default(),
+                buffers: &surface_buffers,
+            },
+            primitive: solid,
+            depth_stencil: depth_stencil.clone(),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_world"),
                 compilation_options: Default::default(),
                 targets: &[Some(SCENE_FORMAT.into())],
             }),
@@ -406,24 +696,31 @@ impl Renderer {
             device,
             queue,
             shadow_pipeline,
+            world_shadow_pipeline,
             sky_pipeline,
             scene_pipeline,
+            world_pipeline,
             haze_pipeline,
             overlay_pipeline,
             globals,
             globals_group,
+            shadow_tex,
             shadow_view,
-            shadow_sampler,
+            world_shadow_tex,
+            world_shadow_view,
+            haze_shadow_sampler,
             sky_view,
             sky_sampler,
             last_sky_dirs: None,
             shadow_dirty: true,
-            last_shadow_dir: None,
+            baked_dir: None,
+            baked_light: None,
             last_shadow_models: Vec::new(),
             scene_group,
             haze_layout,
             targets: None,
             chunk_meshes: HashMap::new(),
+            voxels,
             clusters: HashMap::new(),
             dirty_clusters: HashSet::new(),
             chunk_rendered_voxels: 0,
@@ -442,7 +739,34 @@ impl Renderer {
 
     /// A depth texture that can be drawn to and then read by a later pass.
     fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
-        Self::texture(device, width, height, DEPTH_FORMAT)
+        Self::depth_target(
+            device,
+            width,
+            height,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .1
+    }
+
+    fn depth_target(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        usage: wgpu::TextureUsages,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        (texture, view)
     }
 
     fn texture(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::TextureView {
@@ -479,7 +803,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 0, resource: view(&self.shadow_view) },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.haze_shadow_sampler),
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: view(&self.sky_view) },
                 wgpu::BindGroupEntry {
@@ -514,6 +838,9 @@ impl Renderer {
         self.dirty_clusters.clear();
         self.chunk_rendered_voxels = 0;
         self.shadow_dirty = true;
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        self.voxels.reset(&device, &queue, world.size_chunks());
         let size = world.size_chunks();
         for y in 0..size.y {
             for z in 0..size.z {
@@ -525,9 +852,20 @@ impl Renderer {
         self.flush_clusters();
     }
 
-    fn remesh_chunk(&mut self, world: &World, palette: &Palette, chunk: IVec3) {
-        let mut mesh = mesh_chunk(world, chunk, palette);
+    fn remesh_chunk(&mut self, world: &World, _palette: &Palette, chunk: IVec3) {
         let cc = chunk >> CLUSTER_SHIFT;
+        let Some(voxels) = world.chunk_voxels(chunk) else {
+            self.voxels.free_chunk(&self.queue, chunk);
+            if let Some(old) = self.chunk_meshes.remove(&chunk) {
+                self.chunk_rendered_voxels -= old.rendered_voxels;
+                self.dirty_clusters.insert(cc);
+                self.shadow_dirty = true;
+            }
+            return;
+        };
+        let queue = self.queue.clone();
+        self.voxels.upload(&queue, chunk, voxels.as_slice());
+        let mut mesh = mesh_chunk_surface(world, chunk);
         if mesh.indices.is_empty() {
             if let Some(old) = self.chunk_meshes.remove(&chunk) {
                 self.chunk_rendered_voxels -= old.rendered_voxels;
@@ -555,7 +893,7 @@ impl Renderer {
             return;
         }
         let dirty: Vec<IVec3> = self.dirty_clusters.drain().collect();
-        let mut combined = Mesh::default();
+        let mut combined = SurfaceMesh::default();
         for cc in dirty {
             combined.vertices.clear();
             combined.indices.clear();
@@ -576,13 +914,18 @@ impl Renderer {
             if combined.indices.is_empty() {
                 self.clusters.remove(&cc);
             } else {
-                let gpu = self.upload(&combined);
+                let packed = pack_surface(&combined.vertices);
+                let gpu = self.upload_bytes(bytemuck::cast_slice(&packed), &combined.indices);
                 self.clusters.insert(cc, gpu);
             }
         }
     }
 
     fn upload(&self, mesh: &Mesh) -> GpuMesh {
+        self.upload_bytes(bytemuck::cast_slice(&mesh.vertices), &mesh.indices)
+    }
+
+    fn upload_bytes(&self, vertices: &[u8], indices: &[u32]) -> GpuMesh {
         let make = |contents: &[u8], usage| {
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("mesh"),
@@ -591,9 +934,9 @@ impl Renderer {
             })
         };
         GpuMesh {
-            vertices: make(bytemuck::cast_slice(&mesh.vertices), wgpu::BufferUsages::VERTEX),
-            indices: make(bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
-            index_count: mesh.indices.len() as u32,
+            vertices: make(vertices, wgpu::BufferUsages::VERTEX),
+            indices: make(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
+            index_count: indices.len() as u32,
         }
     }
 
@@ -622,7 +965,11 @@ impl Renderer {
         let sun = engine.sun_dir.try_normalize().unwrap_or(Vec3::Y);
         let moon = engine.moon_dir.try_normalize().unwrap_or(-sun);
         let lighting = Lighting::compute(sun, moon, engine.exposure);
-        let (light_view_proj, light_depth) = Self::light_matrix(&engine.world, lighting.shadow_dir);
+        let live_light = Self::light_matrix(&engine.world, lighting.shadow_dir);
+        let rebuild_world = self.shadow_dirty
+            || self.baked_dir.map(|d| d.dot(lighting.shadow_dir) < SHADOW_HOLD).unwrap_or(true);
+        let (light_view_proj, light_depth) = if rebuild_world { live_light } else { self.baked_light.unwrap_or(live_light) };
+        let chunks = engine.world.size_chunks();
         let view_proj = cam.view_proj(aspect);
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -642,8 +989,10 @@ impl Renderer {
                 SHADOW_BIAS / light_depth,
                 1.0 / SHADOW_SIZE as f32,
             ],
+            world_chunks: [chunks.x as u32, chunks.y as u32, chunks.z as u32, 0],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        self.queue.write_buffer(&self.voxels.palette_buf, 0, bytemuck::cast_slice(&palette_rgba(&engine.palette)));
 
         // Models: refresh GPU meshes whose cubes changed, forget models that are gone,
         // and line up one matrix per model after the identity in slot 0.
@@ -721,17 +1070,15 @@ impl Renderer {
             .collect();
         visible_clusters.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-        // Check whether the shadow map needs re-rendering this frame.
+        // Terrain shadows are cached. Models are stamped on a copy when they move,
+        // so the sun's slow drift and a parked tractor do not redraw the world.
         let shadow_models: Vec<(u32, u64, [f32; 16])> = drawn_models
             .iter()
             .enumerate()
             .map(|(slot, id)| (*id, self.models[id].0, matrices[slot + 1]))
             .collect();
-        let light_moved = self.last_shadow_dir.map_or(true, |d| (d - lighting.shadow_dir).length_squared() > 2e-6);
         let models_moved = shadow_models != self.last_shadow_models;
-        let redraw_shadow = self.shadow_dirty || light_moved || models_moved;
 
-        // Terrain and models: shadow draws all clusters (~60-90 draws); scene draws visible clusters front-to-back (~25-45 draws).
         let draw_models = |pass: &mut wgpu::RenderPass| {
             for (slot, id) in drawn_models.iter().enumerate() {
                 let (_, mesh) = &self.models[id];
@@ -743,24 +1090,47 @@ impl Renderer {
         };
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        if redraw_shadow {
+        if rebuild_world {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow"),
+                label: Some("world shadow"),
                 color_attachments: &[],
-                depth_stencil_attachment: depth_attachment(&self.shadow_view),
+                depth_stencil_attachment: depth_attachment(&self.world_shadow_view),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_pipeline(&self.world_shadow_pipeline);
             pass.set_bind_group(0, &self.globals_group, &[]);
-            pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
             for mesh in self.clusters.values() {
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
-            draw_models(&mut pass);
+            drop(pass);
             self.shadow_dirty = false;
-            self.last_shadow_dir = Some(lighting.shadow_dir);
+            self.baked_dir = Some(lighting.shadow_dir);
+            self.baked_light = Some(live_light);
+        }
+        if rebuild_world || models_moved {
+            encoder.copy_texture_to_texture(
+                self.world_shadow_tex.as_image_copy(),
+                self.shadow_tex.as_image_copy(),
+                wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+            );
+            if !drawn_models.is_empty() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("model shadow"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
+                draw_models(&mut pass);
+            }
             self.last_shadow_models = shadow_models;
         }
         if self.last_sky_dirs != Some((sun, moon)) {
@@ -782,15 +1152,21 @@ impl Renderer {
                 depth_stencil_attachment: depth_attachment(&targets.depth),
                 ..Default::default()
             });
+            if !visible_clusters.is_empty() {
+                pass.set_pipeline(&self.world_pipeline);
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                pass.set_bind_group(1, &self.scene_group, &[]);
+                pass.set_bind_group(2, &self.voxels.group, &[]);
+                for &(_, mesh) in &visible_clusters {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
             pass.set_pipeline(&self.scene_pipeline);
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_bind_group(1, &self.scene_group, &[]);
             pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
-            for &(_, mesh) in &visible_clusters {
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-            }
             draw_models(&mut pass);
             if !debris.indices.is_empty() {
                 pass.set_vertex_buffer(0, self.dynamic_vertices.buffer.slice(..));
@@ -840,7 +1216,7 @@ pub fn snapshot(engine: &Engine, width: u32, height: u32) -> Option<Vec<[u8; 4]>
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).ok()?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(device, queue, format);
     renderer.remesh_all(&engine.world, &engine.palette);
@@ -1369,7 +1745,7 @@ mod snapshot_tests {
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).unwrap();
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
         let mut renderer = Renderer::new(device, queue, format);
         renderer.remesh_all(&engine.world, &engine.palette);

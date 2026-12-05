@@ -219,6 +219,7 @@ pub struct Engine {
     next_version: u64,
     pub(crate) full_remesh: bool,
     pub(crate) pending_title: Option<String>,
+    shown_title: String,
     pub(crate) quit: bool,
 }
 
@@ -253,6 +254,7 @@ impl Engine {
             next_version: 0,
             full_remesh: false,
             pending_title: None,
+            shown_title: String::new(),
             quit: false,
         }
     }
@@ -563,7 +565,12 @@ impl Engine {
     }
 
     pub fn set_title(&mut self, title: &str) {
-        self.pending_title = Some(title.to_owned());
+        if self.shown_title == title {
+            return;
+        }
+        self.shown_title.clear();
+        self.shown_title.push_str(title);
+        self.pending_title = Some(self.shown_title.clone());
     }
 
     /// Closes the window after this update.

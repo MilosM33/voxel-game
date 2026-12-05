@@ -46,7 +46,17 @@ struct Globals {
     sun_transmittance: vec4<f32>,
     // x: distance-fog start, y: distance-fog end, z: shadow depth bias, w: shadow texel uv
     fog: vec4<f32>,
+    // xyz: world size in chunks. w is unused.
+    world_chunks: vec4<u32>,
 };
+
+// The world volume, so a merged face can be painted per cube. Stored as (x, z, y):
+// a chunk's memory order is x, then z, then y, and this matches that without a transpose.
+@group(2) @binding(0) var voxel_vol: texture_3d<u32>;
+struct Palette {
+    colors: array<vec4<f32>, 256>,
+};
+@group(2) @binding(1) var<uniform> palette: Palette;
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
@@ -122,6 +132,69 @@ fn sky_uv(dir: vec3<f32>) -> vec2<f32> {
 
 fn sample_sky(dir: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(sky_lut, sky_sampler, sky_uv(dir), 0.0).rgb;
+}
+
+// ---- world voxel lookup (merged terrain faces) ----
+
+fn load_voxel(p: vec3<i32>) -> u32 {
+    if (any(p < vec3<i32>(0))) {
+        return 0u;
+    }
+    let edge = globals.world_chunks.xyz * 32u;
+    if (any(vec3<u32>(p) >= edge)) {
+        return 0u;
+    }
+    return textureLoad(voxel_vol, vec3<i32>(p.x, p.z, p.y), 0).r;
+}
+
+struct FaceAxes {
+    u: vec3<i32>,
+    v: vec3<i32>,
+}
+
+fn face_axes(normal: vec3<f32>) -> FaceAxes {
+    // Must match mesher::FACES: (u, v) with u × v = normal.
+    if (normal.x > 0.5) { return FaceAxes(vec3<i32>(0, 1, 0), vec3<i32>(0, 0, 1)); }
+    if (normal.x < -0.5) { return FaceAxes(vec3<i32>(0, 0, 1), vec3<i32>(0, 1, 0)); }
+    if (normal.y > 0.5) { return FaceAxes(vec3<i32>(0, 0, 1), vec3<i32>(1, 0, 0)); }
+    if (normal.y < -0.5) { return FaceAxes(vec3<i32>(1, 0, 0), vec3<i32>(0, 0, 1)); }
+    if (normal.z > 0.5) { return FaceAxes(vec3<i32>(1, 0, 0), vec3<i32>(0, 1, 0)); }
+    return FaceAxes(vec3<i32>(0, 1, 0), vec3<i32>(1, 0, 0));
+}
+
+const AO_BRIGHTNESS: array<f32, 4> = array<f32, 4>(1.0, 0.8, 0.65, 0.5);
+
+fn ao_level(side_u: bool, side_v: bool, diagonal: bool) -> u32 {
+    if (side_u && side_v) {
+        return 3u;
+    }
+    var level = 0u;
+    if (side_u) { level += 1u; }
+    if (side_v) { level += 1u; }
+    if (diagonal) { level += 1u; }
+    return level;
+}
+
+// Same corner darkening the mesher used to bake, evaluated per voxel on a merged face.
+// The eight samples are the ring around the open cell in front of the face; the four
+// corners share them, so each voxel face costs eight volume reads rather than twelve.
+fn ao_brightness(ip: vec3<i32>, normal: vec3<f32>, world: vec3<f32>) -> f32 {
+    let axes = face_axes(normal);
+    let frac = world - vec3<f32>(ip);
+    let fu = clamp(dot(frac, vec3<f32>(axes.u)), 0.0, 1.0);
+    let fv = clamp(dot(frac, vec3<f32>(axes.v)), 0.0, 1.0);
+    let o = ip + vec3<i32>(normal);
+    let u = axes.u;
+    let v = axes.v;
+    let n_u = load_voxel(o - u) != 0u;
+    let p_u = load_voxel(o + u) != 0u;
+    let n_v = load_voxel(o - v) != 0u;
+    let p_v = load_voxel(o + v) != 0u;
+    let b00 = AO_BRIGHTNESS[ao_level(n_u, n_v, load_voxel(o - u - v) != 0u)];
+    let b10 = AO_BRIGHTNESS[ao_level(p_u, n_v, load_voxel(o + u - v) != 0u)];
+    let b01 = AO_BRIGHTNESS[ao_level(n_u, p_v, load_voxel(o - u + v) != 0u)];
+    let b11 = AO_BRIGHTNESS[ao_level(p_u, p_v, load_voxel(o + u + v) != 0u)];
+    return mix(mix(b00, b10, fu), mix(b01, b11, fv), fv);
 }
 
 // ---- atmosphere scattering (sky LUT pass) ----
@@ -276,6 +349,51 @@ fn fs_sky(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
 // ---- pass 3: scene pass (linear HDR) ----
 
+const FACE_NORMAL: array<vec3<f32>, 6> = array<vec3<f32>, 6>(
+    vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(-1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 1.0, 0.0),
+    vec3<f32>(0.0, -1.0, 0.0),
+    vec3<f32>(0.0, 0.0, 1.0),
+    vec3<f32>(0.0, 0.0, -1.0),
+);
+
+fn shade(albedo: vec3<f32>, normal: vec3<f32>, world_pos: vec3<f32>) -> vec4<f32> {
+    let light_dir = globals.light_dir.xyz;
+    let facing = max(dot(normal, light_dir), 0.0);
+
+    // Four bilinear taps (hardware 2x2 each) soften the shadow across the same
+    // neighbourhood as a dense 3x3 grid, at less than half the lookups.
+    var lit = 0.0;
+    if (facing > 0.0 && dot(globals.light_color.rgb, globals.light_color.rgb) > 1e-8) {
+        let lifted = world_pos + normal * 0.35;
+        let texel = globals.fog.w;
+        lit += sunlight(lifted, vec2<f32>(-1.0, -1.0) * texel);
+        lit += sunlight(lifted, vec2<f32>(1.0, -1.0) * texel);
+        lit += sunlight(lifted, vec2<f32>(-1.0, 1.0) * texel);
+        lit += sunlight(lifted, vec2<f32>(1.0, 1.0) * texel);
+        lit *= 0.25;
+    }
+
+    // Hemisphere sky fill: upward faces catch sky colour, downward faces catch ground bounce.
+    let hemi = mix(globals.ambient_ground.rgb, globals.ambient_sky.rgb, normal.y * 0.5 + 0.5);
+    let ambient_light = hemi * globals.ambient_sky.w;
+    let direct_light = globals.light_color.rgb * facing * lit;
+    var color = albedo * (ambient_light + direct_light);
+
+    // Distance fog blends into the simulated sky colour in the view direction.
+    let to_surf = world_pos - globals.camera_pos.xyz;
+    let dist = length(to_surf);
+    let fog = smoothstep(globals.fog.x, globals.fog.y, dist);
+    if (fog > 0.0) {
+        let view_dir = to_surf / max(dist, 1e-4);
+        let fog_sky = sample_sky(view_dir);
+        color = mix(color, fog_sky, fog);
+    }
+
+    return vec4<f32>(color, 1.0);
+}
+
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
@@ -294,40 +412,40 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let albedo = srgb_to_linear(in.color);
+    return shade(srgb_to_linear(in.color), normalize(in.normal), in.world_pos);
+}
+
+// xyz: voxel-edge position (exact integers, so 16-bit is lossless), w: face index.
+struct SurfaceIn {
+    @location(0) packed: vec4<u32>,
+};
+
+@vertex
+fn vs_world(in: SurfaceIn) -> VertexOut {
+    var out: VertexOut;
+    let pos = vec3<f32>(in.packed.xyz);
+    let normal = FACE_NORMAL[in.packed.w];
+    out.clip = globals.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
+    out.normal = normal;
+    out.color = vec3<f32>(1.0);
+    return out;
+}
+
+@vertex
+fn vs_shadow_world(in: SurfaceIn) -> @builtin(position) vec4<f32> {
+    return globals.light_view_proj * vec4<f32>(vec3<f32>(in.packed.xyz), 1.0);
+}
+
+@fragment
+fn fs_world(in: VertexOut) -> @location(0) vec4<f32> {
     let normal = normalize(in.normal);
-    let light_dir = globals.light_dir.xyz;
-    let facing = max(dot(normal, light_dir), 0.0);
-
-    var lit = 0.0;
-    if (facing > 0.0 && dot(globals.light_color.rgb, globals.light_color.rgb) > 1e-8) {
-        let lifted = in.world_pos + normal * 0.35;
-        let texel = globals.fog.w;
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                lit += sunlight(lifted, vec2<f32>(f32(x), f32(y)) * texel);
-            }
-        }
-        lit = lit / 9.0;
-    }
-
-    // Hemisphere sky fill: upward faces catch sky colour, downward faces catch ground bounce.
-    let hemi = mix(globals.ambient_ground.rgb, globals.ambient_sky.rgb, normal.y * 0.5 + 0.5);
-    let ambient_light = hemi * globals.ambient_sky.w;
-    let direct_light = globals.light_color.rgb * facing * lit;
-    var color = albedo * (ambient_light + direct_light);
-
-    // Distance fog blends into the simulated sky colour in the view direction.
-    let to_surf = in.world_pos - globals.camera_pos.xyz;
-    let dist = length(to_surf);
-    let fog = smoothstep(globals.fog.x, globals.fog.y, dist);
-    if (fog > 0.0) {
-        let view_dir = to_surf / max(dist, 1e-4);
-        let fog_sky = sample_sky(view_dir);
-        color = mix(color, fog_sky, fog);
-    }
-
-    return vec4<f32>(color, 1.0);
+    // Half a voxel into the solid, so the sample stays on this cube at the face boundary.
+    let ip = vec3<i32>(floor(in.world_pos - normal * 0.5));
+    let voxel = load_voxel(ip);
+    let rgb = palette.colors[voxel].rgb;
+    let ao = ao_brightness(ip, normal, in.world_pos);
+    return shade(srgb_to_linear(rgb * ao), normal, in.world_pos);
 }
 
 // ---- procedural sky details (stars, clouds, sun & moon discs) ----
@@ -456,7 +574,7 @@ fn render_sky_pixel(dir: vec3<f32>) -> vec3<f32> {
 
 // ---- pass 4: final pass (sky + HDR volumetric beams + tone map + dither) ----
 
-const HAZE_STEPS: i32 = 16;
+const HAZE_STEPS: i32 = 8;
 
 @fragment
 fn fs_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {

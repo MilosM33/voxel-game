@@ -53,6 +53,12 @@ impl World {
         self.chunk_index(c).map_or(true, |ci| self.chunks[ci].is_none())
     }
 
+    /// The raw voxels of a chunk, or `None` when the chunk is empty or out of range.
+    pub fn chunk_voxels(&self, c: IVec3) -> Option<&[Voxel; CHUNK_VOLUME]> {
+        let ci = self.chunk_index(c)?;
+        self.chunks[ci].as_deref()
+    }
+
     /// Number of allocated (non-empty) 32x32x32 chunks.
     pub fn allocated_chunks(&self) -> usize {
         self.chunks.iter().filter(|c| c.is_some()).count()
