@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::engine::Engine;
@@ -71,6 +71,10 @@ pub(crate) struct Renderer {
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     chunks: HashMap<IVec3, GpuMesh>,
+    /// GPU copies of model meshes, with the model version they were built from.
+    models: HashMap<u32, (u64, GpuMesh)>,
+    /// One matrix per drawn object this frame; slot 0 is "no movement".
+    instances: GrowBuffer,
     dynamic_vertices: GrowBuffer,
     dynamic_indices: GrowBuffer,
     linear_target: bool,
@@ -113,6 +117,8 @@ impl Renderer {
             immediate_size: 0,
         });
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
+        let instance_attributes =
+            wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("voxel"),
             layout: Some(&layout),
@@ -124,6 +130,10 @@ impl Renderer {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &attributes,
+                }), Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<[f32; 16]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &instance_attributes,
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -148,6 +158,8 @@ impl Renderer {
             cache: None,
         });
         Self {
+            models: HashMap::new(),
+            instances: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             dynamic_vertices: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             dynamic_indices: GrowBuffer::new(&device, wgpu::BufferUsages::INDEX),
             device,
@@ -253,6 +265,24 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
+        // Models: refresh GPU meshes whose cubes changed, forget models that are gone,
+        // and line up one matrix per model after the identity in slot 0.
+        let mut matrices: Vec<[f32; 16]> = vec![Mat4::IDENTITY.to_cols_array()];
+        let mut drawn_models: Vec<u32> = Vec::new();
+        for model in engine.models_for_draw() {
+            if model.mesh.indices.is_empty() {
+                continue;
+            }
+            if self.models.get(&model.id).map(|(version, _)| *version) != Some(model.version) {
+                let gpu = self.upload(model.mesh);
+                self.models.insert(model.id, (model.version, gpu));
+            }
+            matrices.push(model.matrix.to_cols_array());
+            drawn_models.push(model.id);
+        }
+        self.models.retain(|id, _| engine.has_model(*id));
+        self.instances.write(&self.device, &self.queue, bytemuck::cast_slice(&matrices));
+
         let dynamic = engine.dynamic_mesh();
         self.dynamic_vertices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.vertices));
         self.dynamic_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.indices));
@@ -284,10 +314,18 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
             for mesh in self.chunks.values() {
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+            for (slot, id) in drawn_models.iter().enumerate() {
+                let (_, mesh) = &self.models[id];
+                let instance = slot as u32 + 1;
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, instance..instance + 1);
             }
             if !dynamic.indices.is_empty() {
                 pass.set_vertex_buffer(0, self.dynamic_vertices.buffer.slice(..));
@@ -456,6 +494,31 @@ mod tests {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn a_model_is_drawn_where_its_transform_puts_it() {
+        use crate::model::{Transform, VoxelGrid};
+        let mut engine = Engine::new(&Default::default());
+        engine.crosshair = false;
+        engine.palette.set(1, [220, 40, 40], 1);
+        let mut grid = VoxelGrid::new(IVec3::splat(4));
+        for i in 0..64 {
+            grid.set(IVec3::new(i % 4, (i / 4) % 4, i / 16), 1);
+        }
+        let id = engine.add_model(&grid);
+        // Straight ahead of the camera, turned and shrunk.
+        engine.set_model_transform(id, Transform { pos: Vec3::new(0.0, -1.0, -10.0), yaw: 0.6, scale: 0.5 });
+        let is_red = |p: &[u8; 4]| p[0] > 100 && p[0] / 2 > p[1] && p[0] / 2 > p[2];
+        let Some(pixels) = snapshot(&engine, 128, 128) else { return };
+        assert!(is_red(&pixels[64 * 128 + 64]), "centre pixel {:?}", pixels[64 * 128 + 64]);
+        assert!(!is_red(&pixels[10 * 128 + 10]));
+        // Moving it away to the side empties the centre; hiding it empties the picture.
+        engine.set_model_transform(id, Transform { pos: Vec3::new(4.0, -1.0, -10.0), yaw: 0.6, scale: 0.5 });
+        let pixels = snapshot(&engine, 128, 128).unwrap();
+        assert!(!is_red(&pixels[64 * 128 + 64]) && pixels.iter().any(is_red));
+        engine.set_model_visible(id, false);
+        assert!(!snapshot(&engine, 128, 128).unwrap().iter().any(is_red));
+    }
 
     #[test]
     fn odd_sizes_come_back_with_one_pixel_per_pixel() {

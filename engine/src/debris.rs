@@ -70,12 +70,19 @@ impl Debris {
     /// Feed it what `World::carve_sphere` and friends return.
     pub fn burst(&mut self, removed: &[(IVec3, Voxel)], origin: Vec3, speed: f32, palette: &Palette) {
         let removed = &removed[removed.len().saturating_sub(self.cap)..];
+        let at: Vec<(Vec3, Voxel)> = removed.iter().map(|&(p, v)| (p.as_vec3() + 0.5, v)).collect();
+        self.burst_at(&at, origin, speed, palette);
+    }
+
+    /// The same for pieces given by world position, as `Engine::carve_model_sphere` returns.
+    pub fn burst_at(&mut self, removed: &[(Vec3, Voxel)], origin: Vec3, speed: f32, palette: &Palette) {
+        let removed = &removed[removed.len().saturating_sub(self.cap)..];
         self.make_room(removed.len());
-        for &(p, voxel) in removed {
-            let centre = p.as_vec3() + 0.5;
+        for &(centre, voxel) in removed {
+            let key = (centre * 4.0).floor().as_ivec3();
             let away = (centre - origin).try_normalize().unwrap_or(Vec3::Y);
-            let jitter = Vec3::new(hash01(p, 1), hash01(p, 2), hash01(p, 3)) - 0.5;
-            let vel = (away + jitter * 0.6 + Vec3::Y * 0.5) * speed * (0.5 + hash01(p, 4));
+            let jitter = Vec3::new(hash01(key, 1), hash01(key, 2), hash01(key, 3)) - 0.5;
+            let vel = (away + jitter * 0.6 + Vec3::Y * 0.5) * speed * (0.5 + hash01(key, 4));
             self.particles.push(Particle { pos: centre, vel, color: palette.color(voxel), life: DEBRIS_LIFE });
         }
     }
@@ -194,6 +201,17 @@ mod tests {
         d.burst(&removed, Vec3::new(0.0, 0.5, 0.5), 8.0, &pal);
         assert_eq!(d.len(), 4);
         assert!(d.particles().iter().all(|p| p.vel.x > 0.0 && p.color == [1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn burst_at_takes_world_positions() {
+        let mut pal = Palette::new();
+        pal.set(2, [0, 255, 0], 1);
+        let mut d = Debris::new(100);
+        d.burst_at(&[(Vec3::new(3.25, 1.0, 0.0), 2), (Vec3::new(4.5, 1.0, 0.0), 2)], Vec3::new(0.0, 1.0, 0.0), 6.0, &pal);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d.particles()[0].pos, Vec3::new(3.25, 1.0, 0.0));
+        assert!(d.particles().iter().all(|p| p.vel.x > 0.0 && p.color == [0.0, 1.0, 0.0]));
     }
 
     #[test]

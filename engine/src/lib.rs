@@ -11,7 +11,7 @@ pub mod raycast;
 mod renderer;
 pub mod world;
 
-pub use glam::{IVec3, Mat4, Vec2, Vec3};
+pub use glam::{IVec3, Mat4, Quat, Vec2, Vec3};
 pub use palette::{Palette, UNBREAKABLE};
 pub use world::{Voxel, World, CHUNK, EMPTY};
 pub use mesher::{append_box, append_transformed, mesh_chunk, mesh_grid, mesh_region, Mesh, Vertex};
@@ -21,6 +21,6 @@ pub use physics::{overlaps_solid, step_body, Body};
 pub use raycast::{raycast, raycast_grid, Hit};
 pub use app::run;
 pub use camera::Camera;
-pub use engine::{ticks_for_frame, Config, Engine, Game, ModelId, TICK};
+pub use engine::{ticks_for_frame, Config, Engine, Game, ModelHit, ModelId, TICK};
 pub use input::{Input, KeyCode, MouseButton};
 pub use renderer::{save_bmp, snapshot};

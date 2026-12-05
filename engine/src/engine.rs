@@ -3,15 +3,16 @@
 
 use std::collections::HashMap;
 
-use glam::IVec3;
+use glam::{IVec3, Mat4, Vec3};
 
 use crate::camera::Camera;
 use crate::debris::Debris;
 use crate::input::Input;
-use crate::mesher::{append_box, append_transformed, mesh_grid, Mesh, Vertex};
+use crate::mesher::{append_box, mesh_grid, Mesh, Vertex};
 use crate::model::{Transform, VoxelGrid};
 use crate::palette::Palette;
-use crate::world::World;
+use crate::raycast::raycast_grid;
+use crate::world::{Voxel, World, EMPTY};
 
 /// Length of one game update in seconds (60 per second).
 pub const TICK: f32 = 1.0 / 60.0;
@@ -61,10 +62,35 @@ impl Default for Config {
 pub struct ModelId(u32);
 
 struct Model {
+    grid: VoxelGrid,
     mesh: Mesh,
-    size: IVec3,
-    transform: Transform,
+    /// Goes up every time the cubes change, so the renderer knows to rebuild its copy.
+    version: u64,
+    /// Grid coordinates to world coordinates.
+    matrix: Mat4,
     visible: bool,
+}
+
+/// What the renderer needs to draw one model.
+pub(crate) struct ModelDraw<'a> {
+    pub id: u32,
+    pub version: u64,
+    pub mesh: &'a Mesh,
+    pub matrix: Mat4,
+}
+
+/// Where a ray met a model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelHit {
+    pub id: ModelId,
+    /// The cube that was hit, in the model's own grid.
+    pub voxel: IVec3,
+    /// The face it was hit on, in the model's own grid.
+    pub normal: IVec3,
+    /// Distance along the ray, in world units.
+    pub distance: f32,
+    /// Where the ray met the cube, in the world.
+    pub point: Vec3,
 }
 
 pub struct Engine {
@@ -81,6 +107,7 @@ pub struct Engine {
     pub crosshair: bool,
     models: HashMap<u32, Model>,
     next_model: u32,
+    next_version: u64,
     pub(crate) full_remesh: bool,
     pub(crate) pending_title: Option<String>,
     pub(crate) quit: bool,
@@ -99,6 +126,7 @@ impl Engine {
             crosshair: true,
             models: HashMap::new(),
             next_model: 0,
+            next_version: 0,
             full_remesh: false,
             pending_title: None,
             quit: false,
@@ -106,24 +134,55 @@ impl Engine {
     }
 
     /// Adds a model built from `grid`, coloured with the palette as it is now.
+    /// It keeps its own copy of the cubes, which can be changed later with `edit_model`.
     pub fn add_model(&mut self, grid: &VoxelGrid) -> ModelId {
         let id = self.next_model;
         self.next_model += 1;
+        self.next_version += 1;
         self.models.insert(
             id,
             Model {
+                grid: grid.clone(),
                 mesh: mesh_grid(grid, &self.palette),
-                size: grid.size,
-                transform: Transform::default(),
+                version: self.next_version,
+                matrix: Transform::default().matrix(grid.size),
                 visible: true,
             },
         );
         ModelId(id)
     }
 
+    /// Stands the model upright at a position: see [`Transform`].
     pub fn set_model_transform(&mut self, id: ModelId, transform: Transform) {
         if let Some(m) = self.models.get_mut(&id.0) {
-            m.transform = transform;
+            m.matrix = transform.matrix(m.grid.size);
+        }
+    }
+
+    /// Places the model freely: `matrix` takes grid coordinates (one unit per cube,
+    /// origin at the grid's corner) to world coordinates. Rotation, even scale and
+    /// movement only.
+    pub fn set_model_matrix(&mut self, id: ModelId, matrix: Mat4) {
+        if let Some(m) = self.models.get_mut(&id.0) {
+            m.matrix = matrix;
+        }
+    }
+
+    pub fn model_matrix(&self, id: ModelId) -> Option<Mat4> {
+        self.models.get(&id.0).map(|m| m.matrix)
+    }
+
+    pub fn model_grid(&self, id: ModelId) -> Option<&VoxelGrid> {
+        self.models.get(&id.0).map(|m| &m.grid)
+    }
+
+    /// Changes a model's cubes and rebuilds its mesh.
+    pub fn edit_model(&mut self, id: ModelId, edit: impl FnOnce(&mut VoxelGrid)) {
+        if let Some(m) = self.models.get_mut(&id.0) {
+            edit(&mut m.grid);
+            m.mesh = mesh_grid(&m.grid, &self.palette);
+            self.next_version += 1;
+            m.version = self.next_version;
         }
     }
 
@@ -135,6 +194,100 @@ impl Engine {
 
     pub fn remove_model(&mut self, id: ModelId) {
         self.models.remove(&id.0);
+    }
+
+    /// The first visible model a ray meets, and which of its cubes.
+    pub fn raycast_models(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<ModelHit> {
+        let dir = dir.try_normalize()?;
+        let mut best: Option<ModelHit> = None;
+        for (&id, model) in self.models.iter().filter(|(_, m)| m.visible) {
+            // Work in the model's own grid, where the cubes are axis-aligned.
+            let to_grid = model.matrix.inverse();
+            let local_dir = to_grid.transform_vector3(dir);
+            let stretch = local_dir.length(); // grid units per world unit
+            if !(stretch > 0.0) || !stretch.is_finite() {
+                continue;
+            }
+            let reach = best.map_or(max_dist, |b| b.distance);
+            let hit = raycast_grid(
+                |p| model.grid.get(p) != EMPTY,
+                model.grid.size,
+                to_grid.transform_point3(origin),
+                local_dir,
+                reach * stretch,
+            );
+            if let Some(hit) = hit {
+                let distance = hit.distance / stretch;
+                best = Some(ModelHit {
+                    id: ModelId(id),
+                    voxel: hit.voxel,
+                    normal: hit.normal,
+                    distance,
+                    point: origin + dir * distance,
+                });
+            }
+        }
+        best
+    }
+
+    /// Knocks a ball-shaped hole out of a model. `centre` and `radius` are in world units.
+    /// Cubes harder than `power` survive. Returns the world position and type of every
+    /// cube removed, ready for `Debris::burst_at`.
+    pub fn carve_model_sphere(
+        &mut self,
+        id: ModelId,
+        centre: Vec3,
+        radius: f32,
+        power: u8,
+    ) -> Vec<(Vec3, Voxel)> {
+        let Some(model) = self.models.get_mut(&id.0) else {
+            return Vec::new();
+        };
+        let to_grid = model.matrix.inverse();
+        let stretch = to_grid.transform_vector3(Vec3::X).length();
+        let local = to_grid.transform_point3(centre);
+        let r = radius * stretch;
+        if !local.is_finite() || !(r > 0.0) || !r.is_finite() {
+            return Vec::new();
+        }
+        let lo = (local - r).floor().max(Vec3::ZERO).as_ivec3();
+        let hi = (local + r).ceil().min(model.grid.size.as_vec3()).as_ivec3();
+        let mut removed = Vec::new();
+        for y in lo.y..hi.y {
+            for z in lo.z..hi.z {
+                for x in lo.x..hi.x {
+                    let p = IVec3::new(x, y, z);
+                    let cube_centre = p.as_vec3() + 0.5;
+                    let voxel = model.grid.get(p);
+                    if voxel != EMPTY
+                        && cube_centre.distance_squared(local) <= r * r
+                        && self.palette.breakable(voxel, power)
+                    {
+                        model.grid.set(p, EMPTY);
+                        removed.push((model.matrix.transform_point3(cube_centre), voxel));
+                    }
+                }
+            }
+        }
+        if !removed.is_empty() {
+            model.mesh = mesh_grid(&model.grid, &self.palette);
+            self.next_version += 1;
+            model.version = self.next_version;
+        }
+        removed
+    }
+
+    pub(crate) fn has_model(&self, id: u32) -> bool {
+        self.models.contains_key(&id)
+    }
+
+    pub(crate) fn models_for_draw(&self) -> impl Iterator<Item = ModelDraw<'_>> {
+        self.models.iter().filter(|(_, m)| m.visible).map(|(&id, m)| ModelDraw {
+            id,
+            version: m.version,
+            mesh: &m.mesh,
+            matrix: m.matrix,
+        })
     }
 
     /// Swaps in a whole new world (a new level, a restart) and redraws all of it on the
@@ -159,13 +312,10 @@ impl Engine {
         self.quit = true;
     }
 
-    /// Everything that moves, as one mesh in world coordinates: models, debris, crosshair.
-    /// Rebuilt every frame; terrain is drawn separately from per-chunk meshes.
+    /// The small things that change every frame, as one mesh in world coordinates:
+    /// debris and the crosshair. Terrain and models have meshes of their own.
     pub fn dynamic_mesh(&self) -> Mesh {
         let mut mesh = Mesh::default();
-        for model in self.models.values().filter(|m| m.visible) {
-            append_transformed(&mut mesh, &model.mesh, model.transform.matrix(model.size));
-        }
         for p in self.debris.particles() {
             append_box(&mut mesh, p.pos, self.debris.size, p.color);
         }
@@ -204,7 +354,6 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
 
     fn engine() -> Engine {
         let mut e = Engine::new(&Config::default());
@@ -246,20 +395,23 @@ mod tests {
         assert!(engine().dynamic_mesh().vertices.is_empty());
     }
 
+    fn drawn(e: &Engine) -> Vec<(u64, usize, Mat4)> {
+        e.models_for_draw().map(|m| (m.version, m.mesh.vertices.len(), m.matrix)).collect()
+    }
+
     #[test]
     fn model_is_drawn_at_its_transform() {
         let mut e = engine();
         let id = e.add_model(&unit_model());
         e.set_model_transform(id, Transform { pos: Vec3::new(10.0, 5.0, 10.0), yaw: 0.0, scale: 0.5 });
-        let m = e.dynamic_mesh();
-        assert_eq!(m.vertices.len(), 24);
-        // 2x2x2 grid at scale 0.5, bottom-centre at pos: the single voxel spans x 9.5..10, y 5..5.5
-        let xs = m.vertices.iter().map(|v| v.pos[0]);
-        let ys = m.vertices.iter().map(|v| v.pos[1]);
-        assert_eq!(xs.clone().fold(f32::MAX, f32::min), 9.5);
-        assert_eq!(xs.fold(f32::MIN, f32::max), 10.0);
-        assert_eq!(ys.clone().fold(f32::MAX, f32::min), 5.0);
-        assert_eq!(ys.fold(f32::MIN, f32::max), 5.5);
+        let d = drawn(&e);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].1, 24);
+        // 2x2x2 grid at scale 0.5, bottom-centre at pos: grid corner (0,0,0) lands at (9.5, 5, 9.5)
+        assert!(d[0].2.transform_point3(Vec3::ZERO).distance(Vec3::new(9.5, 5.0, 9.5)) < 1e-5);
+        assert!(d[0].2.transform_point3(Vec3::ONE).distance(Vec3::new(10.0, 5.5, 10.0)) < 1e-5);
+        // models are no longer part of the per-frame mesh
+        assert!(e.dynamic_mesh().vertices.is_empty());
     }
 
     #[test]
@@ -268,11 +420,83 @@ mod tests {
         let a = e.add_model(&unit_model());
         let b = e.add_model(&unit_model());
         e.set_model_visible(a, false);
-        assert_eq!(e.dynamic_mesh().vertices.len(), 24);
+        assert_eq!(drawn(&e).len(), 1);
         e.remove_model(b);
-        assert!(e.dynamic_mesh().vertices.is_empty());
+        assert!(drawn(&e).is_empty());
         e.remove_model(b); // twice is harmless
         e.set_model_transform(b, Transform::default()); // stale id is ignored
+        assert!(e.model_grid(b).is_none());
+    }
+
+    #[test]
+    fn editing_a_model_rebuilds_its_mesh_and_bumps_its_version() {
+        let mut e = engine();
+        let id = e.add_model(&unit_model());
+        let before = drawn(&e)[0];
+        e.edit_model(id, |g| g.set(IVec3::new(1, 1, 1), 1));
+        let after = drawn(&e)[0];
+        assert!(after.0 > before.0);
+        assert_eq!(after.1, 48);
+        assert_eq!(e.model_grid(id).unwrap().get(IVec3::new(1, 1, 1)), 1);
+    }
+
+    /// A 4x4x4 solid block, each cube half a unit, turned a quarter turn, standing at (20, 0, 20).
+    fn turned_block(e: &mut Engine) -> ModelId {
+        let mut g = VoxelGrid::new(IVec3::splat(4));
+        for i in 0..64 {
+            g.set(IVec3::new(i % 4, (i / 4) % 4, i / 16), 1);
+        }
+        let id = e.add_model(&g);
+        e.set_model_transform(
+            id,
+            Transform { pos: Vec3::new(20.0, 0.0, 20.0), yaw: std::f32::consts::FRAC_PI_2, scale: 0.5 },
+        );
+        id
+    }
+
+    #[test]
+    fn ray_hits_the_cube_under_it_on_a_turned_scaled_model() {
+        let mut e = engine();
+        let id = turned_block(&mut e);
+        // The block spans x 19..21, y 0..2, z 19..21. Shoot along +X at height 1.75, z = 19.25.
+        let hit = e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X * 2.0, 100.0).unwrap();
+        assert_eq!(hit.id, id);
+        assert!((hit.distance - 9.0).abs() < 1e-3, "distance {}", hit.distance);
+        assert!(hit.point.distance(Vec3::new(19.0, 1.75, 19.25)) < 1e-3);
+        // Which grid cube is that? The quarter turn maps grid +Z onto world +X... check through the matrix.
+        let centre = e.model_matrix(id).unwrap().transform_point3(hit.voxel.as_vec3() + 0.5);
+        assert!(centre.distance(Vec3::new(19.25, 1.75, 19.25)) < 1e-3, "cube centre {centre}");
+        // Rays that miss, or stop short, hit nothing.
+        assert!(e.raycast_models(Vec3::new(10.0, 5.0, 19.25), Vec3::X, 100.0).is_none());
+        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 8.0).is_none());
+        e.set_model_visible(id, false);
+        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0).is_none());
+    }
+
+    #[test]
+    fn carving_a_model_removes_cubes_and_reports_where_they_were() {
+        let mut e = engine();
+        let id = turned_block(&mut e);
+        let version = drawn(&e)[0].0;
+        // A ball of radius 0.6 around the corner cube found above takes that cube and some neighbours.
+        let removed = e.carve_model_sphere(id, Vec3::new(19.25, 1.75, 19.25), 0.6, 1);
+        assert!(removed.len() >= 4 && removed.len() < 64, "{} removed", removed.len());
+        assert!(removed.iter().all(|&(p, v)| v == 1 && p.distance(Vec3::new(19.25, 1.75, 19.25)) <= 0.6));
+        assert_eq!(e.model_grid(id).unwrap().solid_count(), 64 - removed.len());
+        assert!(drawn(&e)[0].0 > version);
+        // The same shot now passes through the hole and hits further in.
+        let hit = e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0).unwrap();
+        assert!(hit.distance > 9.4);
+    }
+
+    #[test]
+    fn carving_respects_hardness_and_stale_ids() {
+        let mut e = engine();
+        e.palette.set(1, [0; 3], 3);
+        let id = turned_block(&mut e);
+        assert!(e.carve_model_sphere(id, Vec3::new(20.0, 1.0, 20.0), 5.0, 2).is_empty());
+        e.remove_model(id);
+        assert!(e.carve_model_sphere(id, Vec3::new(20.0, 1.0, 20.0), 5.0, 9).is_empty());
     }
 
     #[test]

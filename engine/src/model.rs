@@ -29,6 +29,11 @@ impl VoxelGrid {
         self.index(p).map_or(EMPTY, |i| self.data[i])
     }
 
+    /// How many cubes are not empty.
+    pub fn solid_count(&self) -> usize {
+        self.data.iter().filter(|&&v| v != EMPTY).count()
+    }
+
     /// Sets the voxel at `p`; ignored outside the grid.
     pub fn set(&mut self, p: IVec3, v: Voxel) {
         if let Some(i) = self.index(p) {

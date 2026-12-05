@@ -15,6 +15,11 @@ struct VertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
+    // Per object: where it stands in the world (identity for terrain).
+    @location(3) model_0: vec4<f32>,
+    @location(4) model_1: vec4<f32>,
+    @location(5) model_2: vec4<f32>,
+    @location(6) model_3: vec4<f32>,
 };
 
 struct VertexOut {
@@ -27,9 +32,16 @@ struct VertexOut {
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
-    out.clip = globals.view_proj * vec4<f32>(in.pos, 1.0);
-    out.world_pos = in.pos;
-    out.normal = in.normal;
+    let model = mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
+    let world = model * vec4<f32>(in.pos, 1.0);
+    out.clip = globals.view_proj * world;
+    out.world_pos = world.xyz;
+    // Turn the normal with the object; a zero normal (overlay geometry) stays zero.
+    var normal = (model * vec4<f32>(in.normal, 0.0)).xyz;
+    if (dot(normal, normal) > 1e-12) {
+        normal = normalize(normal);
+    }
+    out.normal = normal;
     out.color = in.color;
     return out;
 }
