@@ -106,8 +106,9 @@ const HOUSES: &[Plot] = &[
         w: 170,
         d: 140,
     },
+    // West of the x=285 fence, same gap as the original farmhouse.
     Plot {
-        x: 160,
+        x: 72,
         z: 2200,
         w: 170,
         d: 140,
@@ -178,7 +179,8 @@ const FENCES_NS: &[(i32, i32, i32)] = &[
     (285, 3320, 3900),
     (2490, 400, 1680),
     (2490, 2020, 3000),
-    (2490, 3360, 3700),
+    // Stops north of the south wheat strip (z starts at 3620).
+    (2490, 3360, 3528),
 ];
 
 /// East–west rail fences: (z, x0, x1).
@@ -213,22 +215,23 @@ fn relief(x: i32, z: i32) -> f32 {
     };
 
     // Same kind of ridges along the new north, east and south rims.
-    let hill_far_n = if x < HERO {
-        0.0
-    } else {
-        let n = ((460.0 - zf) / 460.0).clamp(0.0, 1.0);
-        n * n * (44.0 + 16.0 * (xf * 0.006).cos() + 8.0 * (xf * 0.013 + 0.4).sin())
-    };
+    // The extra north ridge and the pasture roll ease in past the old yard,
+    // so the ground does not step at x = 1280 or z = 1280.
+    let blend = 520.0;
+    let into_east = smoothstep((xf - HERO as f32) / blend);
+    let into_south = smoothstep((zf - HERO as f32) / blend);
+    let n = ((460.0 - zf) / 460.0).clamp(0.0, 1.0);
+    let hill_far_n = n
+        * n
+        * (44.0 + 16.0 * (xf * 0.006).cos() + 8.0 * (xf * 0.013 + 0.4).sin())
+        * into_east;
     let east = ((xf - 3320.0) / 780.0).clamp(0.0, 1.0);
     let south = ((zf - 3480.0) / 620.0).clamp(0.0, 1.0);
     let hill_e = east * east * (40.0 + 14.0 * (zf * 0.0052).sin() + 8.0 * (zf * 0.011).cos());
     let hill_s = south * south * (34.0 + 12.0 * (xf * 0.0046).cos());
-    let roll = if x >= HERO || z >= HERO {
-        4.5 * (xf * 0.0033).sin() * (zf * 0.0029).cos()
-            + 2.5 * (xf * 0.0077 + 0.8).cos() * (zf * 0.0068).sin()
-    } else {
-        0.0
-    };
+    let roll = into_east.max(into_south)
+        * (4.5 * (xf * 0.0033).sin() * (zf * 0.0029).cos()
+            + 2.5 * (xf * 0.0077 + 0.8).cos() * (zf * 0.0068).sin());
 
     hill_n + hill_w + undul + hill_far_n + hill_e + hill_s + roll
 }
@@ -242,10 +245,19 @@ fn plot_anchor(x: i32, z: i32) -> Option<(i32, i32)> {
         .map(|h| (h.x + h.w / 2, h.z + h.d / 2))
 }
 
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Signed distance to the nearest lane, plus whether this cell is a rut or the grassy center strip.
+/// A rut reports the offset of its own lane, so a crossing does not shade it with the other road.
 fn road_at(x: i32, z: i32) -> (f32, bool, bool) {
     let wob = (hsh(x / 6, 0, z / 6, 1) - 0.5) * 8.0;
     let mut cross: f32 = 10_000.0;
+    let mut best = f32::MAX;
+    let mut rut_cross: f32 = 10_000.0;
+    let mut best_rut = f32::MAX;
     let mut rut = false;
     let mut center = false;
     for t in TRACKS {
@@ -259,15 +271,23 @@ fn road_at(x: i32, z: i32) -> (f32, bool, bool) {
         }
         let signed = perp - (t.base + t.amp * (along as f32 * t.freq + t.phase).sin());
         let abs = signed.abs();
-        if (signed + 48.0).abs() + wob * 0.45 < 16.0 || (signed - 48.0).abs() + wob * 0.45 < 16.0 {
+        let this_rut =
+            (signed + 48.0).abs() + wob * 0.45 < 16.0 || (signed - 48.0).abs() + wob * 0.45 < 16.0;
+        if this_rut && abs < best_rut {
+            best_rut = abs;
+            rut_cross = signed;
             rut = true;
         }
         if abs < 34.0 {
             center = true;
         }
-        if abs < cross.abs() {
+        if abs < best {
+            best = abs;
             cross = signed;
         }
+    }
+    if rut {
+        cross = rut_cross;
     }
     (cross, rut, center)
 }
@@ -1039,5 +1059,71 @@ mod tests {
         ));
         let size = w.size();
         assert!(size.x as i64 * size.z as i64 >= 1280 * 1280 * 10);
+    }
+
+    #[test]
+    fn fences_stay_outside_houses_and_wheat() {
+        for h in HOUSES {
+            let x0 = h.x - 12;
+            let x1 = h.x + h.w + 12;
+            let z0 = h.z - 12;
+            let z1 = h.z + h.d + 12;
+            for &(x, fz0, fz1) in FENCES_NS {
+                let cuts = (x - 4) < x1 && (x + 4) > x0 && (fz0 - 4) < z1 && (fz1 + 4) > z0;
+                assert!(!cuts, "north-south fence at x={x} cuts the house at ({}, {})", h.x, h.z);
+            }
+            for &(z, fx0, fx1) in FENCES_EW {
+                let cuts = (z - 4) < z1 && (z + 4) > z0 && (fx0 - 4) < x1 && (fx1 + 4) > x0;
+                assert!(!cuts, "east-west fence at z={z} cuts the house at ({}, {})", h.x, h.z);
+            }
+        }
+        for f in FIELDS {
+            for &(x, z0, z1) in FENCES_NS {
+                let cuts = x >= f.x0 && x < f.x1 && z1 > f.z0 && z0 < f.z1;
+                assert!(!cuts, "fence x={x} runs through wheat ({}, {})-({}, {})", f.x0, f.z0, f.x1, f.z1);
+            }
+            for &(z, x0, x1) in FENCES_EW {
+                let cuts = z >= f.z0 && z < f.z1 && x1 > f.x0 && x0 < f.x1;
+                assert!(!cuts, "fence z={z} runs through wheat");
+            }
+        }
+    }
+
+    #[test]
+    fn new_ground_eases_out_of_the_old_yard() {
+        for z in (0..4096).step_by(32) {
+            let step = (terrain_y(HERO - 1, z) - terrain_y(HERO, z)).abs();
+            assert!(step <= 1, "cliff on x={HERO} at z={z}");
+            let step_z = (terrain_y(z, HERO - 1) - terrain_y(z, HERO)).abs();
+            assert!(step_z <= 1, "cliff on z={HERO} at x={z}");
+        }
+        for i in HERO..(HERO + 560) {
+            for at in [40, 200, 900, 1400, 2200, 3600] {
+                assert!(
+                    (terrain_y(i, at) - terrain_y(i - 1, at)).abs() <= 2,
+                    "steep east slope at ({i}, {at})"
+                );
+                assert!(
+                    (terrain_y(at, i) - terrain_y(at, i - 1)).abs() <= 2,
+                    "steep south slope at ({at}, {i})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rut_shading_uses_the_lane_the_rut_belongs_to() {
+        let mut ruts = 0;
+        for z in 1600..2200 {
+            for x in 2400..2900 {
+                let (cross, rut, _) = road_at(x, z);
+                if rut {
+                    ruts += 1;
+                    let off = (cross.abs() - 48.0).abs();
+                    assert!(off < 20.0, "rut at ({x}, {z}) shaded with offset {cross}");
+                }
+            }
+        }
+        assert!(ruts > 100, "expected the east crossing to have ruts, found {ruts}");
     }
 }
