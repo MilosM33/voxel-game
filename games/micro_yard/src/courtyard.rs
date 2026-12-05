@@ -1,0 +1,531 @@
+//! Builds an expansive, non-monotone, high-detail rural voxel farm world
+//! (40 x 14 x 40 chunks = 1280 x 448 x 1280 voxels):
+//! - Rolling grassy hills & distant treeline
+//! - Muddy two-track dirt farm road with tufted grass center strip & wildflower verges
+//! - Dense golden wheat field with individual multi-tone stalks & field-edge poppies/cornflowers
+//! - Ultra-detailed sculpted red tractor with chevron-tread tires, recessed grille, glass cab & work lights
+//! - Tall slender white birch trees with lacy drooping multi-tone canopies
+//! - Weathered wooden rail fence, half-timbered farmhouse, and stone well
+
+use voxel_engine::{IVec3, Vec3, Voxel, World};
+
+use crate::palette::*;
+
+/// World size in 32^3 chunks: 1280 x 448 x 1280 voxels.
+pub const WORLD_CHUNKS: IVec3 = IVec3::new(40, 14, 40);
+pub const BASE_FLOOR: i32 = 24;
+
+/// Smooth rolling hill height at `(x, z)` in voxel coordinates.
+#[inline]
+pub fn terrain_y(x: i32, z: i32) -> i32 {
+    let xf = x as f32;
+    let zf = z as f32;
+    // Flat in the main foreground road, tractor & wheat zone; gently rising hills in the north & far edges
+    let north = ((290.0 - zf) / 290.0).clamp(0.0, 1.0);
+    let west = ((210.0 - xf) / 210.0).clamp(0.0, 1.0);
+    let hill_n = north * north * (46.0 + 18.0 * (xf * 0.008).sin() + 10.0 * (xf * 0.019 + 1.1).cos());
+    let hill_w = west * west * (24.0 + 10.0 * (zf * 0.009).cos());
+    let undul = if z < 360 || x < 230 {
+        3.0 * (xf * 0.015).sin() * (zf * 0.015).cos()
+    } else {
+        0.0
+    };
+    BASE_FLOOR + (hill_n + hill_w + undul).round().max(0.0) as i32
+}
+
+/// Center X of the gently curving two-track farm road at coordinate `z`.
+#[inline]
+fn road_cx(z: i32) -> f32 {
+    415.0 + 18.0 * (z as f32 * 0.0065).sin()
+}
+
+/// Player spawn on the grassy verge looking directly at the sculpted red tractor,
+/// birch tree, dirt tracks, wildflowers, and golden wheat field.
+pub fn player_start() -> Vec3 {
+    let x = 510;
+    let z = 925;
+    let y = terrain_y(x, z) as f32;
+    Vec3::new(x as f32, y + 52.01, z as f32)
+}
+
+/// Where the drivable tractor starts (ground contact centre), facing south (+Z, yaw = PI).
+pub fn tractor_start() -> Vec3 {
+    let x = 560;
+    let z = 725;
+    Vec3::new(x as f32, terrain_y(x, z) as f32, z as f32)
+}
+
+#[inline]
+fn hsh(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let mut n = (x.wrapping_mul(374761393) as u32)
+        ^ (y.wrapping_mul(668265263) as u32)
+        ^ (z.wrapping_mul(2147483647) as u32)
+        ^ seed.wrapping_mul(1274126177);
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+    ((n ^ (n >> 16)) & 0x00ff_ffff) as f32 / 16_777_216.0
+}
+
+#[inline]
+fn pick(cols: &[Voxel], v: f32) -> Voxel {
+    cols[((v * cols.len() as f32) as usize).min(cols.len() - 1)]
+}
+
+fn fill_box(world: &mut World, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, v: Voxel) {
+    for y in y0..y1 {
+        for z in z0..z1 {
+            for x in x0..x1 {
+                world.set(IVec3::new(x, y, z), v);
+            }
+        }
+    }
+}
+
+fn paint_box(
+    world: &mut World,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+    mut f: impl FnMut(i32, i32, i32) -> Option<Voxel>,
+) {
+    for y in y0..y1 {
+        for z in z0..z1 {
+            for x in x0..x1 {
+                if let Some(v) = f(x, y, z) {
+                    world.set(IVec3::new(x, y, z), v);
+                }
+            }
+        }
+    }
+}
+
+fn fill_capsule(world: &mut World, a: Vec3, b: Vec3, r: f32, cols: &[Voxel], seed: u32) {
+    let ab = b - a;
+    let l2 = ab.length_squared().max(1e-4);
+    let r2 = r * r;
+    let min = a.min(b) - Vec3::splat(r + 1.0);
+    let max = a.max(b) + Vec3::splat(r + 1.0);
+    for y in (min.y.floor() as i32)..=(max.y.ceil() as i32) {
+        for z in (min.z.floor() as i32)..=(max.z.ceil() as i32) {
+            for x in (min.x.floor() as i32)..=(max.x.ceil() as i32) {
+                let p = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+                let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+                if (p - (a + ab * t)).length_squared() <= r2 {
+                    world.set(IVec3::new(x, y, z), pick(cols, hsh(x / 2, y / 2, z / 2, seed)));
+                }
+            }
+        }
+    }
+}
+
+fn build_terrain(world: &mut World) {
+    let s = world.size();
+    let grasses = [GRASS1, GRASS2, GRASS3, GRASS4, GRASS5, MOSS1, MOSS2];
+    let muds = [MUD1, MUD2, DIRT1, DIRT2, DIRT3, SAND1];
+
+    for z in 0..s.z {
+        let rcx = road_cx(z);
+        for x in 0..s.x {
+            let top = terrain_y(x, z);
+            // Solid thin crust (skips allocating unseen deep underground chunks under hills!)
+            let crust_lo = (top - 8).max(0);
+            for y in crust_lo..(top - 2) {
+                world.set(IVec3::new(x, y, z), if y < 14 { BEDROCK } else { DIRT2 });
+            }
+
+            let dx_road = x as f32 - rcx;
+            let wob = (hsh(x / 6, 0, z / 6, 1) - 0.5) * 8.0;
+            let in_left_rut = ((dx_road + 48.0).abs() + wob * 0.45) < 16.0 && z > 180;
+            let in_right_rut = ((dx_road - 48.0).abs() + wob * 0.45) < 16.0 && z > 180;
+            let in_rut = in_left_rut || in_right_rut;
+            let in_road_center = dx_road.abs() < 34.0 && z > 180;
+
+            if in_rut {
+                // Recessed muddy tire track with pebbles, dark mud & sandy edges
+                let n = hsh(x / 2, 0, z / 2, 2);
+                let edge = ((dx_road.abs() - 48.0).abs()) > 10.0;
+                let v = if hsh(x, 0, z, 3) < 0.045 {
+                    pick(&[PEBBLE1, PEBBLE2], n)
+                } else if edge {
+                    pick(&[DIRT1, DIRT3, SAND1, DIRT2], n)
+                } else {
+                    pick(&muds, n)
+                };
+                world.set(IVec3::new(x, top - 2, z), v);
+                // Only occasional dirt clods on top-1 so the rut is visibly recessed by 1-2 voxels
+                if edge || hsh(x, 1, z, 4) < 0.22 {
+                    world.set(IVec3::new(x, top - 1, z), v);
+                }
+            } else {
+                // Rich multi-tone grass ground
+                let g_base = pick(&grasses, hsh(x / 4, 0, z / 4, 5));
+                let g_fine = pick(&grasses, hsh(x, 0, z, 6));
+                let v = if hsh(x, 2, z, 7) < 0.45 { g_fine } else { g_base };
+                world.set(IVec3::new(x, top - 2, z), DIRT1);
+                world.set(IVec3::new(x, top - 1, z), v);
+
+                // Grass tufts & wildflowers (skip under tractor footprint and cottage footprint)
+                let near_tractor = x >= 490 && x <= 635 && z >= 620 && z <= 820;
+                let near_spawn = (x - 510).abs() <= 24 && (z - 925).abs() <= 24;
+                let in_wheat = x >= 635 && x < 1245 && z >= 280 && z < 1220;
+                let near_house = x >= 50 && x <= 265 && z >= 340 && z <= 610;
+                if !near_tractor && !near_spawn && !in_wheat && !near_house && z > 220 {
+                    let is_verge = dx_road > 60.0 && dx_road < 215.0 || dx_road < -62.0 && dx_road > -130.0;
+                    let tuft_chance = if in_road_center {
+                        0.26
+                    } else if is_verge {
+                        0.32
+                    } else {
+                        0.12
+                    };
+                    if (x % 2 == 0) && (z % 2 == 0) && hsh(x, 3, z, 8) < tuft_chance {
+                        let h = 2 + (hsh(x, 4, z, 9) * if is_verge { 9.0 } else { 6.0 }) as i32;
+                        // Consistent per-blade color lets greedy meshing merge the whole blade into 4 quads
+                        let gc = pick(&[GRASS1, GRASS2, GRASS3, GRASS4, GRASS5], hsh(x, 4, z, 10));
+                        for dy in 0..h {
+                            world.set(IVec3::new(x, top + dy, z), gc);
+                        }
+                        // Poppies, blue cornflowers, dandelions & daisies on the verges & road strip!
+                        let fl_r = hsh(x, 5, z, 11);
+                        let fl_prob = if is_verge { 0.14 } else if in_road_center { 0.045 } else { 0.012 };
+                        if fl_r < fl_prob {
+                            let col = if fl_r < fl_prob * 0.48 {
+                                pick(&[POPPY1, POPPY2], hsh(x, 6, z, 12))
+                            } else if fl_r < fl_prob * 0.78 {
+                                pick(&[CORNFLOWER1, CORNFLOWER2], hsh(x, 6, z, 13))
+                            } else if fl_r < fl_prob * 0.90 {
+                                DANDELION
+                            } else {
+                                DAISY
+                            };
+                            world.set(IVec3::new(x, top + h, z), col);
+                            world.set(IVec3::new(x + 1, top + h, z), col);
+                            world.set(IVec3::new(x, top + h, z + 1), col);
+                            if h > 5 {
+                                world.set(IVec3::new(x, top + h + 1, z), col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Detailed botanical wheat field: each strand is topologically independent (spaced so
+/// neighbors don't touch) with a slender stem, arching flag leaves, and a braided/tapered
+/// drooping golden wheat ear — so every individual strand can be cut and toppled on its own.
+fn build_wheat_field(world: &mut World) {
+    let (x0, x1) = (636, 1244);
+    let (z0, z1) = (280, 1220);
+
+    for z in (z0..z1).step_by(6) {
+        for x in (x0..x1).step_by(6) {
+            let jx = (hsh(x, 0, z, 20) * 2.0) as i32;
+            let jz = (hsh(x, 1, z, 21) * 2.0) as i32;
+            let sx = x + jx;
+            let sz = z + jz;
+            if sx >= x1 - 4 || sz >= z1 - 4 {
+                continue;
+            }
+            let edge_dist = sx - x0;
+            if edge_dist < 14 && hsh(sx, 2, sz, 22) > (edge_dist as f32 / 14.0) {
+                continue;
+            }
+            if hsh(sx, 3, sz, 23) > 0.88 {
+                continue;
+            }
+            let base = terrain_y(sx, sz);
+            // Tall, chest-to-shoulder high wheat strands (56..86 voxels)
+            let h = 56 + (hsh(sx, 4, sz, 24) * 30.0) as i32;
+            let dir_x = if hsh(sx, 5, sz, 25) < 0.5 { 1 } else { -1 };
+            let dir_z = if hsh(sx, 6, sz, 26) < 0.5 { 1 } else { -1 };
+
+            let stem_col = pick(&[WHEAT_STEM1, WHEAT_STEM2, WHEAT_DARK], hsh(sx, 7, sz, 27));
+            let leaf_col = pick(&[WHEAT_STEM2, GRASS4, WHEAT_STEM1], hsh(sx, 8, sz, 28));
+            let ear_a = pick(&[WHEAT_GOLD1, WHEAT_GOLD2], hsh(sx, 9, sz, 29));
+            let ear_b = pick(&[WHEAT_GOLD3, WHEAT_GOLD1], hsh(sx, 10, sz, 30));
+
+            // 1. Slender 1-cube stem (6-connected with a gentle arch at upper third)
+            let bend_y = h - 24;
+            for dy in 0..=bend_y {
+                world.set(IVec3::new(sx, base + dy, sz), stem_col);
+            }
+            // Two delicate arching flag leaves sprouting at ~42% and ~62% height
+            let leaf_y = (h * 42) / 100;
+            world.set(IVec3::new(sx - dir_x, base + leaf_y, sz), leaf_col);
+            world.set(IVec3::new(sx - dir_x, base + leaf_y - 1, sz), leaf_col);
+            world.set(IVec3::new(sx - dir_x * 2, base + leaf_y - 1, sz), leaf_col);
+            world.set(IVec3::new(sx - dir_x * 2, base + leaf_y - 2, sz), leaf_col);
+
+            let leaf2_y = (h * 60) / 100;
+            world.set(IVec3::new(sx, base + leaf2_y, sz + dir_z), leaf_col);
+            world.set(IVec3::new(sx, base + leaf2_y - 1, sz + dir_z), leaf_col);
+            world.set(IVec3::new(sx, base + leaf2_y - 1, sz + dir_z * 2), leaf_col);
+
+            // 2. Taller, fuller braided & tapered drooping golden wheat ear
+            let ex = sx + dir_x;
+            world.set(IVec3::new(ex, base + bend_y, sz), stem_col); // 6-connected step
+            for dy in (bend_y + 1)..(h - 4) {
+                world.set(IVec3::new(ex, base + dy, sz), ear_a);
+                let k = dy - bend_y;
+                if k % 3 == 1 {
+                    world.set(IVec3::new(ex + dir_x, base + dy, sz), ear_b);
+                } else if k % 3 == 2 {
+                    world.set(IVec3::new(ex, base + dy, sz + dir_z), ear_b);
+                }
+            }
+            // Drooping golden tip / awn curling gracefully over
+            world.set(IVec3::new(ex, base + h - 4, sz), ear_b);
+            world.set(IVec3::new(ex + dir_x, base + h - 4, sz), ear_a);
+            world.set(IVec3::new(ex + dir_x, base + h - 5, sz), ear_a);
+            world.set(IVec3::new(ex + dir_x * 2, base + h - 5, sz), ear_b);
+
+            // Red poppies & blue cornflowers peeking along the west wheat border!
+            if edge_dist < 28 && hsh(sx, 11, sz, 31) < 0.20 {
+                let fh = 18 + (hsh(sx, 12, sz, 32) * 14.0) as i32;
+                let fx = sx - 2;
+                for dy in 0..fh {
+                    world.set(IVec3::new(fx, base + dy, sz), GRASS3);
+                }
+                let fl = if hsh(sx, 13, sz, 33) < 0.62 { POPPY1 } else { CORNFLOWER1 };
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        world.set(IVec3::new(fx + dx, base + fh, sz + dz), fl);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tall, slender white birch tree with horizontal dark bark knots and an airy, drooping, lacy canopy.
+fn build_birch_tree(world: &mut World, cx: i32, cz: i32, height: i32, seed: u32) {
+    let base = terrain_y(cx, cz);
+    let lean_x = (hsh(cx, 0, cz, seed) - 0.5) * 14.0;
+    let lean_z = (hsh(cx, 1, cz, seed) - 0.5) * 14.0;
+
+    // Slender white trunk with horizontal dark lenticel knots & mossy base
+    for dy in 0..height {
+        let t = dy as f32 / height as f32;
+        let r = (7.5 * (1.0 - t * 0.65) + if dy < 14 { (14 - dy) as f32 * 0.35 } else { 0.0 }).max(2.2);
+        let tx = cx as f32 + lean_x * t * t;
+        let tz = cz as f32 + lean_z * t * t;
+        let r_i = r.ceil() as i32;
+        for dz in -r_i..=r_i {
+            for dx in -r_i..=r_i {
+                if (dx as f32).hypot(dz as f32) <= r {
+                    let vx = tx as i32 + dx;
+                    let vz = tz as i32 + dz;
+                    let col = if dy < 10 && hsh(vx, dy, vz, seed + 1) < 0.35 {
+                        MOSS1
+                    } else if (dy % 9 == 0 || dy % 13 == 0) && hsh(vx / 3, dy / 2, vz / 3, seed + 2) < 0.38 {
+                        BIRCH_KNOT
+                    } else {
+                        pick(&[BIRCH_W1, BIRCH_W1, BIRCH_W2], hsh(vx / 2, dy / 4, vz / 2, seed + 3))
+                    };
+                    world.set(IVec3::new(vx, base + dy, vz), col);
+                }
+            }
+        }
+    }
+
+    // Airy, drooping, lacy birch leaf clusters (lots of gaps so sky shines through!)
+    let leaves = [LEAF1, LEAF2, LEAF3, LEAF4, LEAF5];
+    let n_clusters = 14;
+    for i in 0..n_clusters {
+        let t = 0.42 + (i as f32 / n_clusters as f32) * 0.58;
+        let ang = i as f32 * 2.39996 + hsh(cx, i, cz, seed + 4) * 2.0;
+        let spread = (1.0 - (t - 0.68).abs() * 1.4).clamp(0.25, 1.0) * (height as f32 * 0.30);
+        let kx = (cx as f32 + lean_x * t * t + ang.cos() * spread) as i32;
+        let ky = base + (height as f32 * t) as i32;
+        let kz = (cz as f32 + lean_z * t * t + ang.sin() * spread) as i32;
+        let rx = 26 + (hsh(kx, ky, kz, seed + 5) * 14.0) as i32;
+        let ry = 22 + (hsh(kx, ky, kz, seed + 6) * 12.0) as i32;
+
+        // Delicate white sub-branch reaching into cluster
+        fill_capsule(
+            world,
+            Vec3::new(cx as f32 + lean_x * t * t, (ky - 8) as f32, cz as f32 + lean_z * t * t),
+            Vec3::new(kx as f32, ky as f32, kz as f32),
+            1.6,
+            &[BIRCH_W2, BIRCH_KNOT],
+            seed + 10 + i as u32,
+        );
+
+        paint_box(world, kx - rx, kx + rx, ky - ry - 10, ky + ry, kz - rx, kz + rx, |x, y, z| {
+            let dx = (x - kx) as f32 / rx as f32;
+            let dy = (y - ky) as f32 / ry as f32;
+            let dz = (z - kz) as f32 / rx as f32;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            // Lacy perforated foliage + drooping vertical leaf strands!
+            let strand = hsh(x / 2, 0, z / 2, seed + 20 + i as u32);
+            let in_crown = d2 <= 0.85 && hsh(x / 2, y / 2, z / 2, seed + 30 + i as u32) < 0.42;
+            let droop = dx * dx + dz * dz < 0.72 && y < ky && y > ky - ry - (strand * 14.0) as i32 && strand < 0.28 && hsh(x, y / 2, z, seed + 40) < 0.55;
+            if in_crown || droop {
+                let top_bias = if dy > 0.2 { 0.7 } else { 0.3 };
+                let s = (hsh(x / 2, y / 2, z / 2, seed + 50) * 0.7 + top_bias * 0.3).clamp(0.0, 0.999);
+                Some(pick(&leaves, s))
+            } else {
+                None
+            }
+        });
+    }
+}
+
+/// Distant hill conifer/oak trees for the rolling horizon treeline.
+fn build_pine_tree(world: &mut World, cx: i32, cz: i32, height: i32, seed: u32) {
+    let base = terrain_y(cx, cz);
+    fill_capsule(
+        world,
+        Vec3::new(cx as f32, base as f32, cz as f32),
+        Vec3::new(cx as f32, (base + height - 20) as f32, cz as f32),
+        5.0,
+        &[BARK1, BARK2, BARK3],
+        seed,
+    );
+    let pines = [PINE1, PINE2, PINE3, LEAF3];
+    for dy in (height / 4)..height {
+        let t = (dy - height / 4) as f32 / (height * 3 / 4) as f32;
+        let tier = 1.0 + 0.22 * ((dy as f32 * 0.24).sin());
+        let r = ((1.0 - t) * (height as f32 * 0.24) * tier).max(2.0) as i32;
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dz * dz <= r * r && hsh(cx + dx, dy / 2, cz + dz, seed + 5) < 0.65 {
+                    world.set(IVec3::new(cx + dx, base + dy, cz + dz), pick(&pines, hsh((cx + dx) / 2, dy / 2, (cz + dz) / 2, seed + 6)));
+                }
+            }
+        }
+    }
+}
+
+/// Weathered wooden rail fence running along the west side of the dirt farm road.
+fn build_rail_fence(world: &mut World, x: i32, z0: i32, z1: i32) {
+    let woods = [WOOD1, WOOD2, WOOD3, WOOD4];
+    for z in (z0..=z1).step_by(84) {
+        let base = terrain_y(x, z);
+        // Sturdy weathered post (8x8x52) with mossy base
+        paint_box(world, x - 4, x + 4, base, base + 52, z - 4, z + 4, |px, py, pz| {
+            if py < base + 8 && hsh(px, py, pz, 70) < 0.4 {
+                Some(MOSS1)
+            } else {
+                Some(pick(&[TIMBER1, TIMBER2, WOOD2, WOOD4], hsh(px / 2, py / 6, pz / 2, 71)))
+            }
+        });
+        // Two horizontal rails spanning to the next post
+        if z + 84 <= z1 {
+            let next_base = terrain_y(x, z + 84);
+            for &ry in &[20, 38] {
+                for rz in (z + 4)..(z + 80) {
+                    let frac = (rz - z) as f32 / 84.0;
+                    let y0 = base + ry + ((next_base - base) as f32 * frac) as i32;
+                    for dy in 0..6 {
+                        for dx in -2..=2 {
+                            world.set(
+                                IVec3::new(x + dx, y0 + dy, rz),
+                                pick(&woods, hsh((x + dx) / 2, (y0 + dy) / 2, rz / 12, 72)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact weathered half-timbered farmhouse tucked on the west farmstead.
+fn build_farmhouse(world: &mut World, x0: i32, z0: i32) {
+    let (w, d, h) = (170, 140, 128);
+    let base = terrain_y(x0 + w / 2, z0 + d / 2);
+    // Stone plinth
+    paint_box(world, x0 - 2, x0 + w + 2, base - 4, base + 24, z0 - 2, z0 + d + 2, |x, y, z| {
+        let shell = x < x0 + 12 || x >= x0 + w - 12 || z < z0 + 12 || z >= z0 + d - 12;
+        shell.then_some(pick(&[STONE1, STONE2, STONE3, MORTAR], hsh(x / 16, y / 8, z / 16, 80)))
+    });
+    // Half-timbered plaster walls
+    paint_box(world, x0, x0 + w, base + 24, base + h, z0, z0 + d, |x, y, z| {
+        let shell = x < x0 + 10 || x >= x0 + w - 10 || z < z0 + 10 || z >= z0 + d - 10;
+        if !shell {
+            return None;
+        }
+        let beam = y < base + 32 || y >= base + h - 8 || (x - x0) % 54 < 8 || (z - z0) % 46 < 8;
+        Some(if beam {
+            pick(&[TIMBER1, TIMBER2], hsh(x / 4, y / 4, z / 4, 81))
+        } else {
+            pick(&[PLASTER1, PLASTER2, PLASTER3], hsh(x / 12, y / 12, z / 12, 82))
+        })
+    });
+    // East-facing windows with green shutters
+    for wz in [z0 + 36, z0 + 96] {
+        fill_box(world, x0 + w - 10, x0 + w, base + 56, base + 96, wz - 16, wz + 16, GLASS1);
+        fill_box(world, x0 + w - 2, x0 + w + 2, base + 56, base + 96, wz - 28, wz - 17, SHUTTER1);
+        fill_box(world, x0 + w - 2, x0 + w + 2, base + 56, base + 96, wz + 17, wz + 28, SHUTTER2);
+    }
+    // Terracotta pitched roof
+    for z in (z0 - 12)..=(z0 + d + 12) {
+        let dist = (z - (z0 + d / 2)).abs();
+        let ry = base + h + 68 - (dist * 68 / (d / 2 + 12));
+        for x in (x0 - 12)..=(x0 + w + 12) {
+            let col = pick(&[TILE1, TILE2, TILE3], hsh(x / 8, 0, z / 10, 83));
+            for dy in 0..5 {
+                world.set(IVec3::new(x, ry + dy, z), col);
+            }
+        }
+    }
+}
+
+pub fn build(world: &mut World) {
+    build_terrain(world);
+    build_wheat_field(world);
+    build_rail_fence(world, 285, 220, 1210);
+    build_farmhouse(world, 72, 410);
+
+    // Tall slender white birches right behind the tractor & framing the scene (like the reference!)
+    build_birch_tree(world, 475, 485, 195, 101);
+    build_birch_tree(world, 445, 455, 165, 102);
+    build_birch_tree(world, 315, 345, 185, 103);
+    build_birch_tree(world, 880, 210, 175, 104);
+    build_birch_tree(world, 1065, 185, 190, 105);
+    build_birch_tree(world, 185, 220, 170, 106);
+
+    // Rolling-hill distant treeline (pines & birches across the northern ridge & far west)
+    for &(tx, tz, h, seed, is_pine) in &[
+        (95, 145, 155, 110, true),
+        (240, 130, 165, 111, false),
+        (370, 140, 150, 112, true),
+        (540, 135, 160, 113, true),
+        (695, 145, 175, 114, true),
+        (740, 155, 155, 115, true),
+        (970, 140, 165, 116, false),
+        (1160, 150, 170, 117, true),
+        (1210, 210, 155, 118, true),
+        (110, 740, 165, 119, false),
+        (95, 920, 160, 120, true),
+    ] {
+        if is_pine {
+            build_pine_tree(world, tx, tz, h, seed);
+        } else {
+            build_birch_tree(world, tx, tz, h, seed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxel_engine::Palette;
+
+    #[test]
+    fn rural_world_builds_with_sparse_chunks_and_clear_spawn() {
+        let mut p = Palette::new();
+        setup_palette(&mut p);
+        let mut w = World::new(WORLD_CHUNKS);
+        build(&mut w);
+        assert!(w.allocated_chunks() > 1_500 && w.allocated_chunks() < 9_000, "chunks={}", w.allocated_chunks());
+        let half = Vec3::new(14.0, 52.0, 14.0);
+        assert!(!voxel_engine::overlaps_solid(&w, player_start(), half));
+        assert!(voxel_engine::overlaps_solid(&w, player_start() - Vec3::Y * 2.0, half));
+    }
+}

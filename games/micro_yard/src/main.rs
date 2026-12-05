@@ -1,0 +1,757 @@
+//! Micro Yard: high-detail rural voxel farm with full Wreck Yard gameplay —
+//! drivable rigid-body sculpted tractor with sprung, spinning, steering wheels,
+//! ramming destruction, precision shooting (world & tractor), grenades, collapse & day/night cycle.
+//!
+//! Controls:
+//! - On foot: W A S D walk, Space jump, Mouse aim, LMB shoot, RMB/G grenade, E climb into tractor, V toggle 1st/3rd person
+//! - In tractor: W S drive, A D steer, Space brake, E get out
+//! - R: rebuild world & tractor, `[` / `]`: rewind / fast-forward time of day, T: pause/resume clock
+
+mod courtyard;
+mod models;
+mod palette;
+
+use std::f32::consts::PI;
+
+use voxel_engine::{
+    overlaps_solid, raycast, step_body, Body, Config, Controls, Engine, Game, KeyCode, Mat4, ModelId,
+    MouseButton, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
+};
+
+const GRAVITY: f32 = -680.0;
+const PLAYER_HALF: Vec3 = Vec3::new(14.0, 52.0, 14.0);
+const EYE_OFFSET: f32 = 42.0;
+const WALK_SPEED: f32 = 225.0;
+const JUMP_SPEED: f32 = 330.0;
+const CAMERA_ON_FOOT: f32 = 140.0;
+const CAMERA_DRIVING: f32 = 360.0;
+const CAMERA_RISE: f32 = 34.0;
+
+const BULLET_POWER: u8 = 2;
+const BULLET_RADIUS: f32 = 2.6;
+const BULLET_REACH: f32 = 2400.0;
+const SHOT_GAP: f32 = 0.09;
+
+const SCYTHE_SWING_TIME: f32 = 0.30;
+const SCYTHE_REACH: f32 = 88.0;
+const SCYTHE_RADIUS: f32 = 16.0;
+
+const GRENADE_POWER: u8 = 3;
+const GRENADE_RADIUS: f32 = 30.0;
+const GRENADE_FUSE: f32 = 2.2;
+const GRENADE_GAP: f32 = 0.5;
+const GRENADE_THROW: f32 = 520.0;
+
+/// Tractor vehicle physics dimensions (matching the high-detail sculpted tractor model).
+const TRACTOR_HALF: Vec3 = Vec3::new(64.0, 74.0, 90.0);
+const BODY_ORIGIN_Y: f32 = 74.0;
+const TRACTOR_HULL_HALF: Vec3 = Vec3::new(38.0, 46.0, 82.0);
+const TRACTOR_MASS: f32 = 1600.0;
+const WHEEL_REST: f32 = 14.0;
+const WHEEL_TRAVEL: f32 = 10.0;
+const TRACTOR_POWER: u8 = 3;
+const RAM_SPEED: f32 = 12.0;
+const TRACTOR_TOP_SPEED: f32 = 240.0;
+const TRACTOR_REVERSE_SPEED: f32 = 110.0;
+const TRACTOR_PUSH: f32 = 210.0;
+const TRACTOR_MAX_STEER: f32 = 0.52;
+const RAM_DRAG: f32 = 0.00025;
+const ENTER_REACH: f32 = 195.0;
+const LOST_BELOW: f32 = -80.0;
+
+const DAY_LENGTH: f32 = 600.0;
+const CLOCK_SPEED: f32 = 4.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Scythe,
+    Rifle,
+}
+
+#[derive(Clone, Copy)]
+struct Parts {
+    person: ModelId,
+    gun: ModelId,
+    scythe: ModelId,
+    tractor: ModelId,
+    wheels: [ModelId; 4],
+    wheel_half_grids: [Vec3; 4],
+}
+
+struct Grenade {
+    body: Body,
+    model: ModelId,
+    fuse: f32,
+}
+
+fn tractor_start_pos() -> Vec3 {
+    courtyard::tractor_start() + Vec3::Y * BODY_ORIGIN_Y
+}
+
+fn tractor_spec() -> VehicleSpec {
+    let wheels = models::WHEELS
+        .iter()
+        .map(|&(centre, rear, _)| WheelSpec {
+            mount: Vec3::new(centre.x, centre.y - BODY_ORIGIN_Y + WHEEL_REST, centre.z),
+            radius: if rear { models::REAR_WHEEL_RADIUS } else { models::FRONT_WHEEL_RADIUS },
+            width: if rear { models::REAR_WHEEL_WIDTH } else { models::FRONT_WHEEL_WIDTH },
+            rest: WHEEL_REST,
+            travel: WHEEL_TRAVEL,
+            driven: rear,
+            steers: !rear,
+        })
+        .collect();
+    VehicleSpec {
+        half: TRACTOR_HULL_HALF,
+        mass: TRACTOR_MASS,
+        wheels,
+        top_speed: TRACTOR_TOP_SPEED,
+        reverse_speed: TRACTOR_REVERSE_SPEED,
+        drive_accel: TRACTOR_PUSH,
+        max_steer: TRACTOR_MAX_STEER,
+        ram_power: TRACTOR_POWER,
+        ram_speed: RAM_SPEED,
+        ram_drag: RAM_DRAG,
+    }
+}
+
+fn new_tractor() -> Vehicle {
+    // Face south (+Z, yaw = PI) toward the player at spawn
+    Vehicle::new(tractor_spec(), tractor_start_pos(), PI)
+}
+
+fn new_player() -> Body {
+    let mut body = Body::new(courtyard::player_start(), PLAYER_HALF);
+    body.step_height = 14.0;
+    body
+}
+
+struct MicroYard {
+    parts: Option<Parts>,
+    player: Body,
+    tractor: Vehicle,
+    driving: bool,
+    first_person: bool,
+    tool: Tool,
+    swing_timer: f32,
+    grenades: Vec<Grenade>,
+    shot_wait: f32,
+    grenade_wait: f32,
+    wrecked: usize,
+    paused_clock: bool,
+}
+
+impl MicroYard {
+    fn new() -> Self {
+        Self {
+            parts: None,
+            player: new_player(),
+            tractor: new_tractor(),
+            driving: false,
+            first_person: true,
+            tool: Tool::Scythe,
+            swing_timer: 0.0,
+            grenades: Vec::new(),
+            shot_wait: 0.0,
+            grenade_wait: 0.0,
+            wrecked: 0,
+            paused_clock: false,
+        }
+    }
+
+    fn parts(&self) -> Parts {
+        self.parts.expect("MicroYard::init has not run yet")
+    }
+
+    fn title(&self) -> String {
+        if self.driving {
+            format!("Micro Yard — {} cut | W A S D: drive & mow  Space: brake  E: get out  R: rebuild", self.wrecked)
+        } else {
+            let tool_name = match self.tool {
+                Tool::Scythe => "Scythe (LMB slash)",
+                Tool::Rifle => "Rifle (LMB shoot)",
+            };
+            format!(
+                "Micro Yard — {} cut | {} | 1/2/Q: tool  RMB/G: grenade  E: drive tractor  V: view",
+                self.wrecked, tool_name
+            )
+        }
+    }
+
+    fn head(&self) -> Vec3 {
+        self.player.pos + Vec3::Y * EYE_OFFSET
+    }
+
+    fn reset(&mut self, engine: &mut Engine) {
+        let mut world = World::new(courtyard::WORLD_CHUNKS);
+        courtyard::build(&mut world);
+        engine.replace_world(world);
+        for g in self.grenades.drain(..) {
+            engine.remove_model(g.model);
+        }
+        if let Some(parts) = self.parts.take() {
+            engine.remove_model(parts.person);
+            engine.remove_model(parts.gun);
+            engine.remove_model(parts.scythe);
+            engine.remove_model(parts.tractor);
+            for w in parts.wheels {
+                engine.remove_model(w);
+            }
+        }
+        let person = engine.add_model(&models::person());
+        let gun = engine.add_model(&models::gun());
+        let scythe = engine.add_model(&models::scythe());
+        let tractor = engine.add_model(&models::tractor());
+        let rear_w = models::wheel(true);
+        let front_w = models::wheel(false);
+        let mut wheels = [tractor; 4];
+        let mut wheel_half_grids = [Vec3::ZERO; 4];
+        for (i, &(_, rear, _)) in models::WHEELS.iter().enumerate() {
+            let grid = if rear { &rear_w } else { &front_w };
+            wheels[i] = engine.add_model(grid);
+            wheel_half_grids[i] = grid.size.as_vec3() * 0.5;
+        }
+        self.parts = Some(Parts { person, gun, scythe, tractor, wheels, wheel_half_grids });
+        self.player = new_player();
+        self.tractor = new_tractor();
+        self.driving = false;
+        self.tool = Tool::Scythe;
+        self.swing_timer = 0.0;
+        self.wrecked = 0;
+        self.shot_wait = 0.0;
+        self.grenade_wait = 0.0;
+        engine.camera.yaw = -0.22;
+        engine.camera.pitch = -0.02;
+        engine.camera.near = 2.0;
+        engine.camera.far = 3600.0;
+        self.place_models(engine);
+        self.place_camera(engine);
+        engine.set_title(&self.title());
+    }
+
+    fn place_camera(&self, engine: &mut Engine) {
+        if self.driving {
+            let target = self.tractor.pos + Vec3::Y * 45.0;
+            engine.camera.follow(&engine.world, target, CAMERA_DRIVING);
+        } else if self.first_person {
+            engine.camera.pos = self.head();
+        } else {
+            let target = self.head() + Vec3::Y * CAMERA_RISE;
+            engine.camera.follow(&engine.world, target, CAMERA_ON_FOOT);
+        }
+    }
+
+    /// Fires a round along the crosshair: hits either the tractor/wheels or the world.
+    fn shoot(&mut self, engine: &mut Engine) -> usize {
+        let from = engine.camera.pos;
+        let dir = engine.camera.forward();
+        let parts = self.parts();
+        let in_world = raycast(&engine.world, from, dir, BULLET_REACH);
+        let world_dist = in_world.map_or(BULLET_REACH, |h| h.distance);
+        let on_model = engine.raycast_models(from, dir, world_dist, &[parts.person, parts.gun, parts.scythe]);
+        let mut knocked = 0;
+        let reach = match on_model {
+            Some(hit) => {
+                let at = from + dir * (hit.distance + 0.5);
+                for id in std::iter::once(parts.tractor).chain(parts.wheels) {
+                    let chips = engine.carve_model_sphere(id, at, BULLET_RADIUS, BULLET_POWER);
+                    if !chips.is_empty() {
+                        let sample: Vec<_> = chips.iter().step_by((chips.len() / 48).max(1)).copied().collect();
+                        engine.debris.burst_at(&sample, at, 140.0, &engine.palette);
+                        knocked += chips.len();
+                    }
+                }
+                hit.distance
+            }
+            None => {
+                if in_world.is_some() {
+                    let at = from + dir * (world_dist + 0.6);
+                    knocked = self.break_world(engine, at, BULLET_RADIUS, BULLET_POWER, 150.0);
+                }
+                world_dist
+            }
+        };
+        let muzzle = from + dir * 24.0;
+        let mut along = 0.0;
+        while along < (reach - 24.0).min(600.0) {
+            engine.debris.spawn_timed(muzzle + dir * along, dir * 260.0, [1.0, 0.92, 0.5], 0.04);
+            along += 28.0;
+        }
+        knocked
+    }
+
+    /// Spawns a lush golden straw & chaff scatter particle burst where wheat or foliage is cut.
+    fn scatter_cut_particles(&self, engine: &mut Engine, removed: &[(voxel_engine::IVec3, voxel_engine::Voxel)], origin: Vec3, sweep_dir: Vec3) {
+        if removed.is_empty() {
+            return;
+        }
+        let n = removed.len();
+        let sample: Vec<_> = removed.iter().step_by((n / 96).max(1)).copied().collect();
+        engine.debris.burst(&sample, origin, 130.0, &engine.palette);
+        // Extra swirling golden chaff & straw flecks flying upward and along the cut arc
+        let chaff_cols = [
+            [0.95, 0.82, 0.28],
+            [0.86, 0.72, 0.24],
+            [0.74, 0.60, 0.22],
+            [0.98, 0.88, 0.38],
+        ];
+        let extra = (n / 3).clamp(12, 72);
+        for i in 0..extra {
+            let (p, _) = removed[(i * 7) % n];
+            let a = (i as f32) * 2.39996;
+            let spread = Vec3::new(a.cos(), 0.7 + (i % 5) as f32 * 0.22, a.sin());
+            let vel = sweep_dir * 85.0 + spread * (55.0 + (i % 4) as f32 * 28.0);
+            engine.debris.spawn_timed(
+                p.as_vec3() + Vec3::splat(0.5),
+                vel,
+                chaff_cols[i % chaff_cols.len()],
+                0.55 + (i % 4) as f32 * 0.18,
+            );
+        }
+    }
+
+    /// Swings the handheld scythe in a wide horizontal arc, slicing wheat, grass & wildflowers
+    /// and scattering golden chaff & straw particles.
+    fn swing_scythe(&mut self, engine: &mut Engine) -> usize {
+        self.swing_timer = SCYTHE_SWING_TIME;
+        let from = engine.camera.pos;
+        let fwd = engine.camera.forward();
+        let right = engine.camera.right();
+        let mut all_removed = Vec::new();
+        // Sweep 5 spheres across a horizontal arc in front of the player (power = SOFT: cuts wheat/foliage only!)
+        for step in -2i32..=2 {
+            let frac = step as f32 * 0.5;
+            let center = from + fwd * (SCYTHE_REACH * (0.72 - frac.abs() * 0.14)) + right * (frac * 36.0) - Vec3::Y * 14.0;
+            let cut = engine.world.carve_sphere(center, SCYTHE_RADIUS, palette::SOFT, &engine.palette);
+            all_removed.extend(cut);
+        }
+        if all_removed.is_empty() {
+            return 0;
+        }
+        let n = all_removed.len();
+        let burst_origin = from + fwd * (SCYTHE_REACH * 0.65) - Vec3::Y * 14.0;
+        self.scatter_cut_particles(engine, &all_removed, burst_origin, -right + Vec3::Y * 0.45);
+        engine.settle(&all_removed);
+        self.wrecked += n;
+        n
+    }
+
+    fn break_world(&mut self, engine: &mut Engine, at: Vec3, radius: f32, power: u8, speed: f32) -> usize {
+        let removed = engine.world.carve_sphere(at, radius, power, &engine.palette);
+        if removed.is_empty() {
+            return 0;
+        }
+        let n = removed.len();
+        let sample: Vec<_> = removed.iter().step_by((n / 64).max(1)).copied().collect();
+        engine.debris.burst(&sample, at, speed, &engine.palette);
+        engine.settle(&removed);
+        self.wrecked += n;
+        n
+    }
+
+    fn explode(&mut self, engine: &mut Engine, at: Vec3) -> usize {
+        let parts = self.parts();
+        let mut dented = 0;
+        for id in std::iter::once(parts.tractor).chain(parts.wheels) {
+            let knocked = engine.carve_model_sphere(id, at, GRENADE_RADIUS, GRENADE_POWER);
+            if !knocked.is_empty() {
+                let sample: Vec<_> = knocked.iter().step_by((knocked.len() / 90).max(1)).copied().collect();
+                engine.debris.burst_at(&sample, at, 260.0, &engine.palette);
+                dented += knocked.len();
+            }
+        }
+        self.break_world(engine, at, GRENADE_RADIUS, GRENADE_POWER, 260.0) + dented
+    }
+
+    fn throw_grenade(&mut self, engine: &mut Engine) {
+        let aim = engine.camera.forward();
+        let mut body = Body::new(engine.camera.pos + aim * 26.0, Vec3::splat(4.5));
+        body.vel = aim * GRENADE_THROW + Vec3::Y * 95.0;
+        let model = engine.add_model(&models::grenade());
+        self.grenades.push(Grenade { body, model, fuse: GRENADE_FUSE });
+    }
+
+    fn update_grenades(&mut self, engine: &mut Engine, dt: f32) {
+        let mut blasts = Vec::new();
+        self.grenades.retain_mut(|g| {
+            let before = g.body.pos;
+            let wanted = g.body.vel * dt;
+            step_body(&engine.world, &mut g.body, GRAVITY, dt);
+            g.fuse -= dt;
+            let moved = g.body.pos - before;
+            let stopped = g.body.on_ground
+                || (moved.x - wanted.x).abs() > 0.05
+                || (moved.z - wanted.z).abs() > 0.05;
+            if stopped || g.fuse <= 0.0 || g.body.pos.y < LOST_BELOW {
+                engine.remove_model(g.model);
+                blasts.push(g.body.pos);
+                return false;
+            }
+            engine.set_model_transform(
+                g.model,
+                Transform { pos: g.body.pos - Vec3::new(4.0, 5.0, 4.0), yaw: g.fuse * 9.0, scale: 1.0 },
+            );
+            true
+        });
+        for at in blasts {
+            self.explode(engine, at);
+        }
+    }
+
+    fn step_tractor(&mut self, engine: &mut Engine, controls: Controls, dt: f32) -> usize {
+        // Pre-physics full-width crop mower sweep: clears soft wheat, grass tufts & wildflowers
+        // from ground level up to full wheat height BEFORE wheel raycasts or hull collisions run,
+        // so the tractor never climbs onto wheat or gets stuck (even starting from a dead standstill).
+        let prev_speed = self.tractor.speed();
+        let mut mowed_soft = Vec::new();
+        if controls.throttle.abs() > 0.01 || prev_speed.abs() > 1.0 {
+            let fwd = self.tractor.forward();
+            let yaw = (-fwd.x).atan2(-fwd.z);
+            let lead = if controls.throttle.abs() > 0.01 {
+                controls.throttle.signum() * 14.0
+            } else {
+                prev_speed.signum() * 14.0
+            };
+            let mow_center = self.tractor.pos - Vec3::Y * 16.0 + fwd * lead;
+            let mow_half = Vec3::new(68.0, 58.0, 106.0);
+            let mowed = engine.world.carve_oriented_box(mow_center, mow_half, yaw, palette::SOFT, &engine.palette);
+            mowed_soft = mowed.removed;
+        }
+
+        let ram_removed = self.tractor.step(&mut engine.world, &engine.palette, controls, GRAVITY, dt);
+
+        // Keep tractor inside world bounds
+        let size = engine.world.size().as_vec3();
+        let margin = TRACTOR_HALF.z + 8.0;
+        if self.tractor.pos.x < margin {
+            self.tractor.pos.x = margin;
+            self.tractor.vel.x = self.tractor.vel.x.max(0.0);
+        } else if self.tractor.pos.x > size.x - margin {
+            self.tractor.pos.x = size.x - margin;
+            self.tractor.vel.x = self.tractor.vel.x.min(0.0);
+        }
+        if self.tractor.pos.z < margin {
+            self.tractor.pos.z = margin;
+            self.tractor.vel.z = self.tractor.vel.z.max(0.0);
+        } else if self.tractor.pos.z > size.z - margin {
+            self.tractor.pos.z = size.z - margin;
+            self.tractor.vel.z = self.tractor.vel.z.min(0.0);
+        }
+        if self.tractor.pos.y < LOST_BELOW {
+            self.tractor.place(tractor_start_pos(), PI);
+        }
+
+        let speed = self.tractor.speed();
+        let fwd = self.tractor.forward() * if speed.abs() > 1.0 { speed.signum() } else { 1.0 };
+        let from = self.tractor.pos - Vec3::Y * 32.0 + fwd * 55.0;
+
+        if !mowed_soft.is_empty() {
+            self.scatter_cut_particles(engine, &mowed_soft, from, fwd + Vec3::Y * 0.45);
+            self.wrecked += mowed_soft.len();
+        }
+        if !ram_removed.is_empty() {
+            self.scatter_cut_particles(engine, &ram_removed, from, fwd + Vec3::Y * 0.4);
+            engine.settle(&ram_removed);
+            self.wrecked += ram_removed.len();
+        }
+        mowed_soft.len() + ram_removed.len()
+    }
+
+    fn toggle_tractor(&mut self, engine: &Engine) -> bool {
+        if !self.driving {
+            let apart = (self.player.pos - self.tractor.pos) * Vec3::new(1.0, 0.0, 1.0);
+            if apart.length() > ENTER_REACH {
+                return false;
+            }
+            self.driving = true;
+            return true;
+        }
+        let t = &self.tractor;
+        let forward = Vec3::new(t.forward().x, 0.0, t.forward().z).normalize_or(Vec3::NEG_Z);
+        let right = Vec3::new(-forward.z, 0.0, forward.x);
+        let base = t.pos - Vec3::Y * BODY_ORIGIN_Y;
+        let beside = TRACTOR_HALF.x + PLAYER_HALF.x + 10.0;
+        let beyond = TRACTOR_HALF.z + PLAYER_HALF.z + 10.0;
+        let up = Vec3::Y * (PLAYER_HALF.y + 4.0);
+        let spots = [
+            base + right * beside + up,
+            base - right * beside + up,
+            base - forward * beyond + up,
+            base + forward * beyond + up,
+        ];
+        let Some(&spot) = spots.iter().find(|&&s| !overlaps_solid(&engine.world, s, PLAYER_HALF)) else {
+            return false;
+        };
+        self.player = Body::new(spot, PLAYER_HALF);
+        self.player.step_height = 14.0;
+        self.driving = false;
+        true
+    }
+
+    fn keep_out_of_tractor(&mut self, world: &World) {
+        let t = &self.tractor;
+        let base = t.pos - Vec3::Y * BODY_ORIGIN_Y;
+        let forward = Vec3::new(t.forward().x, 0.0, t.forward().z).normalize_or(Vec3::NEG_Z);
+        let right = Vec3::new(-forward.z, 0.0, forward.x);
+        let d = self.player.pos - base;
+        if d.y - PLAYER_HALF.y > TRACTOR_HALF.y * 2.0 - 4.0 || d.y + PLAYER_HALF.y < 0.0 {
+            return;
+        }
+        let (side, along) = (d.dot(right), d.dot(-forward));
+        let deep_side = TRACTOR_HALF.x + PLAYER_HALF.x - side.abs();
+        let deep_along = TRACTOR_HALF.z + PLAYER_HALF.z - along.abs();
+        if deep_side <= 0.0 || deep_along <= 0.0 {
+            return;
+        }
+        let sideways = right * deep_side * if side < 0.0 { -1.0 } else { 1.0 };
+        let lengthways = -forward * deep_along * if along < 0.0 { -1.0 } else { 1.0 };
+        let pushes = if deep_side < deep_along { [sideways, lengthways] } else { [lengthways, sideways] };
+        let from = self.player.pos;
+        if let Some(&push) = pushes.iter().find(|&&p| !overlaps_solid(world, from + p, PLAYER_HALF)) {
+            self.player.pos += push;
+        }
+    }
+
+    fn update_on_foot(&mut self, engine: &mut Engine, dt: f32) {
+        let cam = engine.camera;
+        let mut walk = Vec3::ZERO;
+        for (key, dir) in [
+            (KeyCode::KeyW, cam.flat_forward()),
+            (KeyCode::KeyS, -cam.flat_forward()),
+            (KeyCode::KeyD, cam.right()),
+            (KeyCode::KeyA, -cam.right()),
+        ] {
+            if engine.input.key_down(key) {
+                walk += dir;
+            }
+        }
+        let walk = walk.normalize_or_zero() * WALK_SPEED;
+        self.player.vel.x = walk.x;
+        self.player.vel.z = walk.z;
+        if self.player.on_ground && engine.input.key_down(KeyCode::Space) {
+            self.player.vel.y = JUMP_SPEED;
+        }
+        step_body(&engine.world, &mut self.player, GRAVITY, dt);
+        self.keep_out_of_tractor(&engine.world);
+        self.step_tractor(engine, Controls { brake: true, ..Default::default() }, dt);
+        if self.player.pos.y < LOST_BELOW {
+            self.player = new_player();
+        }
+        let size = engine.world.size().as_vec3();
+        self.player.pos.x = self.player.pos.x.clamp(24.0, size.x - 24.0);
+        self.player.pos.z = self.player.pos.z.clamp(24.0, size.z - 24.0);
+
+        self.shot_wait -= dt;
+        self.grenade_wait -= dt;
+        self.swing_timer = (self.swing_timer - dt).max(0.0);
+        if engine.input.mouse_down(MouseButton::Left) && self.shot_wait <= 0.0 {
+            match self.tool {
+                Tool::Scythe => {
+                    self.shot_wait = SCYTHE_SWING_TIME;
+                    self.swing_scythe(engine);
+                }
+                Tool::Rifle => {
+                    self.shot_wait = SHOT_GAP;
+                    self.shoot(engine);
+                }
+            }
+        }
+        let throw = engine.input.mouse_pressed(MouseButton::Right) || engine.input.key_pressed(KeyCode::KeyG);
+        if throw && self.grenade_wait <= 0.0 {
+            self.grenade_wait = GRENADE_GAP;
+            self.throw_grenade(engine);
+        }
+    }
+
+    fn update_driving(&mut self, engine: &mut Engine, dt: f32) {
+        let axis = |plus: KeyCode, minus: KeyCode| {
+            engine.input.key_down(plus) as i32 as f32 - engine.input.key_down(minus) as i32 as f32
+        };
+        let controls = Controls {
+            throttle: axis(KeyCode::KeyW, KeyCode::KeyS),
+            steer: axis(KeyCode::KeyA, KeyCode::KeyD),
+            brake: engine.input.key_down(KeyCode::Space),
+        };
+        self.step_tractor(engine, controls, dt);
+    }
+
+    fn place_models(&self, engine: &mut Engine) {
+        let parts = self.parts();
+        let body = self.tractor.matrix()
+            * Mat4::from_translation(-(models::TRACTOR_GRID_ORIGIN + Vec3::Y * BODY_ORIGIN_Y));
+        engine.set_model_matrix(parts.tractor, body);
+        for i in 0..4 {
+            let wm = self.tractor.wheel_matrix(i) * Mat4::from_translation(-parts.wheel_half_grids[i]);
+            engine.set_model_matrix(parts.wheels[i], wm);
+        }
+        let show_body = !self.driving && !self.first_person;
+        let show_fp_scythe = !self.driving && self.first_person && self.tool == Tool::Scythe;
+        engine.set_model_visible(parts.person, show_body);
+        engine.set_model_visible(parts.gun, show_body && self.tool == Tool::Rifle);
+        engine.set_model_visible(parts.scythe, show_fp_scythe || (show_body && self.tool == Tool::Scythe));
+
+        if show_fp_scythe {
+            // Held first-person scythe in bottom-right view with smooth horizontal slash animation
+            let t = 1.0 - (self.swing_timer / SCYTHE_SWING_TIME).clamp(0.0, 1.0);
+            let slash = if self.swing_timer > 0.0 { (t * PI).sin() } else { 0.0 };
+            let cam_m = Mat4::from_translation(self.head())
+                * Mat4::from_rotation_y(engine.camera.yaw)
+                * Mat4::from_rotation_x(engine.camera.pitch);
+            let local = Mat4::from_translation(Vec3::new(14.0 - slash * 22.0, -14.0 + slash * 3.0, -24.0 - slash * 8.0))
+                * Mat4::from_rotation_y(0.35 + slash * 1.35)
+                * Mat4::from_rotation_x(-0.22)
+                * Mat4::from_rotation_z(-0.28 - slash * 0.35)
+                * Mat4::from_scale(Vec3::splat(1.25))
+                * Mat4::from_translation(-Vec3::new(13.0, 3.0, 18.0));
+            engine.set_model_matrix(parts.scythe, cam_m * local);
+        } else if show_body {
+            let feet = self.player.pos - Vec3::Y * PLAYER_HALF.y;
+            let yaw = engine.camera.yaw;
+            engine.set_model_transform(parts.person, Transform { pos: feet, yaw, scale: 5.8 });
+            let hand = Mat4::from_translation(feet)
+                * Mat4::from_rotation_y(yaw)
+                * Mat4::from_translation(Vec3::new(20.0, 58.0, -8.0))
+                * Mat4::from_rotation_x(engine.camera.pitch);
+            if self.tool == Tool::Rifle {
+                let gun = hand * Mat4::from_scale(Vec3::splat(5.2)) * Mat4::from_translation(-Vec3::new(1.0, 1.5, 9.0));
+                engine.set_model_matrix(parts.gun, gun);
+            } else {
+                let sc = hand * Mat4::from_scale(Vec3::splat(1.8)) * Mat4::from_translation(-Vec3::new(13.0, 3.0, 22.0));
+                engine.set_model_matrix(parts.scythe, sc);
+            }
+        }
+    }
+}
+
+impl Game for MicroYard {
+    fn init(&mut self, engine: &mut Engine) {
+        palette::setup_palette(&mut engine.palette);
+        engine.gravity = GRAVITY;
+        engine.set_time_of_day(10.8);
+        engine.day_length = DAY_LENGTH;
+        engine.ambient = 0.44;
+        engine.haze = 0.00022;
+        engine.haze_range = 600.0;
+        engine.clouds = 0.55;
+        engine.debris.size = 2.0;
+        self.reset(engine);
+    }
+
+    fn update(&mut self, engine: &mut Engine, dt: f32) {
+        if engine.input.key_pressed(KeyCode::KeyR) {
+            self.reset(engine);
+            return;
+        }
+        if engine.input.key_pressed(KeyCode::KeyT) {
+            self.paused_clock = !self.paused_clock;
+            engine.day_length = if self.paused_clock { 0.0 } else { DAY_LENGTH };
+        }
+        if engine.input.key_pressed(KeyCode::KeyV) {
+            self.first_person = !self.first_person;
+        }
+        if engine.input.key_pressed(KeyCode::Digit1) {
+            self.tool = Tool::Scythe;
+        } else if engine.input.key_pressed(KeyCode::Digit2) {
+            self.tool = Tool::Rifle;
+        } else if engine.input.key_pressed(KeyCode::KeyQ) {
+            self.tool = match self.tool {
+                Tool::Scythe => Tool::Rifle,
+                Tool::Rifle => Tool::Scythe,
+            };
+        }
+        let scrub = engine.input.key_down(KeyCode::BracketRight) as i32 as f32
+            - engine.input.key_down(KeyCode::BracketLeft) as i32 as f32;
+        if scrub != 0.0 {
+            let t = engine.time_of_day;
+            engine.set_time_of_day(t + scrub * CLOCK_SPEED * dt);
+        }
+
+        let look = engine.input.mouse_delta() * 0.0025;
+        engine.camera.look(-look.x, -look.y);
+
+        if engine.input.key_pressed(KeyCode::KeyE) {
+            self.toggle_tractor(engine);
+        }
+        if self.driving {
+            self.update_driving(engine, dt);
+        } else {
+            self.update_on_foot(engine, dt);
+        }
+        self.update_grenades(engine, dt);
+        self.place_models(engine);
+        self.place_camera(engine);
+        engine.set_title(&self.title());
+    }
+}
+
+fn config() -> Config {
+    Config {
+        title: "Micro Yard".into(),
+        world_chunks: courtyard::WORLD_CHUNKS,
+        debris_cap: 5000,
+    }
+}
+
+fn main() {
+    voxel_engine::run(config(), MicroYard::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tractor_is_drivable_shootable_and_renders_cleanly() {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+
+        // Settle the tractor on the ground for a few ticks
+        for _ in 0..10 {
+            game.step_tractor(&mut engine, Controls { brake: true, ..Default::default() }, 1.0 / 60.0);
+        }
+        game.place_models(&mut engine);
+        game.place_camera(&mut engine);
+
+        // Render preview snapshot before shooting/driving
+        if let Some(img) = voxel_engine::snapshot(&mut engine, 960, 540) {
+            assert_eq!(img.len(), 960 * 540);
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+            let _ = voxel_engine::save_bmp(&dir.join("micro-yard-start.bmp"), 960, 540, &img);
+        }
+
+        // Shoot at the tractor with the rifle and verify cubes chip off it
+        game.tool = Tool::Rifle;
+        let knocked = game.shoot(&mut engine);
+        assert!(knocked > 5, "expected cubes chipped off tractor, got {knocked}");
+
+        // Slash wheat strands with the scythe and verify wheat is cut + scatter particles spawn
+        game.tool = Tool::Scythe;
+        game.player.pos = Vec3::new(624.0, courtyard::terrain_y(624, 760) as f32 + 52.01, 760.0);
+        engine.camera.pos = game.head();
+        engine.camera.yaw = -PI * 0.5; // look +X into tall wheat field
+        engine.camera.pitch = -0.2;
+        let wheat_cut = game.swing_scythe(&mut engine);
+        assert!(wheat_cut > 10, "expected scythe to cut wheat strands, got {wheat_cut}");
+        assert!(!engine.debris.is_empty(), "expected golden wheat scatter particles");
+
+        // Climb into the tractor and drive into the wheat field — verify tractor mows wheat!
+        game.player.pos = game.tractor.pos + Vec3::new(-90.0, 0.0, 0.0);
+        assert!(game.toggle_tractor(&engine), "should climb into tractor");
+        assert!(game.driving);
+
+        let before = game.tractor.pos;
+        let mut mowed_total = 0;
+        for _ in 0..90 {
+            mowed_total += game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, 1.0 / 60.0);
+        }
+        let moved = (game.tractor.pos - before).length();
+        assert!(moved > 120.0, "tractor got stuck in wheat: moved={moved}");
+        assert!(mowed_total > 500, "tractor should mow wheat cleanly as it drives through the field, got {mowed_total}");
+        assert!(game.tractor.speed() > 80.0, "tractor should keep full driving speed through wheat, got {}", game.tractor.speed());
+
+        // Climb back out
+        assert!(game.toggle_tractor(&engine), "should climb out of tractor");
+        assert!(!game.driving);
+    }
+}

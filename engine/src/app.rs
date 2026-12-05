@@ -16,7 +16,7 @@ use crate::engine::{ticks_for_frame, Config, Engine, FpsMeter, Game, TICK};
 use crate::renderer::Renderer;
 
 /// Chunks re-meshed per frame while the game runs.
-const REMESH_PER_FRAME: usize = 4;
+const REMESH_PER_FRAME: usize = 8;
 
 /// Everything that exists only while there is a window.
 struct Screen {

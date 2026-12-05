@@ -178,6 +178,9 @@ fn push_quad(
 
 /// Meshes one world chunk. Positions are relative to the chunk's corner.
 pub fn mesh_chunk(world: &World, chunk: IVec3, palette: &Palette) -> Mesh {
+    if world.chunk_is_empty(chunk) {
+        return Mesh::default();
+    }
     mesh_region(|p| world.get(p), chunk * CHUNK, IVec3::splat(CHUNK), palette)
 }
 
