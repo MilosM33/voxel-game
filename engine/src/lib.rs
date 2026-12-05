@@ -18,7 +18,7 @@ pub use mesher::{append_box, append_transformed, mesh_chunk, mesh_grid, mesh_reg
 pub use model::{Transform, VoxelGrid};
 pub use debris::{Debris, Particle, DEBRIS_LIFE, DEBRIS_SIZE};
 pub use physics::{overlaps_solid, step_body, Body};
-pub use raycast::{raycast, Hit};
+pub use raycast::{raycast, raycast_grid, Hit};
 pub use app::run;
 pub use camera::Camera;
 pub use engine::{ticks_for_frame, Config, Engine, Game, ModelId, TICK};
