@@ -12,7 +12,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-use crate::engine::{ticks_for_frame, Config, Engine, Game, TICK};
+use crate::engine::{ticks_for_frame, Config, Engine, FpsMeter, Game, TICK};
 use crate::renderer::Renderer;
 
 /// Chunks re-meshed per frame while the game runs.
@@ -122,6 +122,7 @@ struct App<G: Game> {
     screen: Option<Screen>,
     last_frame: Instant,
     accumulator: f32,
+    fps: FpsMeter,
     error: Option<String>,
 }
 
@@ -137,6 +138,7 @@ impl<G: Game> App<G> {
         let now = Instant::now();
         let frame_dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
+        self.engine.set_fps(self.fps.frame(frame_dt));
         for _ in 0..ticks_for_frame(&mut self.accumulator, frame_dt) {
             self.game.update(&mut self.engine, TICK);
             self.engine.step_effects(TICK);
@@ -235,6 +237,7 @@ pub fn run(config: Config, mut game: impl Game + 'static) {
         screen: None,
         last_frame: Instant::now(),
         accumulator: 0.0,
+        fps: FpsMeter::default(),
         error: None,
     };
     let event_loop = EventLoop::new().expect("could not start the window system");

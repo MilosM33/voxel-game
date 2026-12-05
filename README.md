@@ -106,6 +106,7 @@ fn main() {
 
 The engine draws the world, models (`engine.add_model`) and debris itself. A voxel breaks
 when the `power` of a dig or blast is at least its hardness; hardness `UNBREAKABLE` never breaks.
+The frames-per-second number in the top-left corner is on by default; set `engine.show_fps = false` to hide it.
 
 - **Falling parts.** After removing cubes, call `engine.settle(&removed)`. Whatever is no
   longer connected to the ground (the bottom layer, or a voxel type marked with

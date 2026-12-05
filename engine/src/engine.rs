@@ -37,6 +37,69 @@ pub fn ticks_for_frame(accumulator: &mut f32, frame_dt: f32) -> u32 {
     }
 }
 
+/// Measures drawn frames per second, averaged over about half a second so the
+/// number holds still long enough to read.
+#[derive(Default)]
+pub(crate) struct FpsMeter {
+    frames: u32,
+    time: f32,
+    fps: f32,
+}
+
+impl FpsMeter {
+    /// How long frames are counted before the number is refreshed, in seconds.
+    const WINDOW: f32 = 0.5;
+
+    /// Call once per drawn frame with the seconds since the previous one.
+    /// Returns the latest measurement (0 until the first half second is over).
+    pub(crate) fn frame(&mut self, frame_dt: f32) -> f32 {
+        if frame_dt.is_finite() && frame_dt > 0.0 {
+            self.frames += 1;
+            self.time += frame_dt;
+        }
+        if self.time >= Self::WINDOW {
+            self.fps = self.frames as f32 / self.time;
+            self.frames = 0;
+            self.time = 0.0;
+        }
+        self.fps
+    }
+}
+
+/// The digits 0-9 as 3x5 pictures: five rows from the top, three bits each, left bit first.
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b001, 0b001, 0b001],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+/// Columns from one digit to the next: three for the digit and one empty.
+const DIGIT_PITCH: u32 = 4;
+
+/// The lit cells, as (column, row) from the top left, that spell `fps` as a whole
+/// number without leading zeros. Anything above 999 is shown as 999.
+pub fn fps_cells(fps: f32) -> Vec<(u32, u32)> {
+    // `as` turns NaN and negatives into 0.
+    let number = (fps.round() as u32).min(999);
+    let mut cells = Vec::new();
+    for (i, digit) in number.to_string().bytes().enumerate() {
+        for (row, bits) in DIGITS[(digit - b'0') as usize].into_iter().enumerate() {
+            for col in 0..3 {
+                if bits & (0b100 >> col) != 0 {
+                    cells.push((i as u32 * DIGIT_PITCH + col, row as u32));
+                }
+            }
+        }
+    }
+    cells
+}
+
 /// A game. The engine draws the world, models and debris; a game only changes them.
 pub trait Game {
     /// Called once before the window opens: set up the palette, build the world, add models.
@@ -135,6 +198,9 @@ pub struct Engine {
     pub haze_range: f32,
     /// Whether to draw a small cross at the centre of the screen.
     pub crosshair: bool,
+    /// Whether to draw the frames-per-second number in the top-left corner of the screen.
+    pub show_fps: bool,
+    fps: f32,
     models: HashMap<u32, Model>,
     chunks: Vec<LooseChunk>,
     next_model: u32,
@@ -159,6 +225,8 @@ impl Engine {
             haze: 0.0,
             haze_range: 200.0,
             crosshair: true,
+            show_fps: true,
+            fps: 0.0,
             models: HashMap::new(),
             chunks: Vec::new(),
             next_model: 0,
@@ -421,9 +489,19 @@ impl Engine {
         self.quit = true;
     }
 
+    /// Frames drawn per second, measured by the window loop over the last half second.
+    pub fn fps(&self) -> f32 {
+        self.fps
+    }
+
+    pub(crate) fn set_fps(&mut self, fps: f32) {
+        self.fps = fps;
+    }
+
     /// The small things that change every frame, as one mesh in world coordinates:
-    /// debris and the crosshair. Terrain and models have meshes of their own.
-    pub fn dynamic_mesh(&self) -> Mesh {
+    /// debris, the crosshair and the FPS number. Terrain and models have meshes of
+    /// their own. `width` and `height` are the size of the picture in pixels.
+    pub fn dynamic_mesh(&self, width: u32, height: u32) -> Mesh {
         let mut mesh = Mesh::default();
         for p in self.debris.particles() {
             append_box(&mut mesh, p.pos, self.debris.size, p.color);
@@ -431,31 +509,57 @@ impl Engine {
         if self.crosshair {
             self.append_crosshair(&mut mesh);
         }
+        if self.show_fps {
+            self.append_fps(&mut mesh, width, height);
+        }
         mesh
     }
 
-    /// A small white plus sign floating just in front of the camera.
-    /// Its vertices carry a zero normal, which the shader draws unlit and unfogged.
-    fn append_crosshair(&self, mesh: &mut Mesh) {
+    /// A flat rectangle just in front of the camera, for things drawn onto the screen.
+    /// `x` and `y` are its centre and `w` and `h` its half size, as fractions of half
+    /// the view height: (0, 0) is the centre of the screen and y = 1 its top edge.
+    /// The vertices carry a zero normal, which the shader draws unlit and unfogged.
+    fn append_overlay(&self, mesh: &mut Mesh, (x, y): (f32, f32), (w, h): (f32, f32), color: [f32; 3]) {
         let cam = &self.camera;
         let forward = cam.forward();
         let right = cam.right();
         let up = right.cross(forward);
         let dist = cam.near * 4.0;
-        let centre = cam.pos + forward * dist;
-        // Sizes are fractions of the view height at that distance.
         let unit = dist * (cam.fov_y * 0.5).tan();
-        let (long, thin) = (unit * 0.022, unit * 0.003);
-        for (w, h) in [(long, thin), (thin, long)] {
-            let first = mesh.vertices.len() as u32;
-            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                mesh.vertices.push(Vertex {
-                    pos: (centre + right * (w * sx) + up * (h * sy)).to_array(),
-                    normal: [0.0; 3],
-                    color: [1.0; 3],
-                });
-            }
-            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        let centre = cam.pos + forward * dist + (right * x + up * y) * unit;
+        let first = mesh.vertices.len() as u32;
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            mesh.vertices.push(Vertex {
+                pos: (centre + (right * (w * sx) + up * (h * sy)) * unit).to_array(),
+                normal: [0.0; 3],
+                color,
+            });
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+
+    /// A small white plus sign at the centre of the screen.
+    fn append_crosshair(&self, mesh: &mut Mesh) {
+        let (long, thin) = (0.022, 0.003);
+        for size in [(long, thin), (thin, long)] {
+            self.append_overlay(mesh, (0.0, 0.0), size, [1.0; 3]);
+        }
+    }
+
+    /// The FPS number in pale yellow in the top-left corner, one square per lit cell.
+    /// Cells are a whole number of pixels so the digits stay crisp at any window size.
+    fn append_fps(&self, mesh: &mut Mesh, width: u32, height: u32) {
+        let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+        let cell = (height / 180.0).round().max(1.0);
+        let margin = cell * 3.0;
+        // One pixel as a fraction of half the view height.
+        let pixel = 2.0 / height;
+        for (col, row) in fps_cells(self.fps) {
+            let x = margin + (col as f32 + 0.5) * cell;
+            let y = margin + (row as f32 + 0.5) * cell;
+            let centre = ((x - width * 0.5) * pixel, (height * 0.5 - y) * pixel);
+            let half = cell * 0.5 * pixel;
+            self.append_overlay(mesh, centre, (half, half), [1.0, 0.95, 0.55]);
         }
     }
 }
@@ -467,6 +571,7 @@ mod tests {
     fn engine() -> Engine {
         let mut e = Engine::new(&Config::default());
         e.crosshair = false;
+        e.show_fps = false;
         e
     }
 
@@ -500,8 +605,93 @@ mod tests {
     }
 
     #[test]
+    fn fps_meter_averages_over_half_a_second() {
+        let mut meter = FpsMeter::default();
+        // Nothing to show until the first half second has been counted.
+        for _ in 0..29 {
+            assert_eq!(meter.frame(1.0 / 60.0), 0.0);
+        }
+        for _ in 0..3 {
+            meter.frame(1.0 / 60.0);
+        }
+        assert!((meter.frame(1.0 / 60.0) - 60.0).abs() < 0.5);
+        // One slow frame does not move the number; it only counts in the next average.
+        assert!((meter.frame(0.1) - 60.0).abs() < 0.5);
+        let mut fps = 0.0;
+        for _ in 0..40 {
+            fps = meter.frame(0.1);
+        }
+        assert!((fps - 10.0).abs() < 0.1, "fps {fps}");
+        // Broken frame times are ignored.
+        assert_eq!(meter.frame(f32::NAN), fps);
+        assert_eq!(meter.frame(-1.0), fps);
+    }
+
+    /// The picture `fps_cells` makes, as text: '#' for a lit cell.
+    fn spelled(fps: f32) -> Vec<String> {
+        let cells = fps_cells(fps);
+        let width = cells.iter().map(|c| c.0 + 1).max().unwrap();
+        (0..5).map(|row| (0..width).map(|col| if cells.contains(&(col, row)) { '#' } else { '.' }).collect()).collect()
+    }
+
+    #[test]
+    fn fps_digits_are_laid_out_left_to_right() {
+        assert_eq!(spelled(0.0), ["###", "#.#", "#.#", "#.#", "###"]);
+        assert_eq!(spelled(7.0), ["###", "..#", "..#", "..#", "..#"]);
+        assert_eq!(spelled(60.0), ["###.###", "#...#.#", "###.#.#", "#.#.#.#", "###.###"]);
+        assert_eq!(spelled(144.0), [".#..#.#.#.#", "##..#.#.#.#", ".#..###.###", ".#....#...#", "###...#...#"]);
+        // Rounded to the nearest whole number, and never more than three digits.
+        assert_eq!(fps_cells(59.6), fps_cells(60.0));
+        assert_eq!(fps_cells(1000.0), fps_cells(999.0));
+        assert_eq!(fps_cells(1e9), fps_cells(999.0));
+        assert_eq!(fps_cells(f32::NAN), fps_cells(0.0));
+        assert_eq!(fps_cells(-5.0), fps_cells(0.0));
+        // No cell is listed twice.
+        let mut cells = fps_cells(888.0);
+        let count = cells.len();
+        cells.sort();
+        cells.dedup();
+        assert_eq!((count, cells.len()), (39, 39));
+    }
+
+    #[test]
+    fn fps_number_sits_in_the_top_left_corner_at_any_shape_of_window() {
+        let mut e = engine();
+        e.show_fps = true;
+        e.set_fps(144.0);
+        e.camera.pos = Vec3::new(1.0, 2.0, 3.0);
+        e.camera.yaw = 1.0;
+        e.camera.pitch = -0.4;
+        assert_eq!(e.fps(), 144.0);
+        for (w, h) in [(1280, 720), (720, 1280), (2560, 1080), (128, 128)] {
+            let m = e.dynamic_mesh(w, h);
+            assert_eq!(m.vertices.len(), fps_cells(144.0).len() * 4);
+            let view_proj = e.camera.view_proj(w as f32 / h as f32);
+            let cell = (h as f32 / 180.0).round().max(1.0);
+            let (mut left, mut top) = (f32::MAX, f32::MAX);
+            for v in &m.vertices {
+                assert_eq!(v.normal, [0.0; 3]);
+                let clip = view_proj * Vec3::from(v.pos).extend(1.0);
+                assert!(clip.w > e.camera.near);
+                // Where the corner lands, in pixels from the top left.
+                let x = (clip.x / clip.w * 0.5 + 0.5) * w as f32;
+                let y = (0.5 - clip.y / clip.w * 0.5) * h as f32;
+                // On the cell grid, three cells in from the corner, 11 cells wide and 5 high.
+                assert!((x / cell - (x / cell).round()).abs() < 0.02, "{w}x{h}: x {x}");
+                assert!((y / cell - (y / cell).round()).abs() < 0.02, "{w}x{h}: y {y}");
+                assert!(x < cell * 14.1 && y < cell * 8.1, "{w}x{h}: {x}, {y}");
+                left = left.min(x);
+                top = top.min(y);
+            }
+            assert!((left - cell * 3.0).abs() < 0.05 && (top - cell * 3.0).abs() < 0.05, "{w}x{h}: {left}, {top}");
+        }
+        e.show_fps = false;
+        assert!(e.dynamic_mesh(1280, 720).vertices.is_empty());
+    }
+
+    #[test]
     fn empty_scene_draws_nothing_dynamic() {
-        assert!(engine().dynamic_mesh().vertices.is_empty());
+        assert!(engine().dynamic_mesh(1280, 720).vertices.is_empty());
     }
 
     fn drawn(e: &Engine) -> Vec<(u64, usize, Mat4)> {
@@ -520,7 +710,7 @@ mod tests {
         assert!(d[0].2.transform_point3(Vec3::ZERO).distance(Vec3::new(9.5, 5.0, 9.5)) < 1e-5);
         assert!(d[0].2.transform_point3(Vec3::ONE).distance(Vec3::new(10.0, 5.5, 10.0)) < 1e-5);
         // models are no longer part of the per-frame mesh
-        assert!(e.dynamic_mesh().vertices.is_empty());
+        assert!(e.dynamic_mesh(1280, 720).vertices.is_empty());
     }
 
     #[test]
@@ -614,7 +804,7 @@ mod tests {
         let mut e = engine();
         e.debris.spawn(Vec3::ONE, Vec3::ZERO, [1.0, 0.0, 0.0]);
         e.debris.spawn(Vec3::ONE, Vec3::ZERO, [1.0, 0.0, 0.0]);
-        let m = e.dynamic_mesh();
+        let m = e.dynamic_mesh(1280, 720);
         assert_eq!((m.vertices.len(), m.indices.len()), (48, 72));
         assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
     }
@@ -625,7 +815,7 @@ mod tests {
         e.crosshair = true;
         e.camera.pos = Vec3::new(1.0, 2.0, 3.0);
         e.camera.yaw = 1.0;
-        let m = e.dynamic_mesh();
+        let m = e.dynamic_mesh(1280, 720);
         assert!(!m.vertices.is_empty());
         for v in &m.vertices {
             let to = Vec3::from(v.pos) - e.camera.pos;

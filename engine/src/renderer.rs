@@ -1,7 +1,7 @@
 //! Draws an [`Engine`] with wgpu in three passes: a shadow map seen from the sun,
 //! the scene with those shadows, and a full-screen pass adding sunlit haze.
-//! Terrain has one mesh per chunk, each model has its own, and debris and the
-//! crosshair share one mesh rebuilt every frame.
+//! Terrain has one mesh per chunk, each model has its own, and debris, the
+//! crosshair and the FPS number share one mesh rebuilt every frame.
 
 use std::collections::HashMap;
 
@@ -482,7 +482,7 @@ impl Renderer {
         self.models.retain(|id, _| engine.has_model(*id));
         self.instances.write(&self.device, &self.queue, bytemuck::cast_slice(&matrices));
 
-        let dynamic = engine.dynamic_mesh();
+        let dynamic = engine.dynamic_mesh(targets.width, targets.height);
         self.dynamic_vertices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.vertices));
         self.dynamic_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.indices));
 
@@ -867,6 +867,49 @@ mod snapshot_tests {
         assert!(!is_red(&pixels[64 * 128 + 64]) && pixels.iter().any(is_red));
         engine.set_model_visible(id, false);
         assert!(!snapshot(&engine, 128, 128).unwrap().iter().any(is_red));
+    }
+
+    /// Pale yellow, as the FPS number is drawn; nothing else in these pictures is.
+    fn is_fps_colour(p: &[u8; 4]) -> bool {
+        p[0] > 240 && p[1] > 225 && (100..180).contains(&p[2])
+    }
+
+    #[test]
+    fn fps_number_is_drawn_in_the_top_left_corner_when_switched_on() {
+        let (w, h) = (1280u32, 720u32);
+        let mut engine = Engine::new(&Default::default());
+        engine.crosshair = false;
+        engine.palette.set(1, [70, 160, 60], 1);
+        for x in 0..64 {
+            for z in 0..64 {
+                engine.world.set(IVec3::new(x, 0, z), 1);
+            }
+        }
+        engine.camera.pos = Vec3::new(32.0, 6.0, 40.0);
+        engine.camera.pitch = -0.3;
+        engine.set_fps(144.0);
+        // Haze is on to check that the air does not wash the number out.
+        engine.haze = 0.03;
+        engine.haze_range = 40.0;
+        let Some(shown) = snapshot(&engine, w, h) else {
+            eprintln!("no GPU available: skipping the FPS render test");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
+        save_bmp(&dir.join("fps.bmp"), w, h, &shown).unwrap();
+        let count = |pixels: &[[u8; 4]], corner: bool| {
+            let in_corner = |i: usize| (i as u32 % w) < 80 && (i as u32 / w) < 40;
+            pixels.iter().enumerate().filter(|(i, p)| in_corner(*i) == corner && is_fps_colour(p)).count()
+        };
+        // "144" is 26 lit cells of 4x4 pixels, all inside the corner.
+        assert_eq!((count(&shown, true), count(&shown, false)), (26 * 16, 0));
+        // The first lit cell of the "1": its top row is ".#.", three cells in from the corner.
+        assert!(is_fps_colour(&shown[(13 * w + 17) as usize]), "pixel {:?}", shown[(13 * w + 17) as usize]);
+        assert!(!is_fps_colour(&shown[(13 * w + 13) as usize]));
+
+        engine.show_fps = false;
+        let hidden = snapshot(&engine, w, h).unwrap();
+        assert_eq!((count(&hidden, true), count(&hidden, false)), (0, 0));
     }
 
     #[test]
