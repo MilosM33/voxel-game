@@ -229,6 +229,7 @@ impl<G: Game> ApplicationHandler for App<G> {
 
 /// Opens a window and runs `game` until the window is closed or the game quits.
 pub fn run(config: Config, mut game: impl Game + 'static) {
+    println!("Hello, world!");
     let mut engine = Engine::new(&config);
     game.init(&mut engine);
     let mut app = App {
