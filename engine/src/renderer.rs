@@ -151,6 +151,18 @@ fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::Bi
     }
 }
 
+/// True when `chunk`'s centre is within `radius_chunks` of `eye` on the ground plane.
+fn chunk_xz_within(chunk: IVec3, eye: Vec3, radius_chunks: i32) -> bool {
+    if radius_chunks < 0 {
+        return false;
+    }
+    let reach = radius_chunks as f32 * CHUNK as f32;
+    let centre = (chunk * CHUNK).as_vec3() + Vec3::splat(CHUNK as f32 * 0.5);
+    let dx = centre.x - eye.x;
+    let dz = centre.z - eye.z;
+    dx * dx + dz * dz <= reach * reach
+}
+
 impl Renderer {
     /// `format` is the format of the final target that `draw` will be given.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Self {
@@ -493,15 +505,6 @@ impl Renderer {
         self.targets = Some(Targets { color, depth, haze_inputs, width, height });
     }
 
-    /// Rebuilds the meshes of up to `max` chunks whose voxels changed.
-    /// Spreading this over frames is what keeps a big blast from stalling the game.
-    pub fn remesh(&mut self, world: &mut World, palette: &Palette, max: usize) {
-        for chunk in world.take_dirty(max) {
-            self.remesh_chunk(world, palette, chunk);
-        }
-        self.flush_clusters();
-    }
-
     pub fn rendered_chunk_voxels(&self) -> usize {
         self.chunk_rendered_voxels
     }
@@ -509,11 +512,7 @@ impl Renderer {
     /// Throws away all chunk meshes and builds every one from scratch,
     /// leaving the world's change tracking alone.
     pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
-        self.chunk_meshes.clear();
-        self.clusters.clear();
-        self.dirty_clusters.clear();
-        self.chunk_rendered_voxels = 0;
-        self.shadow_dirty = true;
+        self.discard_chunk_meshes();
         let size = world.size_chunks();
         for y in 0..size.y {
             for z in 0..size.z {
@@ -523,6 +522,119 @@ impl Renderer {
             }
         }
         self.flush_clusters();
+    }
+
+    /// Keeps CPU meshes and GPU cluster buffers only for chunks near `eye`.
+    ///
+    /// `load_chunks` is how far (in chunks, measured on x/z) missing terrain is
+    /// built. `evict_chunks` is farther, so a chunk is not dropped the instant
+    /// it crosses the load radius. On `reset` every mesh is thrown away first
+    /// — the world was replaced — and the whole neighbourhood is built.
+    /// Otherwise at most `dirty_budget` edited chunks and `stream_budget` newly
+    /// entered chunks are built. Edited chunks outside the evict radius leave
+    /// the dirty queue without a mesh; they are built from the current voxels
+    /// when the camera comes back.
+    pub fn retain_near(
+        &mut self,
+        world: &mut World,
+        palette: &Palette,
+        eye: Vec3,
+        load_chunks: i32,
+        evict_chunks: i32,
+        dirty_budget: usize,
+        stream_budget: usize,
+        reset: bool,
+    ) {
+        if reset {
+            self.discard_chunk_meshes();
+        } else {
+            self.evict_beyond(eye, evict_chunks);
+            for chunk in world.take_dirty(dirty_budget) {
+                if chunk_xz_within(chunk, eye, evict_chunks) {
+                    self.remesh_chunk(world, palette, chunk);
+                }
+            }
+        }
+        let budget = if reset { usize::MAX } else { stream_budget };
+        self.stream_missing(world, palette, eye, load_chunks, budget);
+        if reset {
+            // The neighbourhood was just built from the voxels. Drop the
+            // launch backlog so later frames do not mesh the rest of the map.
+            world.take_dirty(usize::MAX);
+        }
+        self.flush_clusters();
+    }
+
+    fn discard_chunk_meshes(&mut self) {
+        self.chunk_meshes.clear();
+        self.clusters.clear();
+        self.dirty_clusters.clear();
+        self.chunk_rendered_voxels = 0;
+        self.shadow_dirty = true;
+    }
+
+    fn evict_beyond(&mut self, eye: Vec3, evict_chunks: i32) {
+        let stale: Vec<IVec3> = self
+            .chunk_meshes
+            .keys()
+            .copied()
+            .filter(|chunk| !chunk_xz_within(*chunk, eye, evict_chunks))
+            .collect();
+        for chunk in stale {
+            let cc = chunk >> CLUSTER_SHIFT;
+            if let Some(old) = self.chunk_meshes.remove(&chunk) {
+                self.chunk_rendered_voxels -= old.rendered_voxels;
+                self.dirty_clusters.insert(cc);
+                self.shadow_dirty = true;
+            }
+        }
+    }
+
+    /// Builds up to `budget` non-empty chunks inside `load_chunks` that have no mesh yet.
+    /// Nearer rings are filled first so the ground under the camera appears before the horizon.
+    fn stream_missing(
+        &mut self,
+        world: &World,
+        palette: &Palette,
+        eye: Vec3,
+        load_chunks: i32,
+        budget: usize,
+    ) {
+        if budget == 0 || load_chunks < 0 {
+            return;
+        }
+        let size = world.size_chunks();
+        let cx = (eye.x / CHUNK as f32).floor() as i32;
+        let cz = (eye.z / CHUNK as f32).floor() as i32;
+        let mut built = 0;
+        for ring in 0..=load_chunks {
+            let outer = ring * ring;
+            let inner = if ring == 0 { -1 } else { (ring - 1) * (ring - 1) };
+            for dz in -ring..=ring {
+                for dx in -ring..=ring {
+                    let d2 = dx * dx + dz * dz;
+                    if d2 > outer || d2 <= inner {
+                        continue;
+                    }
+                    let x = cx + dx;
+                    let z = cz + dz;
+                    if x < 0 || z < 0 || x >= size.x || z >= size.z {
+                        continue;
+                    }
+                    for y in 0..size.y {
+                        let chunk = IVec3::new(x, y, z);
+                        if world.chunk_is_empty(chunk) || self.chunk_meshes.contains_key(&chunk) {
+                            continue;
+                        }
+                        self.remesh_chunk(world, palette, chunk);
+                        built += 1;
+                        if built >= budget {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn remesh_chunk(&mut self, world: &World, palette: &Palette, chunk: IVec3) {
@@ -1404,5 +1516,52 @@ mod snapshot_tests {
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
         eprintln!("2560x1440 steady-state frame time (with sky LUT + HDR beams): {ms:.2} ms ({:.1} fps)", 1000.0 / ms);
         assert!(ms < 16.6, "frame time {ms:.2} ms exceeds 60 Hz budget");
+    }
+
+    /// A wide world must not keep a mesh for every chunk. Only the neighbourhood
+    /// around the camera stays resident, and edits past that neighbourhood do not
+    /// grow the mesh back.
+    #[test]
+    fn retain_near_bounds_mesh_residency_to_the_camera() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU available: skipping residency test");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default())) else {
+            eprintln!("no GPU available: skipping residency test");
+            return;
+        };
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+
+        let chunks = IVec3::new(96, 2, 96);
+        let mut world = World::new(chunks);
+        for z in 0..chunks.z * CHUNK {
+            for x in 0..chunks.x * CHUNK {
+                world.set(IVec3::new(x, 0, z), 1);
+            }
+        }
+        let columns = (chunks.x * chunks.z) as usize;
+        let centre = Vec3::new(48.0 * CHUNK as f32 + 16.0, 20.0, 48.0 * CHUNK as f32 + 16.0);
+        renderer.retain_near(&mut world, &Palette::new(), centre, 6, 8, 0, 0, true);
+        let near = renderer.chunk_meshes.len();
+        assert!(near > 40 && near < 400, "resident {near}, world columns {columns}");
+        assert!(near < columns / 4, "resident {near} is too close to the whole map ({columns})");
+        assert!(renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
+        assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
+        assert_eq!(world.dirty_count(), 0, "the launch backlog must not keep meshing the rest of the map");
+
+        let corner = Vec3::new(16.0, 20.0, 16.0);
+        renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 0, usize::MAX, false);
+        assert!(renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
+        assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
+        assert!(renderer.chunk_meshes.len() < 400);
+
+        // An edit beside the camera is rebuilt. An edit far away is not given a mesh.
+        world.set(IVec3::new(4, 0, 4), 1);
+        world.set(IVec3::new(48 * CHUNK + 4, 0, 48 * CHUNK + 4), 1);
+        renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 32, 0, false);
+        assert!(renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
+        assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
     }
 }

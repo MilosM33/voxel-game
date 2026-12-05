@@ -894,8 +894,9 @@ mod tests {
         assert!(!game.driving);
     }
 
-    /// Pictures of the enlarged yard. The full mesh does not fit in memory, so each
-    /// shot is a crop of the built world — wide enough to show several fields.
+    /// Pictures of the enlarged yard. `snapshot` meshes every chunk it is given,
+    /// so each shot is a crop wide enough to show several fields. The window
+    /// itself only keeps meshes near the camera.
     #[test]
     fn enlarged_yard_snapshots() {
         use voxel_engine::IVec3;
