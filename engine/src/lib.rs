@@ -15,7 +15,7 @@ pub mod world;
 
 pub use glam::{IVec3, Mat4, Quat, Vec2, Vec3};
 pub use palette::{Palette, UNBREAKABLE};
-pub use world::{Voxel, World, CHUNK, EMPTY};
+pub use world::{RamResult, Voxel, World, CHUNK, EMPTY};
 pub use mesher::{append_box, append_transformed, mesh_chunk, mesh_grid, mesh_region, Mesh, Vertex};
 pub use model::{Transform, VoxelGrid};
 pub use debris::{Debris, Particle, DEBRIS_LIFE, DEBRIS_SIZE};

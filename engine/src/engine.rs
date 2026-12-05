@@ -122,6 +122,13 @@ pub struct Engine {
     pub sky: [f32; 3],
     /// Downward pull applied to debris; games usually pass the same value to `step_body`.
     pub gravity: f32,
+    /// Direction towards the sun. Shadows fall the other way.
+    pub sun_dir: Vec3,
+    /// Light that reaches surfaces even in shadow, 0..1.
+    pub ambient: f32,
+    /// How hazy the air is: 0 is clear; around 0.005 gives visible shafts of light
+    /// where the sun shines through gaps.
+    pub haze: f32,
     /// Whether to draw a small cross at the centre of the screen.
     pub crosshair: bool,
     models: HashMap<u32, Model>,
@@ -143,6 +150,9 @@ impl Engine {
             debris: Debris::new(config.debris_cap),
             sky: [0.55, 0.75, 0.95],
             gravity: -25.0,
+            sun_dir: Vec3::new(0.45, 0.8, 0.3),
+            ambient: 0.4,
+            haze: 0.0,
             crosshair: true,
             models: HashMap::new(),
             chunks: Vec::new(),
@@ -217,11 +227,15 @@ impl Engine {
         self.models.remove(&id.0);
     }
 
-    /// The first visible model a ray meets, and which of its cubes.
-    pub fn raycast_models(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<ModelHit> {
+    /// The first visible model a ray meets, and which of its cubes. Models in `skip`
+    /// are passed through (the shooter's own body and gun, say).
+    pub fn raycast_models(&self, origin: Vec3, dir: Vec3, max_dist: f32, skip: &[ModelId]) -> Option<ModelHit> {
         let dir = dir.try_normalize()?;
         let mut best: Option<ModelHit> = None;
         for (&id, model) in self.models.iter().filter(|(_, m)| m.visible) {
+            if skip.contains(&ModelId(id)) {
+                continue;
+            }
             // Work in the model's own grid, where the cubes are axis-aligned.
             let to_grid = model.matrix.inverse();
             let local_dir = to_grid.transform_vector3(dir);
@@ -544,7 +558,7 @@ mod tests {
         let mut e = engine();
         let id = turned_block(&mut e);
         // The block spans x 19..21, y 0..2, z 19..21. Shoot along +X at height 1.75, z = 19.25.
-        let hit = e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X * 2.0, 100.0).unwrap();
+        let hit = e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X * 2.0, 100.0, &[]).unwrap();
         assert_eq!(hit.id, id);
         assert!((hit.distance - 9.0).abs() < 1e-3, "distance {}", hit.distance);
         assert!(hit.point.distance(Vec3::new(19.0, 1.75, 19.25)) < 1e-3);
@@ -552,10 +566,11 @@ mod tests {
         let centre = e.model_matrix(id).unwrap().transform_point3(hit.voxel.as_vec3() + 0.5);
         assert!(centre.distance(Vec3::new(19.25, 1.75, 19.25)) < 1e-3, "cube centre {centre}");
         // Rays that miss, or stop short, hit nothing.
-        assert!(e.raycast_models(Vec3::new(10.0, 5.0, 19.25), Vec3::X, 100.0).is_none());
-        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 8.0).is_none());
+        assert!(e.raycast_models(Vec3::new(10.0, 5.0, 19.25), Vec3::X, 100.0, &[]).is_none());
+        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 8.0, &[]).is_none());
+        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0, &[id]).is_none());
         e.set_model_visible(id, false);
-        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0).is_none());
+        assert!(e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0, &[]).is_none());
     }
 
     #[test]
@@ -570,7 +585,7 @@ mod tests {
         assert_eq!(e.model_grid(id).unwrap().solid_count(), 64 - removed.len());
         assert!(drawn(&e)[0].0 > version);
         // The same shot now passes through the hole and hits further in.
-        let hit = e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0).unwrap();
+        let hit = e.raycast_models(Vec3::new(10.0, 1.75, 19.25), Vec3::X, 100.0, &[]).unwrap();
         assert!(hit.distance > 9.4);
     }
 

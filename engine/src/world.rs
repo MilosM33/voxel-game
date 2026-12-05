@@ -13,6 +13,15 @@ pub const CHUNK: i32 = 1 << CHUNK_SHIFT;
 const CHUNK_SHIFT: i32 = 5;
 const CHUNK_VOLUME: usize = (CHUNK * CHUNK * CHUNK) as usize;
 
+/// What a ram hit: see [`World::carve_oriented_box`].
+#[derive(Default, Debug)]
+pub struct RamResult {
+    /// Cubes knocked out, with what they were.
+    pub removed: Vec<(IVec3, Voxel)>,
+    /// Cubes in the way that were too hard to break.
+    pub blocked: usize,
+}
+
 pub struct World {
     size_chunks: IVec3,
     chunks: Vec<Vec<Voxel>>,
@@ -221,6 +230,56 @@ impl World {
             .collect()
     }
 
+    /// For rams and ploughs: everything inside an upright box turned by `yaw` (as
+    /// [`crate::Camera`] yaw: the box's length runs along its local Z). Cubes weak
+    /// enough for `power` are removed; the rest are counted as `blocked`.
+    pub fn carve_oriented_box(
+        &mut self,
+        centre: Vec3,
+        half: Vec3,
+        yaw: f32,
+        power: u8,
+        palette: &Palette,
+    ) -> RamResult {
+        let mut result = RamResult::default();
+        if !centre.is_finite() || !half.is_finite() || !yaw.is_finite() {
+            return result;
+        }
+        let (sin, cos) = yaw.sin_cos();
+        // The upright box that surrounds the turned one.
+        let reach = Vec3::new(
+            cos.abs() * half.x + sin.abs() * half.z,
+            half.y,
+            sin.abs() * half.x + cos.abs() * half.z,
+        );
+        let lo = (centre - reach).floor().as_ivec3().max(IVec3::ZERO);
+        let hi = (centre + reach).ceil().as_ivec3().min(self.size());
+        for y in lo.y..hi.y {
+            for z in lo.z..hi.z {
+                for x in lo.x..hi.x {
+                    let p = IVec3::new(x, y, z);
+                    let d = p.as_vec3() + 0.5 - centre;
+                    // The cube's centre in the box's own axes.
+                    let local = Vec3::new(cos * d.x - sin * d.z, d.y, sin * d.x + cos * d.z);
+                    if local.abs().cmpgt(half).any() {
+                        continue;
+                    }
+                    let voxel = self.get(p);
+                    if voxel == EMPTY {
+                        continue;
+                    }
+                    if palette.breakable(voxel, power) {
+                        self.set(p, EMPTY);
+                        result.removed.push((p, voxel));
+                    } else {
+                        result.blocked += 1;
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// Fills the empty voxels of a sphere with `v`. Returns how many were filled.
     pub fn fill_sphere(&mut self, center: Vec3, radius: f32, v: Voxel) -> usize {
         let mut targets = Vec::new();
@@ -414,5 +473,56 @@ mod tests {
         assert_eq!(w.dig(v(1, 1, 1), 1, &pal), None);
         assert_eq!(w.dig(v(2, 1, 1), 255, &pal), None);
         assert_eq!(w.dig(v(-1, 1, 1), 1, &pal), None);
+    }
+
+    #[test]
+    fn straight_ram_box_removes_exactly_its_cubes() {
+        let mut w = filled(v(1, 1, 1), 1);
+        let hit = w.carve_oriented_box(Vec3::new(8.0, 8.0, 8.0), Vec3::new(2.0, 1.0, 3.0), 0.0, 1, &Palette::new());
+        assert_eq!((hit.removed.len(), hit.blocked), (4 * 2 * 6, 0));
+        assert_eq!(w.get(v(6, 7, 5)), EMPTY);
+        assert_eq!(w.get(v(5, 7, 5)), 1);
+        assert_eq!(w.get(v(6, 7, 11)), 1);
+    }
+
+    #[test]
+    fn turned_ram_box_reaches_along_its_diagonal() {
+        let mut w = filled(v(1, 1, 1), 1);
+        let centre = Vec3::new(16.0, 8.0, 16.0);
+        let half = Vec3::new(2.0, 1.0, 6.0);
+        // Yaw 0: long along Z. A quarter turn: long along X.
+        let turned = w.carve_oriented_box(centre, half, std::f32::consts::FRAC_PI_2, 1, &Palette::new());
+        assert_eq!(turned.removed.len(), 4 * 2 * 12);
+        assert_eq!(w.get(v(21, 8, 16)), EMPTY);
+        assert_eq!(w.get(v(16, 8, 21)), 1);
+
+        let mut w = filled(v(1, 1, 1), 1);
+        let eighth = w.carve_oriented_box(centre, half, std::f32::consts::FRAC_PI_4, 1, &Palette::new());
+        let volume = 4.0 * 2.0 * 12.0;
+        assert!((eighth.removed.len() as f32 - volume).abs() < volume * 0.15, "{}", eighth.removed.len());
+        // Yaw turns left: forward (-Z) swings towards -X, so the box lies along the (-1, -1) diagonal.
+        assert_eq!(w.get(v(12, 8, 12)), EMPTY);
+        assert_eq!(w.get(v(20, 8, 12)), 1);
+    }
+
+    #[test]
+    fn ram_box_counts_what_it_cannot_break() {
+        let mut pal = Palette::new();
+        pal.set(2, [0; 3], UNBREAKABLE);
+        let mut w = filled(v(1, 1, 1), 1);
+        w.set(v(8, 8, 8), 2);
+        w.set(v(9, 8, 8), 2);
+        let hit = w.carve_oriented_box(Vec3::splat(8.5), Vec3::splat(2.0), 0.3, 1, &pal);
+        assert_eq!(hit.blocked, 2);
+        assert_eq!(w.get(v(8, 8, 8)), 2);
+        assert!(!hit.removed.is_empty());
+        // Nothing weak enough: everything is counted, nothing removed.
+        let hit = w.carve_oriented_box(Vec3::splat(20.0), Vec3::splat(1.0), 0.0, 0, &pal);
+        assert_eq!((hit.removed.len(), hit.blocked), (0, 8));
+        // Outside the world, or nonsense input: nothing.
+        let hit = w.carve_oriented_box(Vec3::splat(-50.0), Vec3::splat(2.0), 0.0, 1, &pal);
+        assert_eq!((hit.removed.len(), hit.blocked), (0, 0));
+        let hit = w.carve_oriented_box(Vec3::splat(f32::NAN), Vec3::splat(2.0), 0.0, 1, &pal);
+        assert_eq!((hit.removed.len(), hit.blocked), (0, 0));
     }
 }

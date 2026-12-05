@@ -1,9 +1,12 @@
-//! Draws an [`Engine`] with wgpu: one pipeline, one mesh per terrain chunk,
-//! and one mesh rebuilt each frame for everything that moves.
+//! Draws an [`Engine`] with wgpu in three passes: a shadow map seen from the sun,
+//! the scene with those shadows, and a full-screen pass adding sunlit haze.
+//! Terrain has one mesh per chunk, each model has its own, and debris and the
+//! crosshair share one mesh rebuilt every frame.
 
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use glam::camera::rh::{proj, view};
 use glam::{IVec3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
@@ -12,18 +15,25 @@ use crate::mesher::{mesh_chunk, Mesh, Vertex};
 use crate::palette::Palette;
 use crate::world::{World, CHUNK};
 
-pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Direction towards the sun.
-const SUN: Vec3 = Vec3::new(0.45, 0.8, 0.3);
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The scene is drawn here first; the haze pass then copies it to the screen.
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Width and height of the shadow map in texels.
+const SHADOW_SIZE: u32 = 2048;
+/// How far, in cubes, a surface may sit behind the shadow map's depth and still be lit.
+const SHADOW_BIAS: f32 = 0.6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     sun_dir: [f32; 4],
     sky: [f32; 4],
     fog: [f32; 4],
+    light: [f32; 4],
 }
 
 struct GpuMesh {
@@ -64,12 +74,30 @@ impl GrowBuffer {
     }
 }
 
+/// The textures the scene is drawn into before the haze pass; remade when the size changes.
+struct Targets {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    /// Shadow map, scene colour and scene depth, as the haze pass reads them.
+    haze_inputs: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
 pub(crate) struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    scene_pipeline: wgpu::RenderPipeline,
+    haze_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    globals_group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    /// The shadow map as the scene pass reads it.
+    shadow_group: wgpu::BindGroup,
+    haze_layout: wgpu::BindGroupLayout,
+    targets: Option<Targets>,
     chunks: HashMap<IVec3, GpuMesh>,
     /// GPU copies of model meshes, with the model version they were built from.
     models: HashMap<u32, (u64, GpuMesh)>,
@@ -80,8 +108,21 @@ pub(crate) struct Renderer {
     linear_target: bool,
 }
 
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 impl Renderer {
-    /// `format` is the format of the colour target that `draw` will be given.
+    /// `format` is the format of the final target that `draw` will be given.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel shader"),
@@ -93,7 +134,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -106,68 +147,170 @@ impl Renderer {
                 count: None,
             }],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
-            layout: &bind_layout,
+            layout: &globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("voxel"),
-            bind_group_layouts: &[Some(&bind_layout)],
-            immediate_size: 0,
+
+        // The shadow map, and the sampler that compares a depth against it.
+        let shadow_view = Self::depth_texture(&device, SHADOW_SIZE, SHADOW_SIZE);
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
         });
+        let shadow_entries = [
+            texture_entry(0, wgpu::TextureSampleType::Depth),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+        ];
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow map"),
+            entries: &shadow_entries,
+        });
+        let shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow map"),
+            layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&shadow_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
+            ],
+        });
+        let haze_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("haze inputs"),
+            entries: &[
+                shadow_entries[0],
+                shadow_entries[1],
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(3, wgpu::TextureSampleType::Depth),
+            ],
+        });
+
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
         let instance_attributes =
             wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("voxel"),
-            layout: Some(&layout),
+        let vertex_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attributes,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<[f32; 16]>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &instance_attributes,
+            }),
+        ];
+        let depth_stencil = Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        });
+        let solid = wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() };
+
+        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            immediate_size: 0,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &vertex_buffers,
+            },
+            primitive: solid,
+            depth_stencil: depth_stencil.clone(),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let scene_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&shadow_layout)],
+            immediate_size: 0,
+        });
+        let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene"),
+            layout: Some(&scene_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                }), Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 16]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &instance_attributes,
-                })],
+                buffers: &vertex_buffers,
             },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
+            primitive: solid,
+            depth_stencil,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(SCENE_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let haze_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("haze"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&haze_layout)],
+            immediate_size: 0,
+        });
+        let haze_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("haze"),
+            layout: Some(&haze_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_screen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_screen"),
                 compilation_options: Default::default(),
                 targets: &[Some(format.into())],
             }),
             multiview_mask: None,
             cache: None,
         });
+
         Self {
-            models: HashMap::new(),
             instances: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             dynamic_vertices: GrowBuffer::new(&device, wgpu::BufferUsages::VERTEX),
             dynamic_indices: GrowBuffer::new(&device, wgpu::BufferUsages::INDEX),
             device,
             queue,
-            pipeline,
+            shadow_pipeline,
+            scene_pipeline,
+            haze_pipeline,
             globals,
-            bind_group,
+            globals_group,
+            shadow_view,
+            shadow_sampler,
+            shadow_group,
+            haze_layout,
+            targets: None,
             chunks: HashMap::new(),
+            models: HashMap::new(),
             linear_target: format.has_srgb_suffix(),
         }
     }
@@ -180,19 +323,52 @@ impl Renderer {
         &self.queue
     }
 
-    pub fn create_depth_view(&self, width: u32, height: u32) -> wgpu::TextureView {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth"),
+    /// A depth texture that can be drawn to and then read by a later pass.
+    fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+        Self::texture(device, width, height, DEPTH_FORMAT)
+    }
+
+    fn texture(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::TextureView {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
         texture.create_view(&Default::default())
+    }
+
+    /// Sets the size of the picture. Must be called before the first `draw`, and again
+    /// whenever the final target changes size. Zero sizes are ignored.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.targets.as_ref().is_some_and(|t| t.width == width && t.height == height) {
+            return;
+        }
+        let color = Self::texture(&self.device, width, height, SCENE_FORMAT);
+        let depth = Self::depth_texture(&self.device, width, height);
+        let view = |v| wgpu::BindingResource::TextureView(v);
+        let haze_inputs = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("haze inputs"),
+            layout: &self.haze_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: view(&self.shadow_view) },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: view(&color) },
+                wgpu::BindGroupEntry { binding: 3, resource: view(&depth) },
+            ],
+        });
+        self.targets = Some(Targets { color, depth, haze_inputs, width, height });
     }
 
     /// Rebuilds the meshes of up to `max` chunks whose voxels changed.
@@ -234,7 +410,7 @@ impl Renderer {
     fn upload(&self, mesh: &Mesh) -> GpuMesh {
         let make = |contents: &[u8], usage| {
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("chunk"),
+                label: Some("mesh"),
                 contents,
                 usage,
             })
@@ -246,22 +422,45 @@ impl Renderer {
         }
     }
 
-    /// Draws the engine's current state into the given colour and depth targets.
-    pub fn draw(
-        &mut self,
-        engine: &Engine,
-        color: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        aspect: f32,
-    ) {
+    /// The sun's view of the world: a box around the whole world, looked at along the
+    /// sunlight, squashed so x and y span the shadow map and z is depth 0..1.
+    /// Returns the matrix and the depth of the box in cubes.
+    fn light_matrix(world: &World, sun: Vec3) -> (Mat4, f32) {
+        let size = world.size().as_vec3();
+        let centre = size * 0.5;
+        let radius = size.length() * 0.5;
+        let up = if sun.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
+        let look = view::look_to_mat4(centre + sun * radius, -sun, up);
+        let squash = proj::directx::orthographic(-radius, radius, -radius, radius, 0.0, radius * 2.0);
+        (squash * look, radius * 2.0)
+    }
+
+    /// Draws the engine's current state into `target`, which must have the size last
+    /// given to `resize`.
+    pub fn draw(&mut self, engine: &Engine, target: &wgpu::TextureView) {
+        let Some(targets) = &self.targets else {
+            return;
+        };
         let cam = &engine.camera;
+        let aspect = targets.width as f32 / targets.height as f32;
+        let sun = engine.sun_dir.try_normalize().unwrap_or(Vec3::Y);
+        let (light_view_proj, light_depth) = Self::light_matrix(&engine.world, sun);
+        let view_proj = cam.view_proj(aspect);
         let [r, g, b] = engine.sky;
         let globals = Globals {
-            view_proj: cam.view_proj(aspect).to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+            light_view_proj: light_view_proj.to_cols_array_2d(),
             camera_pos: cam.pos.extend(1.0).to_array(),
-            sun_dir: SUN.normalize().extend(0.0).to_array(),
+            sun_dir: sun.extend(0.0).to_array(),
             sky: [r, g, b, 1.0],
-            fog: [cam.far * 0.6, cam.far, self.linear_target as u32 as f32, 0.0],
+            fog: [cam.far * 0.6, cam.far, self.linear_target as u32 as f32, engine.haze.max(0.0)],
+            light: [
+                engine.ambient.clamp(0.0, 1.0),
+                SHADOW_BIAS / light_depth,
+                1.0 / SHADOW_SIZE as f32,
+                cam.far,
+            ],
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
@@ -287,33 +486,24 @@ impl Renderer {
         self.dynamic_vertices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.vertices));
         self.dynamic_indices.write(&self.device, &self.queue, bytemuck::cast_slice(&dynamic.indices));
 
-        // The clear colour goes through the same sRGB handling as the shader's output.
-        let clear = |c: f32| if self.linear_target { (c as f64).powf(2.2) } else { c as f64 };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: clear(r), g: clear(g), b: clear(b), a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+        let depth_attachment = |view| {
+            Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            })
+        };
+        let color_attachment = |view, clear| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+            })
+        };
+        // Terrain and models: the same draws for the shadow pass and the scene pass.
+        let draw_solids = |pass: &mut wgpu::RenderPass| {
+            pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
             for mesh in self.chunks.values() {
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -327,11 +517,47 @@ impl Renderer {
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, instance..instance + 1);
             }
+        };
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: depth_attachment(&self.shadow_view),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            draw_solids(&mut pass);
+        }
+        {
+            let sky = wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene"),
+                color_attachments: &[color_attachment(&targets.color, sky)],
+                depth_stencil_attachment: depth_attachment(&targets.depth),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.scene_pipeline);
+            pass.set_bind_group(1, &self.shadow_group, &[]);
+            draw_solids(&mut pass);
             if !dynamic.indices.is_empty() {
                 pass.set_vertex_buffer(0, self.dynamic_vertices.buffer.slice(..));
                 pass.set_index_buffer(self.dynamic_indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..dynamic.indices.len() as u32, 0, 0..1);
             }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("haze"),
+                color_attachments: &[color_attachment(target, wgpu::Color::BLACK)],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.haze_pipeline);
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_bind_group(1, &targets.haze_inputs, &[]);
+            pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
     }
@@ -349,6 +575,7 @@ pub fn snapshot(engine: &Engine, width: u32, height: u32) -> Option<Vec<[u8; 4]>
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(device, queue, format);
     renderer.remesh_all(&engine.world, &engine.palette);
+    renderer.resize(width, height);
 
     let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
@@ -362,9 +589,7 @@ pub fn snapshot(engine: &Engine, width: u32, height: u32) -> Option<Vec<[u8; 4]>
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let depth = renderer.create_depth_view(width, height);
-    let view = target.create_view(&Default::default());
-    renderer.draw(engine, &view, &depth, width as f32 / height as f32);
+    renderer.draw(engine, &target.create_view(&Default::default()));
 
     // Rows in the copy must be padded to a multiple of 256 bytes.
     let row = width as usize * 4;
@@ -492,8 +717,132 @@ mod tests {
 }
 
 #[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    fn brightness(p: [u8; 4]) -> u32 {
+        p[0] as u32 + p[1] as u32 + p[2] as u32
+    }
+
+    fn save(name: &str, size: u32, pixels: &[[u8; 4]]) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
+        save_bmp(&dir.join(name), size, size, pixels).unwrap();
+    }
+
+    #[test]
+    fn a_pillar_casts_a_shadow_away_from_the_sun() {
+        let mut e = Engine::new(&crate::engine::Config { world_chunks: IVec3::new(1, 1, 1), ..Default::default() });
+        e.crosshair = false;
+        e.palette.set(1, [120, 190, 110], 1);
+        for z in 0..32 {
+            for x in 0..32 {
+                for y in 0..4 {
+                    e.world.set(IVec3::new(x, y, z), 1);
+                }
+            }
+        }
+        for y in 4..12 {
+            for (x, z) in [(16, 16), (17, 16), (16, 17), (17, 17)] {
+                e.world.set(IVec3::new(x, y, z), 1);
+            }
+        }
+        // Sun in the east, 45 degrees up: the shadow lies to the west (-X), 8 cubes long.
+        e.sun_dir = Vec3::new(1.0, 1.0, 0.0);
+        // Looking straight down from above; +X is to the right of the picture.
+        e.camera.pos = Vec3::new(17.0, 40.0, 17.7);
+        e.camera.pitch = -1.55;
+        let Some(pixels) = snapshot(&e, 256, 256) else { return };
+        save("shadow.bmp", 256, &pixels);
+        let at = |dx: f32| pixels[(128 * 256 + (128.0 + dx * 6.15) as usize) as usize];
+        let (shaded, lit) = (at(-5.0), at(6.0));
+        assert!(brightness(shaded) * 4 < brightness(lit) * 3, "shaded {shaded:?} lit {lit:?}");
+        // Further west than the shadow reaches, the ground is lit again.
+        assert!(brightness(at(-12.0)) * 10 > brightness(lit) * 9);
+        // With the sun overhead the same spot is lit.
+        e.sun_dir = Vec3::Y;
+        let pixels = snapshot(&e, 256, 256).unwrap();
+        let noon = pixels[(128 * 256 + (128.0 - 5.0 * 6.15) as usize) as usize];
+        assert!(brightness(noon) > brightness(shaded));
+    }
+
+    /// A long wall with one wide window and the sun low behind it; a second wall closes
+    /// the far end. Seen from the shaded side, looking along the first wall, sunlight
+    /// through the window crosses the view in front of the dark far wall.
+    fn window_scene() -> Engine {
+        let mut e = Engine::new(&crate::engine::Config { world_chunks: IVec3::new(2, 1, 2), ..Default::default() });
+        e.crosshair = false;
+        e.palette.set(1, [90, 90, 100], 1);
+        for z in 0..64 {
+            for x in 0..64 {
+                for y in 0..4 {
+                    e.world.set(IVec3::new(x, y, z), 1);
+                }
+            }
+            for y in 4..32 {
+                let window = (26..38).contains(&z) && (14..18).contains(&y);
+                if !window {
+                    e.world.set(IVec3::new(40, y, z), 1);
+                    e.world.set(IVec3::new(41, y, z), 1);
+                }
+            }
+        }
+        for x in 0..40 {
+            for y in 4..32 {
+                e.world.set(IVec3::new(x, y, 50), 1);
+            }
+        }
+        e.sun_dir = Vec3::new(1.0, 0.5, 0.0);
+        e.camera.pos = Vec3::new(26.0, 9.0, 10.0);
+        e.camera.yaw = std::f32::consts::PI; // looking along +Z
+        e
+    }
+
+    /// The pixel a world point appears at in a 256x256 picture.
+    fn pixel_of(e: &Engine, pixels: &[[u8; 4]], world: Vec3) -> [u8; 4] {
+        let clip = e.camera.view_proj(1.0) * world.extend(1.0);
+        let (x, y) = (clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        assert!(clip.w > 0.0 && (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y), "point is off screen");
+        pixels[(y * 256.0) as usize * 256 + (x * 256.0) as usize]
+    }
+
+    #[test]
+    fn haze_shows_a_shaft_of_light_through_a_window() {
+        let mut e = window_scene();
+        let Some(clear) = snapshot(&e, 256, 256) else { return };
+        e.haze = 0.03;
+        let hazy = snapshot(&e, 256, 256).unwrap();
+        save("shaft-clear.bmp", 256, &clear);
+        save("shaft-hazy.bmp", 256, &hazy);
+        // Ten cubes in from the window the sunbeam is between heights 9 and 13.
+        let (in_beam, above_beam) = (Vec3::new(30.0, 11.0, 32.0), Vec3::new(30.0, 17.0, 32.0));
+        let (lit, dark) = (pixel_of(&e, &hazy, in_beam), pixel_of(&e, &hazy, above_beam));
+        assert!(brightness(lit) > brightness(dark) + 20, "beam {lit:?} beside it {dark:?}");
+        // Without haze the beam cannot be seen: both spots just show the shaded far wall.
+        let (a, b) = (pixel_of(&e, &clear, in_beam), pixel_of(&e, &clear, above_beam));
+        assert!(brightness(a).abs_diff(brightness(b)) < 20, "clear air differs: {a:?} {b:?}");
+    }
+}
+
+#[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    /// Needs no GPU, so a shader mistake is caught even where the render tests skip.
+    #[test]
+    fn shader_is_valid() {
+        let source = include_str!("shader.wgsl");
+        let module = match wgpu::naga::front::wgsl::parse_str(source) {
+            Ok(module) => module,
+            Err(e) => panic!("{}", e.emit_to_string(source)),
+        };
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        if let Err(e) = validator.validate(&module) {
+            panic!("{}", e.emit_to_string(source));
+        }
+    }
 
     #[test]
     fn a_model_is_drawn_where_its_transform_puts_it() {

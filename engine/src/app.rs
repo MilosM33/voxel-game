@@ -23,7 +23,6 @@ struct Screen {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    depth: wgpu::TextureView,
     renderer: Renderer,
 }
 
@@ -54,9 +53,9 @@ impl Screen {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new(device, queue, config.format);
-        let depth = renderer.create_depth_view(config.width, config.height);
-        Ok(Self { window, surface, config, depth, renderer })
+        let mut renderer = Renderer::new(device, queue, config.format);
+        renderer.resize(config.width, config.height);
+        Ok(Self { window, surface, config, renderer })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -67,7 +66,7 @@ impl Screen {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(self.renderer.device(), &self.config);
-        self.depth = self.renderer.create_depth_view(width, height);
+        self.renderer.resize(width, height);
     }
 
     fn draw(&mut self, engine: &mut Engine) {
@@ -92,8 +91,7 @@ impl Screen {
             Frame::Outdated | Frame::Lost => return self.resize(size.width, size.height),
         };
         let view = frame.texture.create_view(&Default::default());
-        let aspect = self.config.width as f32 / self.config.height as f32;
-        self.renderer.draw(engine, &view, &self.depth, aspect);
+        self.renderer.draw(engine, &view);
         self.renderer.queue().present(frame);
         if reconfigure {
             self.resize(size.width, size.height);
