@@ -962,6 +962,53 @@ mod tests {
         assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
     }
 
+    /// A post that is touching a plant and is cut loose with it must still fall.
+    /// Only the crop voxels are wiped; the post is left for the collapse.
+    #[test]
+    fn a_post_cut_loose_with_a_plant_still_falls() {
+        use voxel_engine::IVec3;
+        let mut engine = Engine::new(&Config {
+            title: "post".into(),
+            world_chunks: IVec3::new(4, 3, 4),
+            debris_cap: 64,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 10..120 {
+            for x in 10..120 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        let mut game = MicroYard::new();
+        assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
+        game.farm.grow(&mut engine.world, 6.1);
+        // A birch post beside the stem, tall enough to be a loose chunk, touching the plant.
+        for y in 5..45 {
+            engine.world.set(IVec3::new(51, y, 50), palette::BIRCH_W1);
+        }
+        let base = (5..20)
+            .find_map(|y| {
+                (40..60).find_map(|z| {
+                    (40..60).find_map(|x| {
+                        let p = IVec3::new(x, y, z);
+                        (engine.world.get(p) == palette::CROP_STEM).then_some(p)
+                    })
+                })
+            })
+            .expect("the stem is the plant's root");
+        game.break_world(&mut engine, base.as_vec3() + Vec3::new(0.5, 0.5, 0.5), 1.6, 2, 20.0);
+        assert_eq!(game.farm.plot_count(), 0, "the cut plant frees its square");
+        assert!(engine.loose_chunks() >= 1, "the post should collapse instead of vanishing");
+        let crops = (0..80)
+            .flat_map(|y| (40..60).flat_map(move |z| (40..60).map(move |x| IVec3::new(x, y, z))))
+            .filter(|&p| {
+                let v = engine.world.get(p);
+                (palette::CROP_VOXEL_FIRST..=palette::CROP_VOXEL_LAST).contains(&v)
+            })
+            .count();
+        assert_eq!(crops, 0, "the crop itself must not remain to bake back");
+    }
+
     #[test]
     fn tractor_is_drivable_shootable_and_renders_cleanly() {
         let mut game = MicroYard::new();

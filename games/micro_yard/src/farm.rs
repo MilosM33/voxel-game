@@ -242,12 +242,11 @@ impl Farm {
         let seeds: Vec<IVec3> = removed.iter().flat_map(|&(p, _)| SIDES.map(|s| p + s)).collect();
         let mut shredded = Vec::new();
         for part in find_detached(world, palette, &seeds, 250_000) {
-            if !part.iter().any(|&p| is_crop_voxel(world.get(p))) {
-                continue;
-            }
+            // Only the crop is wiped. A fence or a tree that fell with the plant
+            // stays in the world so settle can collapse it.
             for p in part {
                 let v = world.get(p);
-                if v == EMPTY {
+                if !is_crop_voxel(v) {
                     continue;
                 }
                 shredded.push((p, v));
