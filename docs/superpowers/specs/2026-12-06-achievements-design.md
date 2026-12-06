@@ -188,9 +188,9 @@ tractor mows about 1 000 cubes a second on open ground, and the yard starts with
 | Wrecker | break 3 million cubes | `cubes_wrecked` ≥ 3 000 000 |
 | Old Hand | play for 1 hour | `play_seconds` ≥ 3600 |
 
-**What "wheat" counts.** The barn's number is not usable: `Farm::note_wild_wheat` gives
-`(cubes / 40).max(1)` bundles per call and the tractor calls it every tick, so it runs
-at about 60 a second. Achievements count wheat honestly and apart from the barn:
+**What "wheat" counts.** When this was designed the barn's number ran fast: every
+tractor tick that clipped one wheat cube earned a whole bundle. Main has since fixed
+that (#4, bundles are kept by the cube). Achievements count on their own either way:
 `wheat_cubes_cut` counts every wild wheat cube removed, one wheat is 40 cubes
 (`WHEAT_PER_BUNDLE`), and a ripe planted wheat counts as the grain it gives (two wheat).
 The barn and seed numbers in the title are unchanged. Even so the user's 1000 wheat is
