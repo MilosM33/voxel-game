@@ -11,12 +11,24 @@ pub struct Palette {
     hardness: [u8; 256],
     anchor: [bool; 256],
     passable: [bool; 256],
+    /// Bends in the wind even as part of a solid mass (leaves, wheat, crops).
+    sway: [bool; 256],
+    /// Bends only when the voxel has no solid neighbour on its four sides, so a
+    /// blade of grass moves and the ground made of the same voxel does not.
+    sway_if_thin: [bool; 256],
 }
 
 impl Palette {
     /// Every entry starts mid-grey with hardness 1.
     pub fn new() -> Self {
-        Self { colors: [[128; 3]; 256], hardness: [1; 256], anchor: [false; 256], passable: [false; 256] }
+        Self {
+            colors: [[128; 3]; 256],
+            hardness: [1; 256],
+            anchor: [false; 256],
+            passable: [false; 256],
+            sway: [false; 256],
+            sway_if_thin: [false; 256],
+        }
     }
 
     pub fn set(&mut self, v: Voxel, rgb: [u8; 3], hardness: u8) {
@@ -54,6 +66,31 @@ impl Palette {
         self.passable[v as usize]
     }
 
+    /// Marks a voxel type as foliage the wind may bend: leaves, wheat, flowers, crops.
+    pub fn set_sway(&mut self, v: Voxel, sway: bool) {
+        self.sway[v as usize] = sway;
+    }
+
+    pub fn sways(&self, v: Voxel) -> bool {
+        self.sway[v as usize]
+    }
+
+    /// Like [`set_sway`](Self::set_sway), but only while the voxel stands alone.
+    /// A grass tuft sways; the meadow those same voxels make does not.
+    pub fn set_sway_if_thin(&mut self, v: Voxel, sway: bool) {
+        self.sway_if_thin[v as usize] = sway;
+    }
+
+    pub fn sways_if_thin(&self, v: Voxel) -> bool {
+        self.sway_if_thin[v as usize]
+    }
+
+    /// True when any voxel type is marked to sway. The mesher skips the plant
+    /// pass entirely when this is false.
+    pub fn any_sway(&self) -> bool {
+        self.sway.iter().any(|&s| s) || self.sway_if_thin.iter().any(|&s| s)
+    }
+
     /// Whether something with the given power can break this voxel.
     pub fn breakable(&self, v: Voxel, power: u8) -> bool {
         let h = self.hardness(v);
@@ -86,5 +123,17 @@ mod tests {
         assert!(!p.is_anchor(3));
         p.set_anchor(3, true);
         assert!(p.is_anchor(3) && !p.is_anchor(4));
+    }
+
+    #[test]
+    fn sway_is_off_until_set() {
+        let mut p = Palette::new();
+        assert!(!p.any_sway());
+        assert!(!p.sways(2) && !p.sways_if_thin(2));
+        p.set_sway(2, true);
+        p.set_sway_if_thin(3, true);
+        assert!(p.any_sway());
+        assert!(p.sways(2) && !p.sways_if_thin(2));
+        assert!(!p.sways(3) && p.sways_if_thin(3));
     }
 }

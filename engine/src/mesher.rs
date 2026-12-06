@@ -24,6 +24,9 @@ pub struct Vertex {
 pub struct SurfaceVertex {
     pub pos: [f32; 3],
     pub normal: u32,
+    /// Voxels this corner sits above the plant's root. 0 for ground, trunks and
+    /// the root itself: the shader leaves those corners where they are.
+    pub sway: u32,
 }
 
 #[derive(Clone, Default)]
@@ -229,12 +232,17 @@ fn push_quad(
 /// corner. Faces that share a plane merge into large rectangles; the shader paints
 /// each voxel its own colour, so nothing visible is lost and flat areas stay one quad.
 ///
+/// Voxels [`Palette::sways`](crate::palette::Palette::sways) (and thin
+/// [`sways_if_thin`](crate::palette::Palette::sways_if_thin) blades) are meshed on
+/// their own, not merged into the ground or a trunk. Each of their corners records
+/// how far it sits above the plant's root, so the shader can bend the plant without
+/// dragging whatever it grows from. With nothing marked, the triangles match
+/// [`mesh_surface`] over the same chunk.
+///
 /// This is the fast path: it reads the chunk and its six neighbours from the occupancy
 /// rows kept beside the voxels, finds exposed faces with bit operations, greedy-merges
-/// them with bit scans and welds corners through a flat per-plane table. The output is
-/// identical, vertex for vertex, to [`mesh_surface`] over the same chunk, which stays
-/// as the general reference.
-pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
+/// them with bit scans and welds corners through a flat per-plane table.
+pub fn mesh_chunk_surface(world: &World, chunk: IVec3, palette: &Palette) -> SurfaceMesh {
     let Some(rows) = world.chunk_occupancy(chunk) else {
         return SurfaceMesh::default();
     };
@@ -288,8 +296,32 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
     let x_minus = world.chunk_occupancy(chunk - IVec3::X).map_or([0; N], |nb| column(nb, N - 1));
     let x_plus = world.chunk_occupancy(chunk + IVec3::X).map_or([0; N], |nb| column(nb, 0));
 
+    // Bits of voxels the wind may bend. Empty when the palette marks nothing, so the
+    // mesh below is exactly the occupancy mesh.
+    let origin = chunk * CHUNK;
+    let mut plant_rows = [0u32; N * N];
+    if palette.any_sway() {
+        for y in 0..N {
+            for z in 0..N {
+                let mut bits = rows[z + N * y];
+                let mut plant = 0u32;
+                while bits != 0 {
+                    let x = bits.trailing_zeros();
+                    bits &= !(1 << x);
+                    let p = origin + IVec3::new(x as i32, y as i32, z as i32);
+                    if voxel_sways(world, palette, p) {
+                        plant |= 1 << x;
+                    }
+                }
+                plant_rows[y * N + z] = plant;
+            }
+        }
+    }
+
     // Exposed faces per direction, as rows over x: faces[f][y * 32 + z].
+    // Swaying voxels are split out so a leaf face cannot merge into the trunk.
     let mut faces = [[0u32; N * N]; 6];
+    let mut plant_faces = [[0u32; N * N]; 6];
     let mut rendered_voxels = 0usize;
     for y in 0..N {
         for z in 0..N {
@@ -301,6 +333,7 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
             let i = y * N + z;
             let xp = (x_plus[y] >> z) & 1;
             let xm = (x_minus[y] >> z) & 1;
+            let grow = plant_rows[i];
             let f = [
                 s & !((s >> 1) | (xp << 31)),
                 s & !((s << 1) | xm),
@@ -309,8 +342,9 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
                 s & !occ[c + 1],
                 s & !occ[c - 1],
             ];
-            for (dst, bits) in faces.iter_mut().zip(f) {
-                dst[i] = bits;
+            for ((dst, plant), bits) in faces.iter_mut().zip(plant_faces.iter_mut()).zip(f) {
+                dst[i] = bits & !grow;
+                plant[i] = bits & grow;
             }
             rendered_voxels += (f[0] | f[1] | f[2] | f[3] | f[4] | f[5]).count_ones() as usize;
         }
@@ -329,103 +363,51 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
     let mut slot_stamp = [0u32; (N + 1) * (N + 1)];
     let mut slot_index = [0u32; (N + 1) * (N + 1)];
     let mut stamp = 0u32;
-    for (face, dir) in faces.iter().enumerate() {
+    let mut root_of = std::collections::HashMap::new();
+    let has_plants = plant_faces.iter().any(|dir| dir.iter().any(|&bits| bits != 0));
+    for face in 0..6 {
         mesh.face_start[face] = mesh.indices.len() as u32;
-        let at = |y: usize, z: usize| dir[y * N + z];
-        match face {
-            // +X: layer x, rows z, bits y. -Z: layer z, rows x, bits y.
-            0 | 5 => {
-                for z in 0..N {
-                    let mut or = 0;
-                    for (y, b) in block.iter_mut().enumerate() {
-                        *b = at(y, z);
-                        or |= *b;
-                    }
-                    if or == 0 {
-                        if face == 5 {
-                            planes[z] = [0; N];
-                        } else {
-                            for plane in planes.iter_mut() {
-                                plane[z] = 0;
-                            }
-                        }
-                        continue;
-                    }
-                    transpose32(&mut block);
-                    if face == 5 {
-                        planes[z] = block;
-                    } else {
-                        for (x, plane) in planes.iter_mut().enumerate() {
-                            plane[z] = block[x];
-                        }
-                    }
-                }
-            }
-            // -X: layer x, rows y, bits z. +Y: layer y, rows x, bits z.
-            1 | 2 => {
-                for y in 0..N {
-                    block.copy_from_slice(&dir[y * N..y * N + N]);
-                    if block.iter().all(|&b| b == 0) {
-                        if face == 2 {
-                            planes[y] = [0; N];
-                        } else {
-                            for plane in planes.iter_mut() {
-                                plane[y] = 0;
-                            }
-                        }
-                        continue;
-                    }
-                    transpose32(&mut block);
-                    if face == 2 {
-                        planes[y] = block;
-                    } else {
-                        for (x, plane) in planes.iter_mut().enumerate() {
-                            plane[y] = block[x];
-                        }
-                    }
-                }
-            }
-            // -Y: layer y, rows z, bits x.
-            3 => {
-                for (y, plane) in planes.iter_mut().enumerate() {
-                    plane.copy_from_slice(&dir[y * N..y * N + N]);
-                }
-            }
-            // +Z: layer z, rows y, bits x.
-            _ => {
-                for (z, plane) in planes.iter_mut().enumerate() {
-                    for (y, r) in plane.iter_mut().enumerate() {
-                        *r = at(y, z);
-                    }
-                }
-            }
-        }
-
-        let (normal, u, v) = FACES[face];
-        let axis = |d: IVec3| d.abs().to_array().iter().position(|&c| c == 1).unwrap();
-        let (na, ua, va) = (axis(normal), axis(u), axis(v));
-        let lift = normal.max_element().max(0) as u32;
-        for (layer, rows) in planes.iter_mut().enumerate() {
-            if rows.iter().fold(0, |a, &r| a | r) == 0 {
+        // Rigid faces first, then plants, so one direction stays one index range.
+        for swaying in [false, true] {
+            if swaying && !has_plants {
                 continue;
             }
-            stamp += 1;
-            let plane = layer as u32 + lift;
-            let mut corner = |mesh: &mut SurfaceMesh, cu: u32, cv: u32| -> u32 {
-                let slot = (cu + (N as u32 + 1) * cv) as usize;
-                if slot_stamp[slot] == stamp {
-                    return slot_index[slot];
+            let dir: &[u32] = if swaying { &plant_faces[face] } else { &faces[face] };
+            if dir.iter().all(|&bits| bits == 0) {
+                continue;
+            }
+            load_planes(face, dir, &mut planes, &mut block);
+
+            let (normal, u, v) = FACES[face];
+            let axis = |d: IVec3| d.abs().to_array().iter().position(|&c| c == 1).unwrap();
+            let (na, ua, va) = (axis(normal), axis(u), axis(v));
+            let lift = normal.max_element().max(0) as u32;
+            for (layer, rows) in planes.iter_mut().enumerate() {
+                if rows.iter().fold(0, |a, &r| a | r) == 0 {
+                    continue;
                 }
-                let i = mesh.vertices.len() as u32;
-                let mut pos = [0.0f32; 3];
-                pos[na] = plane as f32;
-                pos[ua] = cu as f32;
-                pos[va] = cv as f32;
-                mesh.vertices.push(SurfaceVertex { pos, normal: face as u32 });
-                slot_stamp[slot] = stamp;
-                slot_index[slot] = i;
-                i
-            };
+                stamp += 1;
+                let plane = layer as u32 + lift;
+                let mut corner = |mesh: &mut SurfaceMesh, cu: u32, cv: u32| -> u32 {
+                    let slot = (cu + (N as u32 + 1) * cv) as usize;
+                    if slot_stamp[slot] == stamp {
+                        return slot_index[slot];
+                    }
+                    let i = mesh.vertices.len() as u32;
+                    let mut pos = [0.0f32; 3];
+                    pos[na] = plane as f32;
+                    pos[ua] = cu as f32;
+                    pos[va] = cv as f32;
+                    let sway = if swaying {
+                        sway_height(world, palette, origin, pos, face, &mut root_of)
+                    } else {
+                        0
+                    };
+                    mesh.vertices.push(SurfaceVertex { pos, normal: face as u32, sway });
+                    slot_stamp[slot] = stamp;
+                    slot_index[slot] = i;
+                    i
+                };
             for iv in 0..N {
                 while rows[iv] != 0 {
                     let m = rows[iv];
@@ -446,9 +428,199 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
                     mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
                 }
             }
+            }
         }
     }
     mesh
+}
+
+/// Re-lays exposed faces of one direction as `planes[layer][v]` = bits over `u`,
+/// matching the `(normal, u, v)` axes of [`FACES`].
+fn load_planes(face: usize, dir: &[u32], planes: &mut [[u32; 32]; 32], block: &mut [u32; 32]) {
+    const N: usize = 32;
+    let at = |y: usize, z: usize| dir[y * N + z];
+    match face {
+        // +X: layer x, rows z, bits y. -Z: layer z, rows x, bits y.
+        0 | 5 => {
+            for z in 0..N {
+                let mut or = 0;
+                for (y, b) in block.iter_mut().enumerate() {
+                    *b = at(y, z);
+                    or |= *b;
+                }
+                if or == 0 {
+                    if face == 5 {
+                        planes[z] = [0; N];
+                    } else {
+                        for plane in planes.iter_mut() {
+                            plane[z] = 0;
+                        }
+                    }
+                    continue;
+                }
+                transpose32(block);
+                if face == 5 {
+                    planes[z] = *block;
+                } else {
+                    for (x, plane) in planes.iter_mut().enumerate() {
+                        plane[z] = block[x];
+                    }
+                }
+            }
+        }
+        // -X: layer x, rows y, bits z. +Y: layer y, rows x, bits z.
+        1 | 2 => {
+            for y in 0..N {
+                block.copy_from_slice(&dir[y * N..y * N + N]);
+                if block.iter().all(|&b| b == 0) {
+                    if face == 2 {
+                        planes[y] = [0; N];
+                    } else {
+                        for plane in planes.iter_mut() {
+                            plane[y] = 0;
+                        }
+                    }
+                    continue;
+                }
+                transpose32(block);
+                if face == 2 {
+                    planes[y] = *block;
+                } else {
+                    for (x, plane) in planes.iter_mut().enumerate() {
+                        plane[y] = block[x];
+                    }
+                }
+            }
+        }
+        // -Y: layer y, rows z, bits x.
+        3 => {
+            for (y, plane) in planes.iter_mut().enumerate() {
+                plane.copy_from_slice(&dir[y * N..y * N + N]);
+            }
+        }
+        // +Z: layer z, rows y, bits x.
+        _ => {
+            for (z, plane) in planes.iter_mut().enumerate() {
+                for (y, row) in plane.iter_mut().enumerate() {
+                    *row = at(y, z);
+                }
+            }
+        }
+    }
+}
+
+/// A voxel the wind may bend: marked outright, or a lone blade of a type that
+/// only sways while nothing solid stands beside it.
+fn voxel_sways(world: &World, palette: &Palette, p: IVec3) -> bool {
+    let v = world.get(p);
+    if v == EMPTY {
+        return false;
+    }
+    if palette.sways(v) {
+        return true;
+    }
+    if !palette.sways_if_thin(v) {
+        return false;
+    }
+    !world.is_solid(p + IVec3::X)
+        && !world.is_solid(p - IVec3::X)
+        && !world.is_solid(p + IVec3::Z)
+        && !world.is_solid(p - IVec3::Z)
+}
+
+/// How far `pos` (chunk-local) sits above the plant's root. 0 when the corner
+/// also touches something rigid, so a leaf stays pinned to its branch and a
+/// stalk stays planted in the ground.
+fn sway_height(
+    world: &World,
+    palette: &Palette,
+    origin: IVec3,
+    pos: [f32; 3],
+    face: usize,
+    root_of: &mut std::collections::HashMap<IVec3, i32>,
+) -> u32 {
+    let (normal, u, v) = FACES[face];
+    let axis = |d: IVec3| d.abs().to_array().iter().position(|&c| c == 1).unwrap();
+    let (na, ua, va) = (axis(normal), axis(u), axis(v));
+    let plane = pos[na] as i32;
+    let solid_n = if normal[na] > 0 { plane - 1 } else { plane };
+    let cu = pos[ua] as i32;
+    let cv = pos[va] as i32;
+    let vert_y = origin.y + pos[1] as i32;
+    let mut best = 0i32;
+    let mut found = false;
+    for dv in 0..2 {
+        for du in 0..2 {
+            let mut local = IVec3::ZERO;
+            local[na] = solid_n;
+            local[ua] = cu - du;
+            local[va] = cv - dv;
+            let p = origin + local;
+            if !world.is_solid(p) {
+                continue;
+            }
+            if !voxel_sways(world, palette, p) {
+                return 0;
+            }
+            found = true;
+            best = best.max(vert_y - plant_root_y(world, palette, p, root_of));
+        }
+    }
+    if !found || best <= 0 { 0 } else { best as u32 }
+}
+
+/// Lowest voxel of the plant. Downward first; a flag leaf or petal steps across
+/// (up to a few voxels) onto the stalk that holds it.
+fn plant_root_y(
+    world: &World,
+    palette: &Palette,
+    p: IVec3,
+    root_of: &mut std::collections::HashMap<IVec3, i32>,
+) -> i32 {
+    if let Some(&y) = root_of.get(&p) {
+        return y;
+    }
+    let y = plant_root_uncached(world, palette, p);
+    root_of.insert(p, y);
+    y
+}
+
+fn plant_root_uncached(world: &World, palette: &Palette, mut p: IVec3) -> i32 {
+    for _ in 0..256 {
+        if p.y > 0 && voxel_sways(world, palette, p - IVec3::Y) {
+            p.y -= 1;
+            continue;
+        }
+        if let Some(below) = find_stem(world, palette, p) {
+            p = below;
+            continue;
+        }
+        return p.y;
+    }
+    p.y
+}
+
+/// A swaying neighbour within a few steps that itself continues downward.
+fn find_stem(world: &World, palette: &Palette, start: IVec3) -> Option<IVec3> {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((start, 0u32));
+    seen.insert(start);
+    while let Some((p, dist)) = queue.pop_front() {
+        if dist > 0 && p.y > 0 && voxel_sways(world, palette, p - IVec3::Y) {
+            return Some(p - IVec3::Y);
+        }
+        if dist >= 6 {
+            continue;
+        }
+        for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+            let n = p + d;
+            if seen.insert(n) && voxel_sways(world, palette, n) {
+                queue.push_back((n, dist + 1));
+            }
+        }
+    }
+    None
 }
 
 /// Bit `i` set when voxel `i` of a 32-voxel row is not empty.
@@ -602,6 +774,7 @@ fn push_surface_quad(
         mesh.vertices.push(SurfaceVertex {
             pos: (base + u * extent * cu + v * extent * cv).as_vec3().to_array(),
             normal: face,
+            sway: 0,
         });
     }
     mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
@@ -1142,7 +1315,7 @@ mod tests {
                 for z in 0..size.z {
                     for x in 0..size.x {
                         let c = v(x, y, z);
-                        let fast = mesh_chunk_surface(&w, c);
+                        let fast = mesh_chunk_surface(&w, c, &Palette::new());
                         let reference = if w.chunk_is_empty(c) {
                             SurfaceMesh::default()
                         } else {
@@ -1175,7 +1348,7 @@ mod tests {
         for n in [v(32, 31, 31), v(31, 32, 31), v(31, 31, 32)] {
             w.set(n, 1);
         }
-        let m = mesh_chunk_surface(&w, IVec3::ZERO);
+        let m = mesh_chunk_surface(&w, IVec3::ZERO, &Palette::new());
         // only the three inner faces remain
         assert_eq!(m.indices.len(), 3 * 6);
         assert_eq!(m.rendered_voxels, 1);
@@ -1238,7 +1411,7 @@ mod tests {
         };
         let reference = |c: IVec3| mesh_surface(|p| w.is_solid(p), c * CHUNK, IVec3::splat(CHUNK));
         let (ref_ms, ref_tris) = time(&reference);
-        let (fast_ms, fast_tris) = time(&|c| mesh_chunk_surface(&w, c));
+        let (fast_ms, fast_tris) = time(&|c| mesh_chunk_surface(&w, c, &Palette::new()));
         println!(
             "{} chunks: reference {ref_ms:.3} ms/chunk ({ref_tris} tris), fast {fast_ms:.3} ms/chunk ({fast_tris} tris), {:.1}x",
             chunks.len(),
@@ -1265,5 +1438,54 @@ mod tests {
         // the +X face now faces -Z (quarter turn to the left around Y)
         let turned = dst.vertices[24..].iter().filter(|vx| Vec3::from(vx.normal).distance(Vec3::NEG_Z) < 1e-4).count();
         assert_eq!(turned, 4);
+    }
+
+    #[test]
+    fn plants_bend_from_their_root_and_leave_the_ground_and_trunk_still() {
+        let mut world = World::new(v(1, 1, 1));
+        let mut palette = Palette::new();
+        palette.set_sway(2, true);
+        palette.set_sway_if_thin(3, true);
+        // A meadow of type 3, and one lone blade of the same type.
+        for z in 0..6 {
+            for x in 0..6 {
+                world.set(v(x, 0, z), 3);
+            }
+        }
+        for y in 1..=4 {
+            world.set(v(1, y, 1), 3);
+        }
+        // A stalk of type 2, plus a flag leaf two voxels out from it.
+        for y in 1..=6 {
+            world.set(v(8, y, 8), 1);
+            world.set(v(9, y, 8), 2);
+        }
+        world.set(v(10, 4, 8), 2);
+        world.set(v(11, 4, 8), 2);
+        // A trunk voxel beside a leaf, sharing a plane.
+        world.set(v(4, 2, 4), 1);
+        world.set(v(4, 2, 5), 2);
+
+        let mesh = mesh_chunk_surface(&world, IVec3::ZERO, &palette);
+        let (want, _) = brute_faces(&world, IVec3::ZERO);
+        assert_eq!(covered_faces(&mesh), want, "splitting plants must not drop or double a face");
+
+        let sway_at = |x: i32, y: i32, z: i32| {
+            mesh.vertices
+                .iter()
+                .filter(|vx| vx.pos == [x as f32, y as f32, z as f32])
+                .map(|vx| vx.sway)
+                .max()
+                .unwrap_or(0)
+        };
+        // The meadow surface does not sway. The blade's tip does, its root does not.
+        assert_eq!(sway_at(3, 1, 3), 0, "meadow");
+        assert_eq!(sway_at(1, 1, 1), 0, "blade root");
+        assert!(sway_at(1, 5, 1) >= 4, "blade tip {}", sway_at(1, 5, 1));
+        // The flag leaf takes the stalk's root, so its tip is four above the ground line.
+        assert!(sway_at(12, 5, 8) >= 4, "flag leaf {}", sway_at(12, 5, 8));
+        // The trunk corner stays put; the leaf's free corner moves.
+        assert_eq!(sway_at(4, 2, 4), 0, "trunk");
+        assert!(sway_at(5, 3, 6) > 0, "leaf free corner");
     }
 }

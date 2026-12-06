@@ -280,4 +280,15 @@ pub fn setup_palette(p: &mut Palette) {
     // Tilled soil is ground: a scythe cuts the plant and leaves the bed.
     p.set(TILLED, [98, 68, 40], GROUND);
     p.set_anchor(TILLED, true);
+    // Wind. Leaves, wheat, flowers and crops sway. Grass blades share a voxel
+    // with the meadow, so they sway only while they stand alone.
+    let wind = (WHEAT_STEM1..=FLOWER_STEM)
+        .chain(LEAF1..=PINE3)
+        .chain(CROP_VOXEL_FIRST..=CROP_VOXEL_LAST);
+    for v in wind {
+        p.set_sway(v, true);
+    }
+    for v in GRASS1..=GRASS5 {
+        p.set_sway_if_thin(v, true);
+    }
 }

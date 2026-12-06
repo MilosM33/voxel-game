@@ -49,6 +49,9 @@ struct Globals {
     // xyz: chunk-slot table size in (x, z, y). The terrain vertex shader wraps
     // chunk coordinates with this. w is unused.
     world_chunks: vec4<u32>,
+    // xyz: where swaying plants bend around (the player). w: radius in voxels,
+    // past which they stay still.
+    sway: vec4<f32>,
 };
 
 // Voxels of the resident chunks, so a merged face can be painted per cube. Each chunk
@@ -455,11 +458,45 @@ struct WorldOut {
     @location(3) @interpolate(flat) brick: vec3<i32>,
 };
 
+// Bend a plant corner in the wind. `packed.w` bits 6 and up are how many voxels
+// the corner sits above the plant's root (0: ground, trunks, roots). Colour stays
+// on the rest pose, so a merged face still samples the voxel it was built from.
+// The shadow pass does not call this: its map is cached, and a frozen bent
+// shadow would sit off the plant.
+fn plant_sway(rest: vec3<f32>, packed_w: u32) -> vec3<f32> {
+    let h = f32(packed_w >> 6u);
+    let radius = globals.sway.w;
+    if (h < 1.0 || radius <= 0.0) {
+        return rest;
+    }
+    let dist = length(rest.xz - globals.sway.xz);
+    if (dist >= radius) {
+        return rest;
+    }
+    // Full strength through the inner three quarters, then ease off so the
+    // edge of the bubble does not pop.
+    let fade = 1.0 - smoothstep(radius * 0.75, radius, dist);
+    let t = globals.camera_pos.w;
+    let gust = 0.7 + 0.3 * sin(t * 0.37);
+    let phase = dot(rest.xz, vec2<f32>(0.045, 0.037));
+    let wave = sin(t * 1.6 + phase);
+    let flutter = sin(t * 3.2 + phase * 1.7);
+    // Taller tips travel further. A short flower still moves; a wheat ear moves more.
+    let reach = pow(h, 0.62) * 1.15 * gust * fade;
+    let along = reach * (0.75 * wave + 0.25 * flutter);
+    let dir = normalize(vec2<f32>(0.82, 0.42));
+    var out = rest;
+    out.x += dir.x * along;
+    out.z += dir.y * along;
+    out.y += reach * 0.06 * (wave * 0.5 + 0.5);
+    return out;
+}
+
 @vertex
 fn vs_world(in: SurfaceIn) -> WorldOut {
     var out: WorldOut;
     let pos = vec3<f32>(in.packed.xyz);
-    out.clip = globals.view_proj * vec4<f32>(pos, 1.0);
+    out.clip = globals.view_proj * vec4<f32>(plant_sway(pos, in.packed.w), 1.0);
     out.world_pos = pos;
     out.face = in.packed.w & 7u;
     // A corner on the chunk's upper boundary belongs to it, not to the next chunk.

@@ -352,6 +352,7 @@ impl MicroYard {
         engine.camera.far = 16000.0;
         self.place_models(engine);
         self.place_camera(engine);
+        engine.sway_focus = Some(self.player.pos);
         engine.set_title("Micro Yard");
         self.draw_hud(engine);
     }
@@ -1261,6 +1262,9 @@ impl Game for MicroYard {
         } else {
             self.update_on_foot(engine, dt);
         }
+        // Plants bend around whoever is moving through them. The camera, in third
+        // person, sits well behind that point.
+        engine.sway_focus = Some(if self.driving { self.tractor.pos } else { self.player.pos });
         self.update_grenades(engine, dt);
         self.run_farm(engine, dt);
         self.place_models(engine);

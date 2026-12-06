@@ -184,6 +184,11 @@ pub struct ModelHit {
     pub point: Vec3,
 }
 
+/// How far from [`Engine::sway_focus`] leaves, wheat and other swaying plants
+/// still move, in voxels. Past this they stay still, so a large map does not
+/// animate every plant that is only drawn in the distance.
+pub const SWAY_RADIUS: f32 = 256.0;
+
 pub struct Engine {
     pub world: World,
     pub palette: Palette,
@@ -216,6 +221,12 @@ pub struct Engine {
     /// `0` starts it at 60% of the camera's far plane. Set it near `camera.far` to
     /// keep a large farm sharp all the way to the treeline.
     pub fog_start: f32,
+    /// Where swaying plants bend around. Games set this to the player each frame,
+    /// or to the vehicle while it is being driven. `None` uses the camera.
+    pub sway_focus: Option<Vec3>,
+    /// Plants farther than this, in voxels, stay still. The wind eases off over
+    /// the outer quarter of the radius. See [`SWAY_RADIUS`].
+    pub sway_radius: f32,
     /// Whether to draw a small cross at the centre of the screen.
     pub crosshair: bool,
     /// Whether to draw the frames-per-second number in the top-left corner of the screen.
@@ -259,6 +270,8 @@ impl Engine {
             haze: 0.0,
             haze_range: 200.0,
             fog_start: 0.0,
+            sway_focus: None,
+            sway_radius: SWAY_RADIUS,
             crosshair: true,
             show_fps: true,
             ui: Ui::default(),
