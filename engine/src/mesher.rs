@@ -363,7 +363,7 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3, palette: &Palette) -> Sur
     let mut slot_stamp = [0u32; (N + 1) * (N + 1)];
     let mut slot_index = [0u32; (N + 1) * (N + 1)];
     let mut stamp = 0u32;
-    let mut root_of = std::collections::HashMap::new();
+    let mut roots = PlantRoots::new();
     let has_plants = plant_faces.iter().any(|dir| dir.iter().any(|&bits| bits != 0));
     for face in 0..6 {
         mesh.face_start[face] = mesh.indices.len() as u32;
@@ -399,7 +399,7 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3, palette: &Palette) -> Sur
                     pos[ua] = cu as f32;
                     pos[va] = cv as f32;
                     let sway = if swaying {
-                        sway_height(world, palette, origin, pos, face, &mut root_of)
+                        sway_height(world, palette, origin, pos, face, &mut roots)
                     } else {
                         0
                     };
@@ -537,7 +537,7 @@ fn sway_height(
     origin: IVec3,
     pos: [f32; 3],
     face: usize,
-    root_of: &mut std::collections::HashMap<IVec3, i32>,
+    roots: &mut PlantRoots,
 ) -> u32 {
     let (normal, u, v) = FACES[face];
     let axis = |d: IVec3| d.abs().to_array().iter().position(|&c| c == 1).unwrap();
@@ -563,74 +563,64 @@ fn sway_height(
                 return 0;
             }
             found = true;
-            best = best.max(vert_y - plant_root_y(world, palette, p, root_of));
+            best = best.max(vert_y - roots.root_y(world, palette, p));
         }
     }
     if !found || best <= 0 { 0 } else { best as u32 }
 }
 
-/// Lowest voxel of the plant. Downward steps are free. A few steps may go
-/// sideways or back up, so a flag leaf that droops away from its stalk still
-/// reaches the stalk and follows it to the ground. The leaf's own tip is not
-/// the root just because something sways underneath it.
-fn plant_root_y(
-    world: &World,
-    palette: &Palette,
-    p: IVec3,
-    root_of: &mut std::collections::HashMap<IVec3, i32>,
-) -> i32 {
-    if let Some(&y) = root_of.get(&p) {
-        return y;
-    }
-    let y = plant_root_uncached(world, palette, p);
-    root_of.insert(p, y);
-    y
+/// Root height of every swaying voxel touched while meshing one chunk.
+///
+/// The first corner of a connected mass (a wheat plant, a leaf crown) walks
+/// that mass once and stores the lowest voxel for every member. Later corners
+/// read the map. A fresh search per leaf, with its own map, stalls the frame
+/// that streams a birch or pine crown in.
+struct PlantRoots {
+    root_of: std::collections::HashMap<IVec3, i32>,
+    queue: std::collections::VecDeque<IVec3>,
+    members: Vec<IVec3>,
 }
 
-fn plant_root_uncached(world: &World, palette: &Palette, start: IVec3) -> i32 {
-    // Each sideways or upward step spends one of these. Down does not, so a
-    // tall stalk is followed all the way to the soil.
-    const EXTRA: u32 = 6;
-    let mut best_y = start.y;
-    let mut cost_of = std::collections::HashMap::new();
-    let mut queue = std::collections::VecDeque::new();
-    cost_of.insert(start, 0u32);
-    queue.push_back((start, 0u32));
-    let mut pops = 0u32;
-    while let Some((p, cost)) = queue.pop_front() {
-        if cost_of.get(&p).copied().unwrap_or(EXTRA) < cost {
-            continue;
-        }
-        pops += 1;
-        if pops > 16384 {
-            break;
-        }
-        best_y = best_y.min(p.y);
-        if p.y > 0 {
-            let below = p - IVec3::Y;
-            if voxel_sways(world, palette, below)
-                && cost_of.get(&below).map(|&c| cost < c).unwrap_or(true)
-            {
-                cost_of.insert(below, cost);
-                // Same cost as `p`, so it stays ahead of every dearer step.
-                queue.push_front((below, cost));
-            }
-        }
-        if cost >= EXTRA {
-            continue;
-        }
-        for step in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::Y] {
-            let next = p + step;
-            let next_cost = cost + 1;
-            if voxel_sways(world, palette, next)
-                && cost_of.get(&next).map(|&c| next_cost < c).unwrap_or(true)
-            {
-                cost_of.insert(next, next_cost);
-                queue.push_back((next, next_cost));
-            }
+impl PlantRoots {
+    fn new() -> Self {
+        Self {
+            root_of: std::collections::HashMap::new(),
+            queue: std::collections::VecDeque::new(),
+            members: Vec::new(),
         }
     }
-    best_y
+
+    /// Lowest voxel of the connected swaying mass that holds `start`. A flag
+    /// leaf is connected to its stalk, so the leaf bends from the soil the
+    /// stalk stands in, not from the leaf's own tip.
+    fn root_y(&mut self, world: &World, palette: &Palette, start: IVec3) -> i32 {
+        if let Some(&y) = self.root_of.get(&start) {
+            return y;
+        }
+        self.queue.clear();
+        self.members.clear();
+        self.queue.push_back(start);
+        // Claim `start` before walking so a neighbour cannot enqueue it again.
+        // The real height replaces this once the whole mass is known.
+        self.root_of.insert(start, i32::MAX);
+        let mut best = start.y;
+        while let Some(p) = self.queue.pop_front() {
+            best = best.min(p.y);
+            self.members.push(p);
+            for step in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+                let n = p + step;
+                if self.root_of.contains_key(&n) || !voxel_sways(world, palette, n) {
+                    continue;
+                }
+                self.root_of.insert(n, i32::MAX);
+                self.queue.push_back(n);
+            }
+        }
+        for &m in &self.members {
+            self.root_of.insert(m, best);
+        }
+        best
+    }
 }
 
 /// Bit `i` set when voxel `i` of a 32-voxel row is not empty.
@@ -1512,5 +1502,37 @@ mod tests {
         // The trunk corner stays put; the leaf's free corner moves.
         assert_eq!(sway_at(4, 2, 4), 0, "trunk");
         assert!(sway_at(5, 3, 6) > 0, "leaf free corner");
+    }
+
+    #[test]
+    fn a_connected_crown_shares_one_root() {
+        let mut world = World::new(v(1, 1, 1));
+        let mut palette = Palette::new();
+        palette.set_sway(2, true);
+        // One solid crown. Every leaf touches the next, which is the case that
+        // used to repeat the root walk for every exposed voxel.
+        for z in 8..24 {
+            for y in 8..24 {
+                for x in 8..24 {
+                    world.set(v(x, y, z), 2);
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        let mesh = mesh_chunk_surface(&world, IVec3::ZERO, &palette);
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_millis() < 500, "crown mesh took {elapsed:?}");
+
+        let sway_at = |x: i32, y: i32, z: i32| {
+            mesh.vertices
+                .iter()
+                .filter(|vx| vx.pos == [x as f32, y as f32, z as f32])
+                .map(|vx| vx.sway)
+                .max()
+                .unwrap_or(0)
+        };
+        // The top bends from the bottom of the mass. The base stays put.
+        assert!(sway_at(24, 24, 24) >= 14, "crown top {}", sway_at(24, 24, 24));
+        assert_eq!(sway_at(8, 8, 8), 0, "crown base");
     }
 }
