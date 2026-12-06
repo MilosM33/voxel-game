@@ -1,8 +1,10 @@
+pub mod achievements;
 mod app;
 pub mod camera;
 pub mod collapse;
 pub mod debris;
 pub mod engine;
+pub mod font;
 pub mod input;
 pub mod mesher;
 pub mod model;
@@ -23,6 +25,7 @@ pub use model::{Transform, VoxelGrid};
 pub use debris::{Debris, Particle, DEBRIS_LIFE, DEBRIS_SIZE};
 pub use physics::{overlaps_solid, step_body, Body};
 pub use raycast::{raycast, raycast_grid, Hit};
+pub use achievements::{Achievement, Achievements};
 pub use app::run;
 pub use camera::Camera;
 pub use engine::{ticks_for_frame, Config, Engine, Game, ModelHit, ModelId, TICK};

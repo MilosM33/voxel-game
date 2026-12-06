@@ -151,6 +151,7 @@ impl<G: Game> App<G> {
             self.engine.input.end_update();
         }
         if self.engine.quit {
+            self.engine.achievements.save();
             event_loop.exit();
             return;
         }
@@ -184,7 +185,11 @@ impl<G: Game> ApplicationHandler for App<G> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // Not every platform returns from the event loop, so save here too.
+                self.engine.achievements.save();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(screen) = &mut self.screen {
                     screen.resize(size.width, size.height);
@@ -235,6 +240,9 @@ impl<G: Game> ApplicationHandler for App<G> {
 /// Opens a window and runs `game` until the window is closed or the game quits.
 pub fn run(config: Config, mut game: impl Game + 'static) {
     let mut engine = Engine::new(&config);
+    if let Some(dir) = game.save_name().and_then(crate::achievements::data_dir) {
+        engine.achievements.save_to(dir.join("achievements.txt"));
+    }
     game.init(&mut engine);
     let mut app = App {
         game,
@@ -250,6 +258,7 @@ pub fn run(config: Config, mut game: impl Game + 'static) {
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("window system error: {error}");
     }
+    app.engine.achievements.save();
     if let Some(error) = app.error {
         eprintln!("could not start: {error}");
         std::process::exit(1);

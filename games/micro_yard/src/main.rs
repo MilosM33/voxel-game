@@ -17,6 +17,9 @@ mod palette;
 
 use std::f32::consts::PI;
 
+use voxel_engine::achievements::PLAY_SECONDS;
+use voxel_engine::{Achievement, TICK};
+
 use voxel_engine::{
     overlaps_solid, raycast, step_body, Body, Config, Controls, Engine, Game, KeyCode, Mat4,
     ModelId, MouseButton, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
@@ -152,6 +155,11 @@ struct MicroYard {
     shot_wait: f32,
     grenade_wait: f32,
     wrecked: usize,
+    /// How much of `wrecked` and `mowed` the achievements have already been told.
+    wrecked_seen: usize,
+    /// Cubes the tractor's mower has cut since the yard was built.
+    mowed: usize,
+    mowed_seen: usize,
     paused_clock: bool,
     farm: farm::Farm,
     /// Last (driving, tool, wrecked, farm revision) shown in the window title.
@@ -172,6 +180,9 @@ impl MicroYard {
             shot_wait: 0.0,
             grenade_wait: 0.0,
             wrecked: 0,
+            wrecked_seen: 0,
+            mowed: 0,
+            mowed_seen: 0,
             paused_clock: false,
             farm: farm::Farm::new(),
             caption_key: None,
@@ -185,6 +196,30 @@ impl MicroYard {
         }
         self.caption_key = Some(key);
         engine.set_title(&self.title());
+    }
+
+    /// Tells the achievements what happened this tick. Rebuilding the yard never
+    /// takes anything back: the counters live in the engine, not in the yard.
+    fn report(&mut self, engine: &mut Engine) {
+        let a = &mut engine.achievements;
+        let tally = self.farm.take_tally();
+        a.add("wheat_cubes_cut", tally.wheat_cubes as f64);
+        a.add("seeds_planted", tally.planted as f64);
+        for (crop, &n) in farm::Crop::ALL.iter().zip(&tally.harvested) {
+            if n == 0 {
+                continue;
+            }
+            let stat = format!("harvested_{}", crop.name());
+            if a.get(&stat) == 0.0 {
+                a.add("crop_kinds_harvested", 1.0);
+            }
+            a.add(&stat, n as f64);
+            a.add("plants_harvested", n as f64);
+        }
+        a.add("cubes_wrecked", self.wrecked.saturating_sub(self.wrecked_seen) as f64);
+        self.wrecked_seen = self.wrecked;
+        a.add("tractor_mowed", self.mowed.saturating_sub(self.mowed_seen) as f64);
+        self.mowed_seen = self.mowed;
     }
 
     fn parts(&self) -> Parts {
@@ -203,7 +238,7 @@ impl MicroYard {
                 Tool::Scythe => "scythe harvests",
                 Tool::Rifle => "rifle",
             };
-            format!("Micro Yard — {tool_name} | {hud} | 1/2/Q tool  E tractor  V view")
+            format!("Micro Yard — {tool_name} | {hud} | 1/2/Q tool  E tractor  V view  Tab achievements")
         }
     }
 
@@ -254,6 +289,9 @@ impl MicroYard {
         self.tool = Tool::Scythe;
         self.swing_timer = 0.0;
         self.wrecked = 0;
+        self.wrecked_seen = 0;
+        self.mowed = 0;
+        self.mowed_seen = 0;
         self.shot_wait = 0.0;
         self.grenade_wait = 0.0;
         self.farm = farm::Farm::new();
@@ -579,6 +617,7 @@ impl MicroYard {
             self.farm.collect(&mut engine.world, &mowed_soft);
             self.scatter_cut_particles(engine, &mowed_soft, from, fwd + Vec3::Y * 0.45);
             self.wrecked += mowed_soft.len();
+            self.mowed += mowed_soft.len();
         }
         if !ram_removed.is_empty() {
             self.farm.collect(&mut engine.world, &ram_removed);
@@ -587,6 +626,13 @@ impl MicroYard {
             self.wrecked += ram_removed.len();
         }
         mowed_soft.len() + ram_removed.len()
+    }
+
+    /// Climbs in or out, as `E` does.
+    fn use_tractor(&mut self, engine: &mut Engine) {
+        if self.toggle_tractor(engine) && self.driving {
+            engine.achievements.add("tractor_entered", 1.0);
+        }
     }
 
     fn toggle_tractor(&mut self, engine: &Engine) -> bool {
@@ -812,6 +858,9 @@ impl Game for MicroYard {
         engine.fog_start = 7500.0;
         engine.clouds = 0.55;
         engine.debris.size = 2.0;
+        for achievement in achievements() {
+            engine.achievements.define(achievement);
+        }
         self.reset(engine);
     }
 
@@ -862,7 +911,7 @@ impl Game for MicroYard {
         engine.camera.look(-look.x, -look.y);
 
         if engine.input.key_pressed(KeyCode::KeyE) {
-            self.toggle_tractor(engine);
+            self.use_tractor(engine);
         }
         if self.driving {
             self.update_driving(engine, dt);
@@ -874,7 +923,42 @@ impl Game for MicroYard {
         self.place_models(engine);
         self.place_camera(engine);
         self.refresh_title(engine);
+        self.report(engine);
     }
+
+    fn save_name(&self) -> Option<&str> {
+        Some("micro_yard")
+    }
+}
+
+/// Micro Yard's achievements, in the order the panel lists them: the ones a new player
+/// trips over first, then the long hauls.
+fn achievements() -> Vec<Achievement> {
+    const WHEAT: f64 = farm::WHEAT_PER_BUNDLE as f64;
+    vec![
+        Achievement::new("first_cut", "First Cut", "Cut your first wheat", "wheat_cubes_cut", 1.0),
+        Achievement::new("behind_the_wheel", "Behind the Wheel", "Climb into the tractor", "tractor_entered", 1.0),
+        Achievement::new("green_thumb", "Green Thumb", "Plant your first seed", "seeds_planted", 1.0),
+        Achievement::new("first_harvest", "First Harvest", "Harvest a ripe plant", "plants_harvested", 1.0),
+        Achievement::new("settling_in", "Settling In", "Play for 5 minutes", PLAY_SECONDS, 300.0).shown_per(60.0),
+        // One wheat is 40 cubes. A scythe swing in tall wheat is about 28 wheat, and the
+        // yard starts with some 230 000, so the last of these is most of the map.
+        Achievement::new("field_hand", "Field Hand", "Cut 100 wheat", "wheat_cubes_cut", 100.0 * WHEAT)
+            .shown_per(WHEAT),
+        Achievement::new("reaper", "Reaper", "Cut 1000 wheat", "wheat_cubes_cut", 1000.0 * WHEAT)
+            .shown_per(WHEAT),
+        Achievement::new("harvest_king", "Harvest King", "Cut 10000 wheat", "wheat_cubes_cut", 10_000.0 * WHEAT)
+            .shown_per(WHEAT),
+        Achievement::new("bare_fields", "Bare Fields", "Cut 100000 wheat", "wheat_cubes_cut", 100_000.0 * WHEAT)
+            .shown_per(WHEAT),
+        Achievement::new("sower", "Sower", "Plant 50 seeds", "seeds_planted", 50.0),
+        Achievement::new("one_of_each", "One of Each", "Harvest all five crops", "crop_kinds_harvested", 5.0),
+        Achievement::new("full_barn", "Full Barn", "Harvest 100 ripe plants", "plants_harvested", 100.0),
+        // The tractor mows about a thousand cubes a second on open ground.
+        Achievement::new("mower", "Mower", "Mow a million cubes by tractor", "tractor_mowed", 1_000_000.0),
+        Achievement::new("wrecker", "Wrecker", "Break 3 million cubes", "cubes_wrecked", 3_000_000.0),
+        Achievement::new("old_hand", "Old Hand", "Play for 1 hour", PLAY_SECONDS, 3600.0).shown_per(60.0),
+    ]
 }
 
 fn config() -> Config {
@@ -892,6 +976,222 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_achievement_list_fits_the_panel_and_its_ids_are_usable_in_the_save_file() {
+        let list = achievements();
+        // The panel has no scrolling and holds 16 rows in a 1280x720 window.
+        assert!(list.len() <= 16, "{} achievements do not fit the panel", list.len());
+        for (i, a) in list.iter().enumerate() {
+            assert!(!a.id.is_empty() && !a.id.contains(char::is_whitespace), "bad id {:?}", a.id);
+            assert!(!a.stat.contains(char::is_whitespace), "bad stat {:?}", a.stat);
+            assert!(list[..i].iter().all(|b| b.id != a.id), "{} is declared twice", a.id);
+            assert!(a.goal >= 1.0);
+            // Only characters the screen font can draw.
+            for c in a.title.chars().chain(a.description.chars()) {
+                assert!(c == ' ' || voxel_engine::font::SUPPORTED.contains(c.to_ascii_uppercase()), "{c:?} in {}", a.id);
+            }
+        }
+        for id in ["first_cut", "behind_the_wheel", "settling_in", "reaper"] {
+            assert!(list.iter().any(|a| a.id == id), "{id} is missing");
+        }
+    }
+
+    /// The yard with the player standing in the tall wheat, looking into it.
+    fn in_the_wheat() -> (MicroYard, Engine) {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        game.player.pos = Vec3::new(624.0, courtyard::terrain_y(624, 760) as f32 + 52.01, 760.0);
+        engine.camera.pos = game.head();
+        engine.camera.yaw = -PI * 0.5;
+        engine.camera.pitch = -0.2;
+        (game, engine)
+    }
+
+    #[test]
+    fn the_first_swing_in_the_wheat_unlocks_first_cut_and_counts_honest_wheat() {
+        let (mut game, mut engine) = in_the_wheat();
+        assert_eq!(engine.achievements.unlocked_count(), 0);
+        let cut = game.swing_scythe(&mut engine);
+        game.report(&mut engine);
+        let a = &engine.achievements;
+        assert!(a.is_unlocked("first_cut"));
+        assert_eq!(a.banner().unwrap().id, "first_cut");
+        let wheat = a.get("wheat_cubes_cut");
+        assert!(wheat > 10.0 && wheat <= cut as f64, "{wheat} wheat cubes of {cut} cut");
+        assert_eq!(a.get("cubes_wrecked"), cut as f64);
+        // One swing is a few dozen wheat, far from the thousand.
+        assert!(!a.is_unlocked("reaper"));
+        // Reporting again adds nothing.
+        game.report(&mut engine);
+        assert_eq!(engine.achievements.get("wheat_cubes_cut"), wheat);
+    }
+
+    #[test]
+    fn rebuilding_the_yard_keeps_achievement_progress() {
+        let (mut game, mut engine) = in_the_wheat();
+        game.swing_scythe(&mut engine);
+        game.report(&mut engine);
+        let (wheat, wrecked) = (engine.achievements.get("wheat_cubes_cut"), engine.achievements.get("cubes_wrecked"));
+        game.reset(&mut engine);
+        game.report(&mut engine);
+        assert_eq!(game.wrecked, 0);
+        assert_eq!(engine.achievements.get("wheat_cubes_cut"), wheat);
+        assert_eq!(engine.achievements.get("cubes_wrecked"), wrecked);
+        assert!(engine.achievements.is_unlocked("first_cut"));
+        // And counting carries on from there after the rebuild.
+        game.player.pos = Vec3::new(624.0, courtyard::terrain_y(624, 760) as f32 + 52.01, 760.0);
+        engine.camera.pos = game.head();
+        engine.camera.yaw = -PI * 0.5;
+        engine.camera.pitch = -0.2;
+        let cut = game.swing_scythe(&mut engine);
+        game.report(&mut engine);
+        assert_eq!(engine.achievements.get("cubes_wrecked"), wrecked + cut as f64);
+    }
+
+    #[test]
+    fn climbing_into_the_tractor_unlocks_once_and_climbing_out_does_not_count() {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        // Let the tractor settle on its wheels first.
+        for _ in 0..10 {
+            game.step_tractor(&mut engine, Controls { brake: true, ..Default::default() }, TICK);
+        }
+        // Too far away: nothing happens.
+        game.player.pos = game.tractor.pos + Vec3::new(4000.0, 0.0, 0.0);
+        game.use_tractor(&mut engine);
+        assert_eq!(engine.achievements.get("tractor_entered"), 0.0);
+        game.player.pos = game.tractor.pos + Vec3::new(-90.0, 0.0, 0.0);
+        game.use_tractor(&mut engine);
+        assert!(game.driving && engine.achievements.is_unlocked("behind_the_wheel"));
+        // Drive into the open: parked, the tractor has no free ground beside it to step onto.
+        for _ in 0..90 {
+            game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: -0.42, brake: false }, TICK);
+        }
+        game.use_tractor(&mut engine);
+        assert!(!game.driving);
+        assert_eq!(engine.achievements.get("tractor_entered"), 1.0);
+    }
+
+    #[test]
+    fn mowing_with_the_tractor_counts_toward_mower() {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        let mut mowed = 0;
+        for _ in 0..120 {
+            mowed += game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: 0.0, brake: false }, TICK);
+        }
+        game.report(&mut engine);
+        let counted = engine.achievements.get("tractor_mowed");
+        assert!(counted > 100.0 && counted <= mowed as f64, "{counted} counted of {mowed} cleared");
+    }
+
+    #[test]
+    fn planting_and_harvesting_each_crop_unlocks_one_of_each() {
+        use voxel_engine::IVec3;
+        let mut engine = Engine::new(&Config {
+            title: "plant".into(),
+            world_chunks: IVec3::new(8, 2, 4),
+            debris_cap: 32,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 0..128 {
+            for x in 0..256 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        for achievement in achievements() {
+            engine.achievements.define(achievement);
+        }
+        let mut game = MicroYard::new();
+        for (i, crop) in farm::Crop::ALL.into_iter().enumerate() {
+            let soil = IVec3::new(30 + i as i32 * 40, 4, 64);
+            game.farm.select(crop);
+            assert!(game.farm.try_plant(&mut engine.world, soil));
+            game.report(&mut engine);
+            // The first square is planted twice, below.
+            let planted = if i == 0 { 1.0 } else { i as f64 + 2.0 };
+            assert_eq!(engine.achievements.get("seeds_planted"), planted);
+            // Cut it young: the seed comes back, but that is no harvest.
+            if i == 0 {
+                let young = crop_voxels(&engine.world);
+                game.farm.collect(&mut engine.world, &young);
+                game.report(&mut engine);
+                assert_eq!(engine.achievements.get("plants_harvested"), 0.0);
+                assert!(game.farm.try_plant(&mut engine.world, soil));
+            }
+            for _ in 0..4 {
+                game.farm.grow(&mut engine.world, crop.stage_seconds() + 0.05);
+            }
+            let ripe = crop_voxels(&engine.world);
+            assert!(!ripe.is_empty());
+            game.farm.collect(&mut engine.world, &ripe);
+            game.report(&mut engine);
+            assert_eq!(engine.achievements.get("crop_kinds_harvested"), i as f64 + 1.0, "{}", crop.name());
+        }
+        let a = &engine.achievements;
+        assert!(a.is_unlocked("green_thumb") && a.is_unlocked("first_harvest") && a.is_unlocked("one_of_each"));
+        assert_eq!(a.get("plants_harvested"), 5.0);
+        // A second wheat harvest is not a sixth kind.
+        game.farm.select(farm::Crop::Wheat);
+        assert!(game.farm.try_plant(&mut engine.world, IVec3::new(30, 4, 64)));
+        for _ in 0..4 {
+            game.farm.grow(&mut engine.world, 7.0);
+        }
+        let ripe = crop_voxels(&engine.world);
+        game.farm.collect(&mut engine.world, &ripe);
+        game.report(&mut engine);
+        assert_eq!(engine.achievements.get("crop_kinds_harvested"), 5.0);
+        assert_eq!(engine.achievements.get("plants_harvested"), 6.0);
+        // The ripe wheat counted as the grain it gave.
+        assert!(engine.achievements.get("wheat_cubes_cut") >= 2.0 * farm::WHEAT_PER_BUNDLE as f64);
+    }
+
+    fn crop_voxels(world: &World) -> Vec<(voxel_engine::IVec3, voxel_engine::Voxel)> {
+        let size = world.size();
+        let mut out = Vec::new();
+        for z in 0..size.z {
+            for x in 0..size.x {
+                for y in 5..size.y {
+                    let p = voxel_engine::IVec3::new(x, y, z);
+                    let v = world.get(p);
+                    if (palette::CROP_VOXEL_FIRST..=palette::CROP_VOXEL_LAST).contains(&v) {
+                        out.push((p, v));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The panel as the player sees it, part-way through the game.
+    #[test]
+    fn the_achievement_panel_can_be_rendered() {
+        let (mut game, mut engine) = in_the_wheat();
+        game.place_camera(&mut engine);
+        game.swing_scythe(&mut engine);
+        game.report(&mut engine);
+        let a = &mut engine.achievements;
+        a.add("tractor_entered", 1.0);
+        a.add(PLAY_SECONDS, 1234.0);
+        a.add("seeds_planted", 7.0);
+        a.open = true;
+        let quads = engine.achievements.overlay_rects(1280, 720).len();
+        assert!(quads > 1000, "the panel should be there, got {quads} rectangles");
+        let Some(img) = voxel_engine::snapshot(&engine, 1280, 720) else {
+            eprintln!("no GPU; skipped the achievement panel picture");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        voxel_engine::save_bmp(&dir.join("achievements-panel.bmp"), 1280, 720, &img).unwrap();
+        // The dark panel covers the middle of the picture.
+        let dark = img.iter().filter(|p| p[0] < 40 && p[1] < 40 && p[2] < 45).count();
+        assert!(dark > 1280 * 720 / 4, "the panel did not show up ({dark} dark pixels)");
+    }
 
     /// A short row of ripe crops, so the five plants can be told apart in one picture.
     #[test]

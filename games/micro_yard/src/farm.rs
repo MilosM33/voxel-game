@@ -22,7 +22,7 @@ const MAX_ABOVE: i32 = 96;
 /// does not rebuild the world in a single frame.
 const RESTAMPS_PER_TICK: usize = 4;
 /// Wild wheat voxels that add up to one bundle of grain and one seed.
-const WHEAT_PER_BUNDLE: u32 = 40;
+pub const WHEAT_PER_BUNDLE: u32 = 40;
 
 pub const STAGES: u8 = 4;
 pub const MATURE: u8 = STAGES - 1;
@@ -86,6 +86,18 @@ struct Plot {
     soil_y: i32,
 }
 
+/// What the player has done on the farm since the game last asked: the raw events
+/// behind the achievements. Unlike the pouch, nothing here is rounded up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Wheat cubes cut, wild or planted. [`WHEAT_PER_BUNDLE`] of them make one wheat.
+    pub wheat_cubes: u32,
+    /// Seeds put in the ground.
+    pub planted: u32,
+    /// Ripe plants harvested, one count per [`Crop`].
+    pub harvested: [u32; 5],
+}
+
 pub struct Farm {
     plots: std::collections::HashMap<(i32, i32), Plot>,
     /// Seeds ready to plant, one count per [`Crop`].
@@ -97,6 +109,7 @@ pub struct Farm {
     pub revision: u32,
     /// Voxels cleared to make the last bed. The game settles these so a cut stalk falls.
     cleared: Vec<(IVec3, Voxel)>,
+    tally: Tally,
 }
 
 impl Farm {
@@ -110,6 +123,7 @@ impl Farm {
             selected: Crop::Wheat,
             revision: 0,
             cleared: Vec::new(),
+            tally: Tally::default(),
         }
     }
 
@@ -118,6 +132,11 @@ impl Farm {
             self.selected = crop;
             self.touch();
         }
+    }
+
+    /// Hands over what happened since the last call and starts counting afresh.
+    pub fn take_tally(&mut self) -> Tally {
+        std::mem::take(&mut self.tally)
     }
 
     pub fn plot_count(&self) -> usize {
@@ -171,6 +190,7 @@ impl Farm {
         self.note_wild_wheat(wheat);
         till(world, x, z, soil_y);
         self.seeds[self.selected as usize] -= 1;
+        self.tally.planted += 1;
         let plot = Plot { kind: self.selected, stage: 0, age: 0.0, x, z, soil_y };
         stamp(world, &plot);
         self.plots.insert(cell, plot);
@@ -203,6 +223,11 @@ impl Farm {
                 let (seeds, food) = plot.kind.mature_yield();
                 self.seeds[plot.kind as usize] += seeds;
                 self.produce[plot.kind as usize] += food;
+                self.tally.harvested[plot.kind as usize] += 1;
+                if plot.kind == Crop::Wheat {
+                    // A ripe wheat plant counts as the grain it gives.
+                    self.tally.wheat_cubes += food * WHEAT_PER_BUNDLE;
+                }
             } else {
                 self.seeds[plot.kind as usize] += 1;
             }
@@ -324,6 +349,7 @@ impl Farm {
         if voxels == 0 {
             return false;
         }
+        self.tally.wheat_cubes += voxels;
         let bundles = (voxels / WHEAT_PER_BUNDLE).max(1);
         self.seeds[Crop::Wheat as usize] += bundles;
         self.produce[Crop::Wheat as usize] += bundles;
