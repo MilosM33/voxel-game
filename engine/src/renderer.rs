@@ -60,6 +60,9 @@ const SHADOW_HOLD: f32 = 0.99998;
 const SHADOW_JUMP: f32 = 0.99863;
 /// Triangles per frame spent on a shadow map that is rebuilt over several frames.
 const SHADOW_REBUILD_TRIS: u64 = 1_000_000;
+/// Voxels per shadow texel once a world no longer fits the map at this density.
+/// The current yard is finer than this, so it keeps one map of the whole ground.
+const SHADOW_TEXEL_MAX: f32 = 4.0;
 
 /// A world shadow map being redrawn for a light that has drifted, a few clusters a frame,
 /// while the old one stays in use.
@@ -71,6 +74,9 @@ struct ShadowRebuild {
     /// Chunks edited since the rebuild began; redrawn once it is complete.
     edits: Vec<IVec3>,
     started: bool,
+    /// Snapped centre of a camera-fitted shadow volume. `None` when the map covers
+    /// the whole world.
+    focus: Option<Vec3>,
 }
 /// `write_texture` rows must start on this stride.
 const TEXEL_ROW_ALIGN: usize = 256;
@@ -124,6 +130,11 @@ const BRICK_VOLUME: usize = (BRICK * BRICK * BRICK) as usize;
 /// Bricks per axis of the atlas a slot can address: slot coordinates are packed six
 /// bits each into the chunk table.
 const ATLAS_GRID_MAX: i32 = 64;
+/// The slot table covers at most this many chunks in x or z. Resident terrain is a
+/// disc of a few dozen chunks, so past this the table wraps instead of growing with
+/// the world — a map wider than the 3D-texture limit still has a brick for every
+/// chunk on screen.
+const TABLE_AXIS_MAX: i32 = 256;
 /// Bricks along x and y of the atlas once it has grown past its first few slots; it
 /// then grows along z, one 32x32 layer of bricks (about 40 MB) at a time.
 const ATLAS_LAYER: i32 = 32;
@@ -264,35 +275,47 @@ impl VoxelPool {
         atlas + self.size.x as u64 * self.size.y as u64 * self.size.z as u64 * 4
     }
 
+    /// `(width, height, depth)` of the slot table, which the vertex shader wraps chunk
+    /// coordinates with. Width is x, height is z, depth is y.
+    fn slot_dims(&self) -> [u32; 4] {
+        [self.size.x as u32, self.size.z as u32, self.size.y as u32, 0]
+    }
+
     /// Forgets every brick and makes an all-empty table for a world of `size` chunks.
-    /// The atlas keeps its size: its slots are simply all free again.
+    /// The atlas keeps its size: its slots are simply all free again. The table covers
+    /// the world in y, and at most [`TABLE_AXIS_MAX`] chunks in x and z.
     fn reset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: IVec3) {
         let limit = device.limits().max_texture_dimension_3d as i32;
-        let size = size.max(IVec3::ONE);
+        let world = size.max(IVec3::ONE);
         assert!(
-            size.max_element() <= limit,
-            "world of {size} chunks exceeds the 3D texture limit {limit} of the chunk table"
+            world.y <= limit,
+            "world of {world} chunks is taller than the 3D texture limit {limit} of the chunk table"
         );
-        self.table = Self::table_texture(device, size);
+        let table = IVec3::new(
+            world.x.min(TABLE_AXIS_MAX).min(limit).max(1),
+            world.y,
+            world.z.min(TABLE_AXIS_MAX).min(limit).max(1),
+        );
+        self.table = Self::table_texture(device, table);
         if device.features().contains(wgpu::Features::CLEAR_TEXTURE) {
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.clear_texture(&self.table, &Default::default());
             queue.submit([encoder.finish()]);
         } else {
-            let row = (size.x as usize * 4).next_multiple_of(TEXEL_ROW_ALIGN);
-            let zeros = vec![0u8; row * size.z as usize * size.y as usize];
+            let row = (table.x as usize * 4).next_multiple_of(TEXEL_ROW_ALIGN);
+            let zeros = vec![0u8; row * table.z as usize * table.y as usize];
             queue.write_texture(
                 self.table.as_image_copy(),
                 &zeros,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row as u32),
-                    rows_per_image: Some(size.z as u32),
+                    rows_per_image: Some(table.z as u32),
                 },
                 self.table.size(),
             );
         }
-        self.size = size;
+        self.size = table;
         self.slots.clear();
         self.free = Self::slots_between(IVec3::ZERO, self.grid);
         self.group = Self::bind(device, &self.layout, &self.atlas, &self.table, &self.palette_buf);
@@ -355,7 +378,11 @@ impl VoxelPool {
 
     fn set_table(&self, queue: &wgpu::Queue, chunk: IVec3, value: u32) {
         let mut copy = self.table.as_image_copy();
-        copy.origin = wgpu::Origin3d { x: chunk.x as u32, y: chunk.z as u32, z: chunk.y as u32 };
+        copy.origin = wgpu::Origin3d {
+            x: chunk.x.rem_euclid(self.size.x) as u32,
+            y: chunk.z.rem_euclid(self.size.z) as u32,
+            z: chunk.y.rem_euclid(self.size.y) as u32,
+        };
         queue.write_texture(
             copy,
             &value.to_le_bytes(),
@@ -406,38 +433,30 @@ impl VoxelPool {
 /// `x + BRICK * (z + BRICK * y)` and is world voxel `chunk * CHUNK - 1 + (x, y, z)`.
 fn fill_brick(world: &World, chunk: IVec3) -> Box<[u8]> {
     let mut out = vec![0u8; BRICK_VOLUME].into_boxed_slice();
-    let mut near: [[[Option<&[u8; (CHUNK * CHUNK * CHUNK) as usize]>; 3]; 3]; 3] = Default::default();
-    for (dy, plane) in near.iter_mut().enumerate() {
-        for (dz, row) in plane.iter_mut().enumerate() {
-            for (dx, c) in row.iter_mut().enumerate() {
-                *c = world.chunk_voxels(chunk + IVec3::new(dx as i32 - 1, dy as i32 - 1, dz as i32 - 1));
-            }
-        }
-    }
     // Padded index 0 is the neighbour's last voxel, 1..=CHUNK this chunk's, CHUNK + 1 the next one's first.
-    let split = |p: i32| -> (usize, i32) {
+    let split = |p: i32| -> (i32, i32) {
         match p {
-            0 => (0, CHUNK - 1),
-            p if p <= CHUNK => (1, p - 1),
-            _ => (2, 0),
+            0 => (-1, CHUNK - 1),
+            p if p <= CHUNK => (0, p - 1),
+            _ => (1, 0),
         }
     };
     let n = CHUNK as usize;
     for py in 0..BRICK {
-        let (ny, ly) = split(py);
+        let (dy, ly) = split(py);
         for pz in 0..BRICK {
-            let (nz, lz) = split(pz);
-            let src = (CHUNK * (lz + CHUNK * ly)) as usize;
+            let (dz, lz) = split(pz);
             let dst = (BRICK * (pz + BRICK * py)) as usize;
             let row = &mut out[dst..dst + BRICK as usize];
-            if let Some(v) = near[ny][nz][0] {
-                row[0] = v[src + n - 1];
+            let src_z = lz as usize;
+            if let Some(slice) = world.chunk_slice(chunk + IVec3::new(-1, dy, dz), ly) {
+                row[0] = slice[n - 1 + n * src_z];
             }
-            if let Some(v) = near[ny][nz][1] {
-                row[1..=n].copy_from_slice(&v[src..src + n]);
+            if let Some(slice) = world.chunk_slice(chunk + IVec3::new(0, dy, dz), ly) {
+                row[1..=n].copy_from_slice(&slice[n * src_z..n * src_z + n]);
             }
-            if let Some(v) = near[ny][nz][2] {
-                row[n + 1] = v[src];
+            if let Some(slice) = world.chunk_slice(chunk + IVec3::new(1, dy, dz), ly) {
+                row[n + 1] = slice[n * src_z];
             }
         }
     }
@@ -457,17 +476,17 @@ const OCT_PLANES: usize = (CHUNK * OCT) as usize + 1;
 /// One chunk's surface as the GPU draws it, kept so its cluster can be re-merged.
 #[derive(PartialEq)]
 struct ChunkMesh {
-    /// World-space corner (voxel corners sit on integers, so 16 bits keeps them exactly
-    /// and halves the vertex data the GPU reads) and face index.
-    vertices: Vec<[u16; 4]>,
+    /// World-space corner (voxel corners sit on integers, so an unsigned integer keeps
+    /// them exactly past the 65535 a 16-bit coordinate would wrap) and face index.
+    vertices: Vec<[u32; 4]>,
     /// Chunk-local indices grouped by face direction, and within one direction by the
     /// plane the face lies on: faces of direction `f` on chunk-local plane `p` are
     /// `planes[f][p]..planes[f][p + 1]`.
     indices: Vec<u32>,
     planes: Box<[[u32; CHUNK_PLANES + 1]; 6]>,
     /// Bounds of all vertices.
-    min: [u16; 3],
-    max: [u16; 3],
+    min: [u32; 3],
+    max: [u32; 3],
     rendered_voxels: usize,
 }
 
@@ -488,18 +507,18 @@ fn build_chunk_mesh(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
         return None;
     }
     let origin = chunk * CHUNK;
-    let mut min = [u16::MAX; 3];
-    let mut max = [0u16; 3];
-    let vertices: Vec<[u16; 4]> = mesh
+    let mut min = [u32::MAX; 3];
+    let mut max = [0u32; 3];
+    let vertices: Vec<[u32; 4]> = mesh
         .vertices
         .iter()
         .map(|v: &SurfaceVertex| {
             let p = [
-                (v.pos[0] as i32 + origin.x) as u16,
-                (v.pos[1] as i32 + origin.y) as u16,
-                (v.pos[2] as i32 + origin.z) as u16,
+                (v.pos[0] as i32 + origin.x) as u32,
+                (v.pos[1] as i32 + origin.y) as u32,
+                (v.pos[2] as i32 + origin.z) as u32,
             ];
-            let mut upper = 0u16;
+            let mut upper = 0u32;
             for a in 0..3 {
                 min[a] = min[a].min(p[a]);
                 max[a] = max[a].max(p[a]);
@@ -507,7 +526,7 @@ fn build_chunk_mesh(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
                     upper |= 8 << a;
                 }
             }
-            [p[0], p[1], p[2], v.normal as u16 | upper]
+            [p[0], p[1], p[2], v.normal as u32 | upper]
         })
         .collect();
     // Counting sort of each direction's triangles by plane (all three corners share it).
@@ -1088,6 +1107,8 @@ pub(crate) struct Renderer {
     /// Light direction and matrix the world shadow map was built with.
     baked_dir: Option<Vec3>,
     baked_light: Option<(Mat4, f32)>,
+    /// Centre of a camera-fitted shadow, when the world is too big for one map of it.
+    baked_focus: Option<Vec3>,
     last_shadow_models: Vec<(u32, u64, [f32; 16])>,
     /// The shadow map and sky LUT as the scene pass reads them.
     scene_group: wgpu::BindGroup,
@@ -1101,7 +1122,7 @@ pub(crate) struct Renderer {
     /// Clusters whose GPU buffers need re-concatenation before the next draw.
     dirty_clusters: HashSet<IVec3>,
     /// Reused while re-merging a cluster.
-    merge_vertices: Vec<[u16; 4]>,
+    merge_vertices: Vec<[u32; 4]>,
     merge_indices: Vec<u32>,
     chunk_rendered_voxels: usize,
     /// GPU copies of model meshes, with the model version they were built from.
@@ -1133,6 +1154,9 @@ pub(crate) struct Renderer {
     far: HashMap<(i32, i32), Option<FarTile>>,
     /// Columns whose voxels changed since their far tile was built.
     far_dirty: HashSet<(i32, i32)>,
+    /// Far tiles whose column centre is farther than this many chunks from the camera
+    /// are not kept. `i32::MAX` keeps the whole map.
+    far_horizon: i32,
 }
 
 /// Names of the timed passes, in the order of [`FrameProfile::passes`].
@@ -1322,9 +1346,9 @@ impl Renderer {
         });
 
         let voxels = VoxelPool::new(&device);
-        let surface_attributes = wgpu::vertex_attr_array![0 => Uint16x4];
+        let surface_attributes = wgpu::vertex_attr_array![0 => Uint32x4];
         let surface_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[u16; 4]>() as u64,
+            array_stride: std::mem::size_of::<[u32; 4]>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &surface_attributes,
         })];
@@ -1670,6 +1694,7 @@ impl Renderer {
             shadow_chunks: Vec::new(),
             baked_dir: None,
             baked_light: None,
+            baked_focus: None,
             last_shadow_models: Vec::new(),
             scene_group,
             haze_layout,
@@ -1691,6 +1716,9 @@ impl Renderer {
             settled: None,
             far: HashMap::new(),
             far_dirty: HashSet::new(),
+            // Until a frame says otherwise, keep every far tile: tests and a world that
+            // fits the view both want the whole map.
+            far_horizon: i32::MAX,
         }
     }
 
@@ -1819,6 +1847,10 @@ impl Renderer {
     /// few edited chunks are rebuilt and the chunks the camera has come near stream in.
     pub(crate) fn prepare(&mut self, engine: &mut Engine) {
         use crate::app::{MESH_EVICT_CHUNKS, MESH_LOAD_CHUNKS, REMESH_PER_FRAME, STREAM_PER_FRAME};
+        // Low-detail tiles are kept out to the far plane, not to the edge of the world.
+        // A map that grows past what the camera can see does not build a mesh for it.
+        let horizon = ((engine.camera.far / CHUNK as f32).ceil() as i32 + CLUSTER).max(MESH_LOAD_CHUNKS + CLUSTER * 2);
+        self.far_horizon = horizon.max(1);
         let reset = std::mem::take(&mut engine.full_remesh);
         self.retain_near(
             &mut engine.world,
@@ -1906,6 +1938,7 @@ impl Renderer {
             .collect();
         tiles.extend(shown);
         self.build_far(world, &tiles);
+        self.stream_far(world, eye, crate::app::FAR_STREAM_PER_FRAME);
     }
 
     /// Builds the far tiles of `columns` from the voxels as they are now.
@@ -1921,7 +1954,7 @@ impl Renderer {
                 indices: self.fill_buffer(None, bytemuck::cast_slice(&m.indices), wgpu::BufferUsages::INDEX),
                 face_start: m.face_start,
             };
-            let corner = |c: [u16; 3]| Vec3::from(c.map(f32::from));
+            let corner = |c: [u32; 3]| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32);
             let tile = mesh.map(|[fine, coarse]| FarTile {
                 fine: level(&fine),
                 coarse: level(&coarse),
@@ -1941,22 +1974,84 @@ impl Renderer {
         }
     }
 
-    /// Builds a far tile for every cluster column of `world`, when the world reaches
-    /// past the resident terrain. The resident columns get theirs too, so that walking
-    /// away from them later costs no build. A world that is resident as a whole has
-    /// no use for any.
-    fn build_far_beyond(&mut self, world: &World) {
-        let size = world.size_chunks();
-        let mut columns = Vec::new();
-        for z in 0..(size.z + CLUSTER - 1) >> CLUSTER_SHIFT {
-            for x in 0..(size.x + CLUSTER - 1) >> CLUSTER_SHIFT {
-                columns.push((x, z));
+    /// Builds far tiles within [`Self::far_horizon`] of `eye`. The first batch is large
+    /// enough that the current yard appears at once; a bigger map streams the rest.
+    /// Resident columns get a tile too, so walking away from them later costs no build.
+    /// A world that is resident as a whole has no use for any.
+    fn build_far_beyond(&mut self, world: &World, eye: Vec3) {
+        self.stream_far(world, eye, crate::app::FAR_SYNC_TILES);
+    }
+
+    /// Cluster-column index range on one axis whose centres can lie within `horizon`
+    /// chunks of `eye`. Inclusive of the disc, clipped to `0..clusters`.
+    fn columns_along(eye: f32, horizon: f32, clusters: i32) -> (i32, i32) {
+        let eye_c = eye / CHUNK as f32;
+        let half = (CLUSTER / 2) as f32;
+        let scale = CLUSTER as f32;
+        let lo = ((eye_c - horizon - half) / scale).floor() as i32;
+        let hi = ((eye_c + horizon - half) / scale).floor() as i32 + 1;
+        let lo = lo.max(0);
+        (lo, hi.max(lo).min(clusters.max(0)))
+    }
+
+    /// Distance in chunks from `eye` to the centre of a cluster column.
+    fn column_dist_chunks(column: (i32, i32), eye: Vec3) -> f32 {
+        let cx = ((column.0 << CLUSTER_SHIFT) + CLUSTER / 2) as f32;
+        let cz = ((column.1 << CLUSTER_SHIFT) + CLUSTER / 2) as f32;
+        let dx = eye.x / CHUNK as f32 - cx;
+        let dz = eye.z / CHUNK as f32 - cz;
+        dx.hypot(dz)
+    }
+
+    /// Drops far tiles past the horizon and builds up to `budget` missing ones, nearest first.
+    fn stream_far(&mut self, world: &World, eye: Vec3, budget: usize) {
+        let horizon = self.far_horizon.max(0) as f32;
+        let keep = horizon + crate::app::FAR_EVICT_MARGIN as f32;
+        let stale: Vec<(i32, i32)> =
+            self.far.keys().copied().filter(|&c| Self::column_dist_chunks(c, eye) > keep).collect();
+        for c in stale {
+            self.far.remove(&c);
+            self.far_dirty.remove(&c);
+        }
+        if self.far.len() > crate::app::FAR_TILE_CAP {
+            let mut have: Vec<(i32, i32)> = self.far.keys().copied().collect();
+            have.sort_by(|a, b| Self::column_dist_chunks(*b, eye).total_cmp(&Self::column_dist_chunks(*a, eye)));
+            let extra = self.far.len() - crate::app::FAR_TILE_CAP;
+            for c in have.into_iter().take(extra) {
+                self.far.remove(&c);
+                self.far_dirty.remove(&c);
             }
         }
-        if columns.iter().all(|c| self.columns.contains(c)) {
+        if budget == 0 {
             return;
         }
-        self.build_far(world, &columns);
+        let size = world.size_chunks();
+        let clusters_x = (size.x + CLUSTER - 1) >> CLUSTER_SHIFT;
+        let clusters_z = (size.z + CLUSTER - 1) >> CLUSTER_SHIFT;
+        // Only the columns the camera can see. A map past the far plane is not visited.
+        let (x0, x1) = Self::columns_along(eye.x, horizon, clusters_x);
+        let (z0, z1) = Self::columns_along(eye.z, horizon, clusters_z);
+        let mut missing = Vec::new();
+        for z in z0..z1 {
+            for x in x0..x1 {
+                let column = (x, z);
+                if self.far.contains_key(&column) {
+                    continue;
+                }
+                if Self::column_dist_chunks(column, eye) > horizon {
+                    continue;
+                }
+                missing.push(column);
+            }
+        }
+        if missing.is_empty() || missing.iter().all(|c| self.columns.contains(c)) {
+            return;
+        }
+        if missing.len() > budget {
+            missing.sort_by(|a, b| Self::column_dist_chunks(*a, eye).total_cmp(&Self::column_dist_chunks(*b, eye)));
+            missing.truncate(budget);
+        }
+        self.build_far(world, &missing);
     }
 
     /// Throws everything away and builds the terrain within `load_chunks` of `eye` from
@@ -1966,7 +2061,7 @@ impl Renderer {
         let mut chunks = Vec::new();
         self.stream_missing(world, eye, load_chunks, usize::MAX, &mut chunks);
         self.build(world, &chunks);
-        self.build_far_beyond(world);
+        self.build_far_beyond(world, eye);
         // A new world's shadow map is drawn whole; no rectangles needed.
         self.shadow_chunks.clear();
     }
@@ -2186,8 +2281,8 @@ impl Renderer {
             let members: Vec<Member> = parts
                 .iter()
                 .map(|(slot, m)| Member {
-                    min: Vec3::from(m.min.map(f32::from)),
-                    max: Vec3::from(m.max.map(f32::from)),
+                    min: Vec3::new(m.min[0] as f32, m.min[1] as f32, m.min[2] as f32),
+                    max: Vec3::new(m.max[0] as f32, m.max[1] as f32, m.max[2] as f32),
                     slot: *slot,
                 })
                 .collect();
@@ -2250,13 +2345,37 @@ impl Renderer {
             max,
         }
     }
-    /// The sun's view of the world: a box around the whole world, looked at along the
-    /// sunlight, squashed so x and y span the shadow map and z is depth 0..1.
-    /// Returns the matrix and the depth of the box in cubes.
-    fn light_matrix(world: &World, sun: Vec3) -> (Mat4, f32) {
-        let size = world.size().as_vec3();
-        let centre = size * 0.5;
-        let radius = size.length() * 0.5;
+    /// True when one shadow map of the whole world would be coarser than [`SHADOW_TEXEL_MAX`].
+    fn shadow_fitted(world: &World) -> bool {
+        world.size().as_vec3().length() > SHADOW_SIZE as f32 * SHADOW_TEXEL_MAX
+    }
+
+    /// Snapped centre and radius of a shadow volume that keeps [`SHADOW_TEXEL_MAX`] voxels
+    /// per texel, sat on `eye`.
+    fn shadow_fit(eye: Vec3) -> (Vec3, f32) {
+        let radius = SHADOW_SIZE as f32 * SHADOW_TEXEL_MAX * 0.5;
+        let centre = (eye / SHADOW_TEXEL_MAX).floor() * SHADOW_TEXEL_MAX;
+        (centre, radius)
+    }
+
+    fn overlaps_shadow(min: Vec3, max: Vec3, centre: Vec3, radius: f32) -> bool {
+        let lo = centre - radius;
+        let hi = centre + radius;
+        min.x <= hi.x && max.x >= lo.x && min.y <= hi.y && max.y >= lo.y && min.z <= hi.z && max.z >= lo.z
+    }
+
+    /// The sun's view of the world: a box around the whole world, or around `focus` when
+    /// the world is too big for one sharp map of it. Looked at along the sunlight and
+    /// squashed so x and y span the shadow map and z is depth 0..1. Returns the matrix
+    /// and the depth of the box in cubes.
+    fn light_matrix(world: &World, sun: Vec3, focus: Option<Vec3>) -> (Mat4, f32) {
+        let (centre, radius) = match focus {
+            Some(eye) => Self::shadow_fit(eye),
+            None => {
+                let size = world.size().as_vec3();
+                (size * 0.5, size.length() * 0.5)
+            }
+        };
         let up = if sun.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
         let look = view::look_to_mat4(centre + sun * radius, -sun, up);
         let squash = proj::directx::orthographic(-radius, radius, -radius, radius, 0.0, radius * 2.0);
@@ -2275,19 +2394,36 @@ impl Renderer {
         let sun = engine.sun_dir.try_normalize().unwrap_or(Vec3::Y);
         let moon = engine.moon_dir.try_normalize().unwrap_or(-sun);
         let lighting = Lighting::compute(sun, moon, engine.exposure);
-        let live_light = Self::light_matrix(&engine.world, lighting.shadow_dir);
+        let fitted = Self::shadow_fitted(&engine.world);
+        let focus = fitted.then_some(engine.camera.pos);
+        let live_light = Self::light_matrix(&engine.world, lighting.shadow_dir, focus);
+        let cover = focus.map(Self::shadow_fit);
+        let covers = |min: Vec3, max: Vec3| cover.is_none_or(|(centre, radius)| Self::overlaps_shadow(min, max, centre, radius));
         let turned = self.baked_dir.map_or(-1.0, |d| d.dot(lighting.shadow_dir));
+        let focus_moved = match (cover, self.baked_focus) {
+            (Some((centre, _)), Some(prev)) => (prev - centre).length_squared() > 256.0 * 256.0,
+            _ => false,
+        };
         // A new world, or a light that jumped: redraw the whole world shadow now.
         let rebuild_world = self.shadow_dirty || turned < SHADOW_JUMP;
         if rebuild_world {
             self.rebuild = None;
-        } else if turned < SHADOW_HOLD && self.rebuild.is_none() {
-            // The light drifted: draw its new shadow map over the next few frames,
-            // in a fixed order (popped from the back: lowest cluster first).
-            let mut queue: Vec<IVec3> = self.clusters.keys().copied().collect();
-            queue.extend(
-                self.far.iter().filter(|(c, t)| t.is_some() && !self.columns.contains(c)).map(|(&c, _)| far_queue_key(c)),
-            );
+        } else if (turned < SHADOW_HOLD || focus_moved) && self.rebuild.is_none() {
+            // The light drifted, or the camera walked out of a fitted shadow volume:
+            // draw its new shadow map over the next few frames, in a fixed order
+            // (popped from the back: lowest cluster first).
+            let mut queue: Vec<IVec3> = self
+                .clusters
+                .iter()
+                .filter(|(_, c)| covers(c.min, c.max))
+                .map(|(&cc, _)| cc)
+                .collect();
+            queue.extend(self.far.iter().filter(|(c, t)| t.is_some() && !self.columns.contains(c)).filter_map(
+                |(&c, t)| {
+                    let tile = t.as_ref()?;
+                    covers(tile.min, tile.max).then_some(far_queue_key(c))
+                },
+            ));
             queue.sort_unstable_by_key(|c| std::cmp::Reverse(c.to_array()));
             self.rebuild = Some(ShadowRebuild {
                 dir: lighting.shadow_dir,
@@ -2295,6 +2431,7 @@ impl Renderer {
                 queue,
                 edits: Vec::new(),
                 started: false,
+                focus: cover.map(|(centre, _)| centre),
             });
         }
         // This frame's share of that, and whether it completes it.
@@ -2326,7 +2463,6 @@ impl Renderer {
             (Some(r), true) => r.light,
             _ => self.baked_light.unwrap_or(live_light),
         };
-        let chunks = engine.world.size_chunks();
         let view_proj = cam.view_proj(aspect);
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -2346,7 +2482,7 @@ impl Renderer {
                 SHADOW_BIAS / light_depth,
                 1.0 / SHADOW_SIZE as f32,
             ],
-            world_chunks: [chunks.x as u32, chunks.y as u32, chunks.z as u32, 0],
+            world_chunks: self.voxels.slot_dims(),
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if let Some(r) = self.rebuild.as_ref().filter(|_| !rebuild_done) {
@@ -2532,8 +2668,18 @@ impl Renderer {
             pass.set_pipeline(&self.world_shadow_pipeline);
             pass.set_bind_group(0, &self.globals_group, &[]);
             if rebuild_world {
-                draw_lit_clusters(&mut pass, self.clusters.values(), lit, &mut stats);
-                draw_lit_far(&mut pass, far_shown.iter().copied(), lit, &mut stats);
+                draw_lit_clusters(
+                    &mut pass,
+                    self.clusters.values().filter(|c| covers(c.min, c.max)),
+                    lit,
+                    &mut stats,
+                );
+                draw_lit_far(
+                    &mut pass,
+                    far_shown.iter().copied().filter(|t| covers(t.min, t.max)),
+                    lit,
+                    &mut stats,
+                );
             }
             let pipelines = (&self.shadow_clear_pipeline, &self.world_shadow_pipeline, &self.globals_group);
             redraw_shadow_rects(
@@ -2551,6 +2697,7 @@ impl Renderer {
                 self.shadow_dirty = false;
                 self.baked_dir = Some(lighting.shadow_dir);
                 self.baked_light = Some(live_light);
+                self.baked_focus = cover.map(|(centre, _)| centre);
             }
         }
         if let Some(r) = &mut self.rebuild {
@@ -2598,6 +2745,7 @@ impl Renderer {
             self.baked_slot = 1 - self.baked_slot;
             self.baked_dir = Some(r.dir);
             self.baked_light = Some(r.light);
+            self.baked_focus = r.focus;
         }
         // The shadow map the scene reads is the terrain's plus the models'. Only texels
         // where the terrain changed or a model was or now is get the terrain copied back
@@ -3110,6 +3258,41 @@ mod tests {
     fn save(name: &str, pixels: &[[u8; 4]]) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
         save_bmp(&dir.join(name), W, H, pixels).unwrap();
+    }
+
+    #[test]
+    fn far_horizon_scan_stays_inside_the_view() {
+        // A map thousands of chunks wide. The search window follows the camera,
+        // not the map: an eye near the origin with a short horizon touches a
+        // handful of cluster columns.
+        let clusters = 4096;
+        let (x0, x1) = Renderer::columns_along(16.0, 8.0, clusters);
+        let (z0, z1) = Renderer::columns_along(16.0, 8.0, clusters);
+        assert!(x1 - x0 < 20 && z1 - z0 < 20, "window {x0}..{x1}, {z0}..{z1}");
+        assert!(x0 <= 0 && x1 > 0 && z0 <= 0 && z1 > 0);
+        assert!(x1 < 100 && z1 < 100);
+        // A column whose centre sits exactly on the horizon is inside the window.
+        let (edge0, edge1) = Renderer::columns_along(2.0 * CHUNK as f32, 4.0, clusters);
+        assert!(edge0 <= 1 && edge1 > 1, "horizon edge {edge0}..{edge1}");
+    }
+
+    #[test]
+    fn a_large_world_keeps_shadow_texels_from_growing() {
+        let small = World::new(IVec3::new(128, 14, 128));
+        assert!(!Renderer::shadow_fitted(&small));
+        let (_, depth) = Renderer::light_matrix(&small, Vec3::Y, None);
+        assert!((depth - small.size().as_vec3().length()).abs() < 1e-2);
+
+        let big = World::new(IVec3::new(400, 16, 400));
+        assert!(Renderer::shadow_fitted(&big));
+        let eye = Vec3::new(100.0, 40.0, 80.0);
+        let (_, depth) = Renderer::light_matrix(&big, Vec3::Y, Some(eye));
+        let texel = depth / SHADOW_SIZE as f32;
+        assert!(texel <= SHADOW_TEXEL_MAX + 1e-3, "texel {texel}");
+        // Sliding within one texel does not move the volume.
+        let (a, _) = Renderer::shadow_fit(eye);
+        let (b, _) = Renderer::shadow_fit(eye + Vec3::splat(SHADOW_TEXEL_MAX * 0.4));
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -4104,5 +4287,40 @@ mod snapshot_tests {
         assert!(renderer.far_dirty.contains(&(0, 0)));
         renderer.retain_near(&mut world, &Palette::new(), centre, 6, 8, 32, usize::MAX, false);
         assert!(!renderer.far_dirty.contains(&(0, 0)), "evicting the corner rebuilt its far tile");
+    }
+
+    /// A short horizon on a wide world keeps far tiles near the camera and leaves the
+    /// far corner until the camera gets there.
+    #[test]
+    fn far_tiles_stay_inside_the_horizon() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU available: skipping horizon test");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default())) else {
+            eprintln!("no GPU available: skipping horizon test");
+            return;
+        };
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        let chunks = IVec3::new(64, 1, 64);
+        let mut world = World::new(chunks);
+        for z in (0..chunks.z).step_by(CLUSTER as usize) {
+            for x in (0..chunks.x).step_by(CLUSTER as usize) {
+                world.set(IVec3::new(x * CHUNK + 1, 0, z * CHUNK + 1), 1);
+            }
+        }
+        let total = ((chunks.x / CLUSTER) * (chunks.z / CLUSTER)) as usize;
+        let centre = Vec3::new(32.0 * CHUNK as f32, 20.0, 32.0 * CHUNK as f32);
+        renderer.far_horizon = 8;
+        renderer.retain_near(&mut world, &Palette::new(), centre, 2, 4, 0, 0, true);
+        assert!(renderer.far.len() < total, "kept {} of {total} tiles", renderer.far.len());
+        assert!(renderer.far.len() > 4, "kept {}", renderer.far.len());
+        assert!(!renderer.far.contains_key(&(0, 0)), "the far corner is outside the horizon");
+        assert!(renderer.far.keys().any(|&(x, z)| {
+            let dx = x * CLUSTER + CLUSTER / 2 - 32;
+            let dz = z * CLUSTER + CLUSTER / 2 - 32;
+            dx * dx + dz * dz <= 8 * 8
+        }));
     }
 }

@@ -1053,6 +1053,14 @@ mod tests {
         // (thin crust, not a solid cube) and much bigger.
         let chunks = w.allocated_chunks();
         assert!((30_000..70_000).contains(&chunks), "chunks={chunks}");
+        // Empty slices are not stored, so a chunk costs less than a solid 32³ even
+        // with its occupancy mask. A dense cube per chunk would not fit under this.
+        let dense = chunks.saturating_mul(32 * 32 * 32);
+        let bytes = w.stored_bytes();
+        assert!(
+            bytes < dense,
+            "voxel storage {bytes} bytes should stay under one dense chunk per allocated chunk ({dense})"
+        );
         let half = Vec3::new(14.0, 52.0, 14.0);
         assert!(!voxel_engine::overlaps_solid(&w, player_start(), half));
         assert!(voxel_engine::overlaps_solid(

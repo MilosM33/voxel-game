@@ -46,7 +46,8 @@ struct Globals {
     sun_transmittance: vec4<f32>,
     // x: distance-fog start, y: distance-fog end, z: shadow depth bias, w: shadow texel uv
     fog: vec4<f32>,
-    // xyz: world size in chunks. w is unused.
+    // xyz: chunk-slot table size in (x, z, y). The terrain vertex shader wraps
+    // chunk coordinates with this. w is unused.
     world_chunks: vec4<u32>,
 };
 
@@ -438,9 +439,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return shade(srgb_to_linear(in.color), normalize(in.normal), in.world_pos);
 }
 
-// xyz: voxel-edge position (exact integers, so 16-bit is lossless), w: face index in
-// bits 0..2, and bits 3, 4, 5 set when x, y, z lies on the upper boundary of the chunk
-// the face belongs to.
+// xyz: voxel-edge position (exact integers), w: face index in bits 0..2, and bits 3, 4, 5
+// set when x, y, z lies on the upper boundary of the chunk the face belongs to.
 struct SurfaceIn {
     @location(0) packed: vec4<u32>,
 };
@@ -466,7 +466,11 @@ fn vs_world(in: SurfaceIn) -> WorldOut {
     let upper = (vec3<u32>(in.packed.w) >> vec3<u32>(3u, 4u, 5u)) & vec3<u32>(1u);
     let chunk = (in.packed.xyz - upper) >> vec3<u32>(5u);
     out.chunk_origin = vec3<i32>(chunk * 32u);
-    let slot = textureLoad(chunk_slots, vec3<i32>(chunk.xzy), 0).r;
+    // The table wraps in x and z once a world is wider than it. Resident chunks are
+    // closer together than that, so two of them never land on the same texel.
+    let dim = max(globals.world_chunks.xyz, vec3<u32>(1u));
+    let at = vec3<i32>(chunk.xzy % dim);
+    let slot = textureLoad(chunk_slots, at, 0).r;
     if (slot == 0u) {
         out.brick = vec3<i32>(-1);
     } else {

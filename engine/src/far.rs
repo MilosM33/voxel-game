@@ -35,41 +35,47 @@ const FACES: [(IVec3, IVec3, IVec3); 6] = [
 /// One tile's surface at one level of detail, as the GPU draws it.
 pub(crate) struct FarMesh {
     /// World-space corner, then the face index in bits 0..2 and the voxel type in bits 8..15.
-    pub vertices: Vec<[u16; 4]>,
+    pub vertices: Vec<[u32; 4]>,
     pub indices: Vec<u32>,
     /// Triangles of face direction `f` are `face_start[f]..face_start[f + 1]`.
     pub face_start: [u32; 7],
-    pub min: [u16; 3],
-    pub max: [u16; 3],
+    pub min: [u32; 3],
+    pub max: [u32; 3],
 }
 
 /// What a far cell shows for a chunk's voxels: `EMPTY`, or the voxel type most common
 /// among the topmost cubes of its columns, which is what is seen from above (a cell of
 /// earth under one layer of grass is green, not brown).
-fn cell_voxel(voxels: &[Voxel], cx: i32, cy: i32, cz: i32) -> Voxel {
+fn cell_voxel(world: &World, chunk: IVec3, cx: i32, cy: i32, cz: i32) -> Voxel {
     let mut solid = 0u32;
     let (mut pick, mut votes) = (EMPTY, 0i32);
-    for z in cz * FAR_CELL..(cz + 1) * FAR_CELL {
-        for x in cx * FAR_CELL..(cx + 1) * FAR_CELL {
-            let mut top = EMPTY;
-            for y in cy * FAR_CELL..(cy + 1) * FAR_CELL {
-                let v = voxels[(x + CHUNK * (z + CHUNK * y)) as usize];
-                if v != EMPTY {
-                    solid += 1;
-                    top = v;
+    // Topmost solid of each column in the cell. Later slices overwrite earlier ones.
+    let mut tops = [EMPTY; (FAR_CELL * FAR_CELL) as usize];
+    for y in cy * FAR_CELL..(cy + 1) * FAR_CELL {
+        let Some(slice) = world.chunk_slice(chunk, y) else { continue };
+        for z in cz * FAR_CELL..(cz + 1) * FAR_CELL {
+            let row = &slice[(CHUNK * z) as usize..(CHUNK * z + CHUNK) as usize];
+            for x in cx * FAR_CELL..(cx + 1) * FAR_CELL {
+                let v = row[x as usize];
+                if v == EMPTY {
+                    continue;
                 }
+                solid += 1;
+                tops[((x - cx * FAR_CELL) + FAR_CELL * (z - cz * FAR_CELL)) as usize] = v;
             }
-            if top == EMPTY {
-                continue;
-            }
-            // Majority vote over the column tops.
-            if votes == 0 {
-                (pick, votes) = (top, 1);
-            } else if top == pick {
-                votes += 1;
-            } else {
-                votes -= 1;
-            }
+        }
+    }
+    for top in tops {
+        if top == EMPTY {
+            continue;
+        }
+        // Majority vote over the column tops.
+        if votes == 0 {
+            (pick, votes) = (top, 1);
+        } else if top == pick {
+            votes += 1;
+        } else {
+            votes -= 1;
         }
     }
     if solid < MIN_SOLID { EMPTY } else { pick }
@@ -114,11 +120,14 @@ fn gather(world: &World, x0: i32, z0: i32, tile_chunks: i32) -> Cells {
                 _ => 0..CELLS,
             };
             for y in 0..size.y {
-                let Some(voxels) = world.chunk_voxels(IVec3::new(x0 + dx, y, z0 + dz)) else { continue };
+                let chunk = IVec3::new(x0 + dx, y, z0 + dz);
+                if world.chunk_is_empty(chunk) {
+                    continue;
+                }
                 for cy in 0..CELLS {
                     for cz in range(dz) {
                         for cx in range(dx) {
-                            let v = cell_voxel(voxels, cx, cy, cz);
+                            let v = cell_voxel(world, chunk, cx, cy, cz);
                             if v != EMPTY {
                                 let (x, yy, z) = (dx * CELLS + cx, y * CELLS + cy, dz * CELLS + cz);
                                 cells.data[((x + 1) + (n + 2) * ((z + 1) + (n + 2) * yy)) as usize] = v;
@@ -197,7 +206,7 @@ fn mesh_cells(cells: &Cells, cell: i32, origin: IVec3) -> Option<FarMesh> {
         vertices: Vec::new(),
         indices: Vec::new(),
         face_start: [0; 7],
-        min: [u16::MAX; 3],
+        min: [u32::MAX; 3],
         max: [0; 3],
     };
     let dims = [n, ny, n];
@@ -274,13 +283,13 @@ fn mesh_cells(cells: &Cells, cell: i32, origin: IVec3) -> Option<FarMesh> {
                         p[na] = plane;
                         p[ua] = iu + cu * w;
                         p[va] = iv + cv * h;
-                        let mut out = [0u16; 4];
+                        let mut out = [0u32; 4];
                         for a in 0..3 {
-                            out[a] = (p[a] * cell + origin[a]) as u16;
+                            out[a] = (p[a] * cell + origin[a]) as u32;
                             mesh.min[a] = mesh.min[a].min(out[a]);
                             mesh.max[a] = mesh.max[a].max(out[a]);
                         }
-                        out[3] = face as u16 | (kind as u16) << 8;
+                        out[3] = face as u32 | (kind as u32) << 8;
                         mesh.vertices.push(out);
                     }
                     mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
@@ -406,7 +415,7 @@ mod tests {
         }
         let [mesh, coarse] = build_far_tile(&world, 0, 0, 4).unwrap();
         // The +X side meets the next tile: only the top SKIRT_CELLS cells get a wall.
-        let wall: Vec<[u16; 4]> = mesh.indices[mesh.face_start[0] as usize..mesh.face_start[1] as usize]
+        let wall: Vec<[u32; 4]> = mesh.indices[mesh.face_start[0] as usize..mesh.face_start[1] as usize]
             .iter()
             .map(|&i| mesh.vertices[i as usize])
             .collect();

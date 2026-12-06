@@ -229,21 +229,17 @@ fn push_quad(
 /// corner. Faces that share a plane merge into large rectangles; the shader paints
 /// each voxel its own colour, so nothing visible is lost and flat areas stay one quad.
 ///
-/// This is the fast path: it reads the chunk and its six neighbours straight from
-/// their voxel arrays into 32-bit occupancy rows, finds exposed faces with bit
-/// operations, greedy-merges them with bit scans and welds corners through a flat
-/// per-plane table. The output is identical, vertex for vertex, to
-/// [`mesh_surface`] over the same chunk, which stays as the general reference.
+/// This is the fast path: it reads the chunk and its six neighbours from the occupancy
+/// rows kept beside the voxels, finds exposed faces with bit operations, greedy-merges
+/// them with bit scans and welds corners through a flat per-plane table. The output is
+/// identical, vertex for vertex, to [`mesh_surface`] over the same chunk, which stays
+/// as the general reference.
 pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
-    let Some(voxels) = world.chunk_voxels(chunk) else {
+    let Some(rows) = world.chunk_occupancy(chunk) else {
         return SurfaceMesh::default();
     };
     const N: usize = CHUNK as usize;
     const P: usize = N + 2;
-    let row = |c: &[Voxel; N * N * N], y: usize, z: usize| {
-        let i = N * (z + N * y);
-        row_bits(&c[i..i + N])
-    };
 
     // occ[(y + 1) * P + (z + 1)]: bit x set when voxel (x, y, z) is solid, for y and z
     // in -1..=32 (the ring comes from the neighbouring chunks; corners stay empty).
@@ -251,7 +247,7 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
     let mut any = 0u32;
     for y in 0..N {
         for z in 0..N {
-            let bits = row(voxels, y, z);
+            let bits = rows[z + N * y];
             occ[(y + 1) * P + z + 1] = bits;
             any |= bits;
         }
@@ -259,38 +255,38 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
     if any == 0 {
         return SurfaceMesh::default();
     }
-    if let Some(nb) = world.chunk_voxels(chunk - IVec3::Y) {
+    if let Some(nb) = world.chunk_occupancy(chunk - IVec3::Y) {
         for z in 0..N {
-            occ[z + 1] = row(nb, N - 1, z);
+            occ[z + 1] = nb[z + N * (N - 1)];
         }
     }
-    if let Some(nb) = world.chunk_voxels(chunk + IVec3::Y) {
+    if let Some(nb) = world.chunk_occupancy(chunk + IVec3::Y) {
         for z in 0..N {
-            occ[(N + 1) * P + z + 1] = row(nb, 0, z);
+            occ[(N + 1) * P + z + 1] = nb[z];
         }
     }
-    if let Some(nb) = world.chunk_voxels(chunk - IVec3::Z) {
+    if let Some(nb) = world.chunk_occupancy(chunk - IVec3::Z) {
         for y in 0..N {
-            occ[(y + 1) * P] = row(nb, y, N - 1);
+            occ[(y + 1) * P] = nb[(N - 1) + N * y];
         }
     }
-    if let Some(nb) = world.chunk_voxels(chunk + IVec3::Z) {
+    if let Some(nb) = world.chunk_occupancy(chunk + IVec3::Z) {
         for y in 0..N {
-            occ[(y + 1) * P + N + 1] = row(nb, y, 0);
+            occ[(y + 1) * P + N + 1] = nb[N * y];
         }
     }
     // The x neighbours as one bit per z, per y.
-    let column = |nb: &[Voxel; N * N * N], x: usize| {
+    let column = |nb: &[u32; N * N], x: usize| {
         let mut out = [0u32; N];
-        for (y, bits) in out.iter_mut().enumerate() {
+        for y in 0..N {
             for z in 0..N {
-                *bits |= ((nb[x + N * (z + N * y)] != EMPTY) as u32) << z;
+                out[y] |= ((nb[z + N * y] >> x) & 1) << z;
             }
         }
         out
     };
-    let x_minus = world.chunk_voxels(chunk - IVec3::X).map_or([0; N], |nb| column(nb, N - 1));
-    let x_plus = world.chunk_voxels(chunk + IVec3::X).map_or([0; N], |nb| column(nb, 0));
+    let x_minus = world.chunk_occupancy(chunk - IVec3::X).map_or([0; N], |nb| column(nb, N - 1));
+    let x_plus = world.chunk_occupancy(chunk + IVec3::X).map_or([0; N], |nb| column(nb, 0));
 
     // Exposed faces per direction, as rows over x: faces[f][y * 32 + z].
     let mut faces = [[0u32; N * N]; 6];
@@ -456,7 +452,7 @@ pub fn mesh_chunk_surface(world: &World, chunk: IVec3) -> SurfaceMesh {
 }
 
 /// Bit `i` set when voxel `i` of a 32-voxel row is not empty.
-#[inline(always)]
+#[cfg(test)]
 fn row_bits(row: &[Voxel]) -> u32 {
     let row: &[Voxel; 32] = row.try_into().unwrap();
     let mut bits = 0u32;
