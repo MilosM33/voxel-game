@@ -97,6 +97,8 @@ pub struct Farm {
     pub revision: u32,
     /// Voxels cleared to make the last bed. The game settles these so a cut stalk falls.
     cleared: Vec<(IVec3, Voxel)>,
+    /// Wild wheat voxels cut so far that have not yet made up a whole bundle.
+    wheat_bits: u32,
 }
 
 impl Farm {
@@ -110,6 +112,7 @@ impl Farm {
             selected: Crop::Wheat,
             revision: 0,
             cleared: Vec::new(),
+            wheat_bits: 0,
         }
     }
 
@@ -229,31 +232,22 @@ impl Farm {
         palette: &Palette,
         removed: &[(IVec3, Voxel)],
     ) -> Vec<(IVec3, Voxel)> {
-        if self.plots.is_empty() || removed.is_empty() {
+        if self.plots.is_empty() {
             return Vec::new();
         }
-        const SIDES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
-        let near_crop = removed.iter().any(|&(p, v)| {
-            is_crop_voxel(v) || SIDES.iter().any(|&s| is_crop_voxel(world.get(p + s)))
-        });
-        if !near_crop {
-            return Vec::new();
-        }
-        let seeds: Vec<IVec3> = removed.iter().flat_map(|&(p, _)| SIDES.map(|s| p + s)).collect();
-        let mut shredded = Vec::new();
-        for part in find_detached(world, palette, &seeds, 250_000) {
-            // Only the crop is wiped. A fence or a tree that fell with the plant
-            // stays in the world so settle can collapse it.
-            for p in part {
-                let v = world.get(p);
-                if !is_crop_voxel(v) {
-                    continue;
-                }
-                shredded.push((p, v));
-                world.set(p, EMPTY);
-            }
-        }
-        shredded
+        take_detached(world, palette, removed, is_crop_voxel)
+    }
+
+    /// Finishes a blade's cut. Whatever the blade left hanging, an ear beside a cut stem
+    /// or a flower on a cut stalk, comes off with it. Add the returned voxels to the cut
+    /// before `collect`, so they are harvested instead of falling as loose pieces.
+    pub fn reap_detached(
+        &mut self,
+        world: &mut World,
+        palette: &Palette,
+        removed: &[(IVec3, Voxel)],
+    ) -> Vec<(IVec3, Voxel)> {
+        take_detached(world, palette, removed, is_reapable)
     }
 
     /// Drops a square whose plant a bullet or a blast erased. Call this after `settle`:
@@ -324,10 +318,14 @@ impl Farm {
         if voxels == 0 {
             return false;
         }
-        let bundles = (voxels / WHEAT_PER_BUNDLE).max(1);
+        // Kept by the voxel, so a mower taking a few voxels a tick earns the same
+        // as one swing through the same wheat.
+        self.wheat_bits += voxels;
+        let bundles = self.wheat_bits / WHEAT_PER_BUNDLE;
+        self.wheat_bits %= WHEAT_PER_BUNDLE;
         self.seeds[Crop::Wheat as usize] += bundles;
         self.produce[Crop::Wheat as usize] += bundles;
-        true
+        bundles > 0
     }
 
     fn touch(&mut self) {
@@ -339,6 +337,37 @@ impl Default for Farm {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Removes the voxels chosen by `take` from every part that `removed` has cut loose
+/// from the ground. Anything else in such a part is left for the collapse.
+fn take_detached(
+    world: &mut World,
+    palette: &Palette,
+    removed: &[(IVec3, Voxel)],
+    take: fn(Voxel) -> bool,
+) -> Vec<(IVec3, Voxel)> {
+    const SIDES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+    // Only a part that holds one of these voxels next to the cut can lose any.
+    let seeds: Vec<IVec3> = removed
+        .iter()
+        .flat_map(|&(p, _)| SIDES.map(|s| p + s))
+        .filter(|&p| world.get(p) != EMPTY)
+        .collect();
+    if !seeds.iter().any(|&p| take(world.get(p))) && !removed.iter().any(|&(_, v)| take(v)) {
+        return Vec::new();
+    }
+    let mut taken = Vec::new();
+    for part in find_detached(world, palette, &seeds, 250_000) {
+        for p in part {
+            let v = world.get(p);
+            if take(v) {
+                taken.push((p, v));
+                world.set(p, EMPTY);
+            }
+        }
+    }
+    taken
 }
 
 pub fn cell_of(x: i32, z: i32) -> (i32, i32) {
@@ -362,6 +391,16 @@ fn is_wild_wheat(v: Voxel) -> bool {
 
 fn is_flower(v: Voxel) -> bool {
     matches!(v, POPPY1 | POPPY2 | CORNFLOWER1 | CORNFLOWER2 | DANDELION | DAISY)
+}
+
+/// Wild wheat and the ears of planted wheat: what flies as golden chaff when cut.
+pub fn is_wheat(v: Voxel) -> bool {
+    is_wild_wheat(v) || matches!(v, WHEAT_EAR_A | WHEAT_EAR_B)
+}
+
+/// What a blade takes: wheat, flowers and planted crops.
+fn is_reapable(v: Voxel) -> bool {
+    is_wild_wheat(v) || is_flower(v) || is_crop_voxel(v)
 }
 
 fn is_crop_voxel(v: Voxel) -> bool {
@@ -778,13 +817,14 @@ mod tests {
     #[test]
     fn cutting_wild_wheat_fills_the_pouch() {
         let (mut world, soil) = bed();
-        for y in 1..30 {
+        // A whole strand, as tall as the field grows them.
+        for y in 1..70 {
             world.set(IVec3::new(soil.x, soil.y + y, soil.z), WHEAT_GOLD1);
         }
         let mut farm = Farm::new();
         let before_seeds = farm.seeds[Crop::Wheat as usize];
         let before_grain = farm.produce[Crop::Wheat as usize];
-        let removed: Vec<_> = (1..30).map(|y| (IVec3::new(soil.x, soil.y + y, soil.z), WHEAT_GOLD1)).collect();
+        let removed: Vec<_> = (1..70).map(|y| (IVec3::new(soil.x, soil.y + y, soil.z), WHEAT_GOLD1)).collect();
         farm.collect(&mut world, &removed);
         assert!(farm.seeds[Crop::Wheat as usize] > before_seeds);
         assert!(farm.produce[Crop::Wheat as usize] > before_grain);
