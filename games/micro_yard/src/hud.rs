@@ -288,7 +288,7 @@ impl MicroYard {
 }
 
 fn draw_help(ui: &mut Ui) {
-    const LINES: [(&str, &str); 12] = [
+    const LINES: [(&str, &str); 13] = [
         ("MOUSE", "LOOK AROUND"),
         ("W A S D, SPACE", "WALK, JUMP"),
         ("LEFT MOUSE", "SWING THE SCYTHE / FIRE THE RIFLE"),
@@ -297,6 +297,7 @@ fn draw_help(ui: &mut Ui) {
         ("F", "PLANT THE SEED WHERE YOU LOOK"),
         ("E", "CLIMB INTO OR OUT OF THE TRACTOR"),
         ("TAB", "MARKET: BUY SEEDS AND UPGRADES"),
+        ("J", "ACHIEVEMENTS"),
         ("RIGHT MOUSE OR G", "THROW A GRENADE"),
         ("V", "FIRST / THIRD PERSON"),
         ("[ ]  T", "TIME OF DAY, STOP THE CLOCK"),

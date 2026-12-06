@@ -44,6 +44,7 @@ says what to do next; the panel on the left shows your coins and three open orde
 | F | Plant the seed where you look |
 | E | Climb into the tractor when next to it, or out |
 | Tab | Open or close the market; `1`–`9` buy while it is open |
+| J | Open or close the achievements |
 | H | Help |
 | Right button or G | Throw a grenade |
 | V | First or third person |
@@ -52,6 +53,13 @@ says what to do next; the panel on the left shows your coins and three open orde
 
 The yard is 4096 cubes on a side and all of it is on screen: full detail around the
 camera, low-detail terrain from there to the far fence.
+
+Press `J` to see the achievements: quick ones such as cutting your first wheat or
+climbing into the tractor, and long hauls such as cutting 100 000 wheat or playing for an
+hour. One wheat is 40 wheat cubes. A banner shows when one unlocks. Progress is kept in
+`achievements.txt` in your user data folder (`~/Library/Application Support/micro_yard`
+on macOS, `%APPDATA%\micro_yard` on Windows, `~/.local/share/micro_yard` on Linux) and
+survives restarts and `R`; delete the file to start over.
 
 ## Wreck Yard
 
@@ -104,6 +112,7 @@ rock needs a bomb, and you have ten. Progress is shown in the window title.
   - `collapse.rs` — finds parts no longer connected to the ground.
   - `rigid.rs` — broken-off parts as tumbling solid chunks.
   - `engine.rs` — `Engine`, the `Game` trait, models, `settle`, day/night clock.
+  - `achievements.rs`, `font.rs` — goals a game declares, their save file, banner and panel; the 5×7 screen font.
   - `sky.rs` — sun and moon paths, atmosphere transmittance, sky lighting and auto-exposure.
   - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing (shadows, sky LUT, HDR beams, overlay) and the window loop.
   - `far.rs` — low-detail terrain for the distance: one small mesh per 128×128 column of the world, in cells of 4 and of 8 cubes.
@@ -174,6 +183,18 @@ The frames-per-second number in the top-left corner is on by default; set `engin
   `ui.text` for a line of pixel text. Positions are in units of 1/720 of the screen
   height, measured from an anchor such as `UiPos::new(0.5, 1.0, 0.0, -40.0)` (the middle
   of the bottom edge, 40 units up).
+- **Achievements.** Declare them in `init` and report what the player does; the engine
+  unlocks them, shows a banner, and opens the list on `Tab` (`engine.achievements.key`; Micro Yard moves it to `J`).
+  Seconds played are counted for you under `achievements::PLAY_SECONDS`.
+
+  ```rust
+  engine.achievements.define(Achievement::new("digger", "Digger", "Dig 500 cubes", "dug", 500.0));
+  engine.achievements.add("dug", removed.len() as f64);     // in update
+  ```
+
+  Progress is kept between runs only if the game names a folder for it by implementing
+  `Game::save_name` (`Some("my_game")`). The panel has no scrolling: 16 rows fit a
+  1280×720 window. Text on screen is capitals, digits and `. , : / - ' ! %`.
 
 Game rules can be tested without a window: build an `Engine` with `Engine::new`, call your
 `update`, and check the world. `voxel_engine::snapshot` renders a picture offscreen.

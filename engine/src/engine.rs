@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use glam::{IVec3, Mat4, Vec3};
 
+use crate::achievements::Achievements;
 use crate::camera::Camera;
 use crate::debris::Debris;
 use crate::input::Input;
@@ -108,6 +109,11 @@ pub trait Game {
     fn init(&mut self, engine: &mut Engine);
     /// Called 60 times a second with `dt == TICK`.
     fn update(&mut self, engine: &mut Engine, dt: f32);
+    /// The folder name, under the user's data directory, where achievement progress
+    /// is kept between runs. `None`, the default, keeps nothing on disk.
+    fn save_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 pub struct Config {
@@ -216,6 +222,8 @@ pub struct Engine {
     pub show_fps: bool,
     /// Panels and text drawn over the picture. A game clears and refills it in `update`.
     pub ui: Ui,
+    /// Goals the game has declared, the counters behind them, and their panel.
+    pub achievements: Achievements,
     fps: f32,
     rendered_chunk_voxels: usize,
     /// Seconds elapsed in `step_effects`, used to drift clouds smoothly.
@@ -254,6 +262,7 @@ impl Engine {
             crosshair: true,
             show_fps: true,
             ui: Ui::default(),
+            achievements: Achievements::default(),
             fps: 0.0,
             rendered_chunk_voxels: 0,
             elapsed: 0.0,
@@ -480,6 +489,8 @@ impl Engine {
     /// The game loop calls this after every update; tests that run a game without a window
     /// call it themselves.
     pub fn step_effects(&mut self, dt: f32) {
+        let toggle = self.input.key_pressed(self.achievements.key);
+        self.achievements.step(dt, toggle);
         if dt.is_finite() && dt > 0.0 {
             self.elapsed += dt;
             if self.day_length > 0.0 {
@@ -632,6 +643,7 @@ impl Engine {
         if self.show_fps {
             self.append_fps(&mut mesh, width, height);
         }
+        self.append_achievements(&mut mesh, width, height);
         mesh
     }
 
@@ -687,6 +699,16 @@ impl Engine {
             });
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+
+    /// The achievement banner and panel, when either is showing.
+    fn append_achievements(&self, mesh: &mut Mesh, width: u32, height: u32) {
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+        let pixel = 2.0 / h;
+        for r in self.achievements.overlay_rects(width, height) {
+            let centre = ((r.x + r.w * 0.5 - w * 0.5) * pixel, (h * 0.5 - r.y - r.h * 0.5) * pixel);
+            self.append_overlay(mesh, centre, (r.w * 0.5 * pixel, r.h * 0.5 * pixel), r.color);
+        }
     }
 
     /// A small white plus sign at the centre of the screen.
@@ -838,6 +860,45 @@ mod tests {
         }
         e.show_fps = false;
         assert!(e.dynamic_mesh(1280, 720).vertices.is_empty());
+    }
+
+    #[test]
+    fn tab_opens_the_achievement_panel_only_when_a_game_has_achievements() {
+        use crate::achievements::Achievement;
+        use crate::input::KeyCode;
+        let mut e = engine();
+        e.crosshair = false;
+        let press_tab = |e: &mut Engine| {
+            e.input.on_key(KeyCode::Tab, true);
+            e.step_effects(TICK);
+            e.input.end_update();
+            e.input.on_key(KeyCode::Tab, false);
+        };
+        press_tab(&mut e);
+        assert!(!e.achievements.open && e.overlay_mesh(1280, 720).vertices.is_empty());
+
+        e.achievements.define(Achievement::new("first", "First", "Do it once", "things", 1.0));
+        e.step_effects(TICK);
+        assert!(e.overlay_mesh(1280, 720).vertices.is_empty(), "drawn while closed");
+        press_tab(&mut e);
+        let m = e.overlay_mesh(1280, 720);
+        assert!(m.vertices.len() > 400, "the panel is missing");
+        // Unlit quads in front of the camera, all inside the picture.
+        let view_proj = e.camera.view_proj(1280.0 / 720.0);
+        for v in &m.vertices {
+            assert_eq!(v.normal, [0.0; 3]);
+            let clip = view_proj * Vec3::from(v.pos).extend(1.0);
+            assert!(clip.x.abs() <= clip.w * 1.0001 && clip.y.abs() <= clip.w * 1.0001);
+        }
+        // Holding the key does not flicker the panel; a second press closes it.
+        e.step_effects(TICK);
+        assert!(e.achievements.open);
+        press_tab(&mut e);
+        assert!(e.overlay_mesh(1280, 720).vertices.is_empty());
+        // A banner shows without the panel.
+        e.achievements.add("things", 1.0);
+        assert!(!e.overlay_mesh(1280, 720).vertices.is_empty());
+        assert!(e.achievements.get(crate::achievements::PLAY_SECONDS) > 0.0);
     }
 
     #[test]
