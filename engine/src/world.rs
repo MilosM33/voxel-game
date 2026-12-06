@@ -1,6 +1,6 @@
 //! Voxel storage in 32x32x32 chunks, with tracking of which chunks need redrawing.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use glam::{IVec3, Vec3};
 
@@ -11,7 +11,18 @@ pub const EMPTY: Voxel = 0;
 /// Chunk edge length in voxels.
 pub const CHUNK: i32 = 1 << CHUNK_SHIFT;
 const CHUNK_SHIFT: i32 = 5;
+#[cfg(test)]
 const CHUNK_VOLUME: usize = (CHUNK * CHUNK * CHUNK) as usize;
+/// Occupancy words in a chunk: one per (y, z), bits over x. The mesher reads these
+/// instead of the voxel bytes.
+pub(crate) const ROW_COUNT: usize = (CHUNK * CHUNK) as usize;
+/// Voxels in one horizontal slice of a chunk.
+const SLICE: usize = (CHUNK * CHUNK) as usize;
+/// Chunks along an edge of an index page. Empty pages stay unallocated, so a tall
+/// world of air does not pay for a pointer per chunk.
+const PAGE_SHIFT: i32 = 2;
+const PAGE: i32 = 1 << PAGE_SHIFT;
+const PAGE_VOLUME: usize = (PAGE * PAGE * PAGE) as usize;
 
 /// What a ram hit: see [`World::carve_oriented_box`].
 #[derive(Default, Debug)]
@@ -22,25 +33,59 @@ pub struct RamResult {
     pub blocked: usize,
 }
 
-/// Rows of a chunk: one per (y, z), each a bit mask over x.
-const ROWS: usize = (CHUNK * CHUNK) as usize;
 /// Bricks are 8x8x8 voxels, 4x4x4 of them to a chunk.
 const BRICK_SHIFT: i32 = 3;
 const BRICK: i32 = 1 << BRICK_SHIFT;
 
 /// One chunk's voxels, with coarse summaries of where its solid voxels are, kept up
 /// to date by every edit, so that searches can skip empty space without reading it.
+///
+/// Only the horizontal slices that hold a solid voxel are stored. A thin crust — the
+/// usual shape of open ground — keeps a handful of slices instead of the full 32.
 struct Chunk {
-    voxels: [Voxel; CHUNK_VOLUME],
+    slices: [Option<Box<[Voxel; SLICE]>>; CHUNK as usize],
     /// Bit `x` of `rows[z + CHUNK * y]` is set when voxel (x, y, z) is solid.
-    rows: [u32; ROWS],
+    rows: [u32; ROW_COUNT],
     /// Bit `bx + 4 * (bz + 4 * by)` is set when that 8x8x8 brick has a solid voxel.
     bricks: u64,
+    /// Queued in [`World::dirty_queue`]. Empty chunks use [`World::dirty_empty`] instead.
+    dirty: bool,
 }
 
 impl Chunk {
     fn new() -> Box<Self> {
-        Box::new(Chunk { voxels: [EMPTY; CHUNK_VOLUME], rows: [0; ROWS], bricks: 0 })
+        Box::new(Chunk {
+            slices: std::array::from_fn(|_| None),
+            rows: [0; ROW_COUNT],
+            bricks: 0,
+            dirty: false,
+        })
+    }
+
+    fn voxel(&self, l: IVec3) -> Voxel {
+        match &self.slices[l.y as usize] {
+            Some(slice) => slice[(l.x + CHUNK * l.z) as usize],
+            None => EMPTY,
+        }
+    }
+
+    /// Writes `v` at local `l`. The occupancy rows must already describe the new state,
+    /// so an emptied slice can be dropped.
+    fn put(&mut self, l: IVec3, v: Voxel) {
+        let yi = l.y as usize;
+        let i = (l.x + CHUNK * l.z) as usize;
+        if v == EMPTY {
+            if let Some(slice) = &mut self.slices[yi] {
+                slice[i] = EMPTY;
+            }
+            let base = (CHUNK * l.y) as usize;
+            if self.rows[base..base + CHUNK as usize].iter().all(|&r| r == 0) {
+                self.slices[yi] = None;
+            }
+        } else {
+            let slice = self.slices[yi].get_or_insert_with(|| Box::new([EMPTY; SLICE]));
+            slice[i] = v;
+        }
     }
 
     fn brick_bit(l: IVec3) -> u64 {
@@ -79,13 +124,21 @@ fn span_mask(from: i32, to: i32) -> u32 {
     upper & !((1u32 << from) - 1)
 }
 
+/// One page of the chunk index. Absent pages are regions that have never held a voxel.
+struct Page {
+    chunks: [Option<Box<Chunk>>; PAGE_VOLUME],
+}
+
 pub struct World {
     size_chunks: IVec3,
     /// Size in voxels.
     size: IVec3,
-    chunks: Vec<Option<Box<Chunk>>>,
-    dirty_flag: Vec<bool>,
-    dirty_queue: VecDeque<usize>,
+    /// Pages along each axis.
+    pages_size: IVec3,
+    pages: Vec<Option<Box<Page>>>,
+    dirty_queue: VecDeque<IVec3>,
+    /// Dirty chunks that have no storage (an edit next door, or a chunk just emptied).
+    dirty_empty: HashSet<IVec3>,
     solid_count: usize,
     /// Tells this world apart from every other one made in this process.
     id: u64,
@@ -94,16 +147,25 @@ pub struct World {
 }
 
 impl World {
-    /// An empty world of the given size in chunks. Every chunk starts dirty.
+    /// An empty world of the given size in chunks. Nothing is dirty until a voxel changes:
+    /// an empty chunk has nothing to draw, and a large world must not queue every slot.
     pub fn new(size_chunks: IVec3) -> Self {
         assert!(size_chunks.min_element() > 0, "world size must be positive");
-        let n = (size_chunks.x * size_chunks.y * size_chunks.z) as usize;
+        let pages_size = IVec3::new(
+            (size_chunks.x + PAGE - 1) >> PAGE_SHIFT,
+            (size_chunks.y + PAGE - 1) >> PAGE_SHIFT,
+            (size_chunks.z + PAGE - 1) >> PAGE_SHIFT,
+        );
+        let n = (pages_size.x * pages_size.y * pages_size.z) as usize;
+        let mut pages = Vec::with_capacity(n);
+        pages.resize_with(n, || None);
         Self {
             size_chunks,
             size: size_chunks * CHUNK,
-            chunks: (0..n).map(|_| None).collect(),
-            dirty_flag: vec![true; n],
-            dirty_queue: (0..n).collect(),
+            pages_size,
+            pages,
+            dirty_queue: VecDeque::new(),
+            dirty_empty: HashSet::new(),
             solid_count: 0,
             id: {
                 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -123,20 +185,44 @@ impl World {
         self.solid_count
     }
 
-    /// True if the chunk has never been populated with a solid voxel.
+    /// True when the chunk holds no solid voxel (or lies outside the world).
     pub fn chunk_is_empty(&self, c: IVec3) -> bool {
-        self.chunk_index(c).map_or(true, |ci| self.chunks[ci].is_none())
+        self.chunk(c).is_none()
     }
 
-    /// The raw voxels of a chunk, or `None` when the chunk is empty or out of range.
-    pub fn chunk_voxels(&self, c: IVec3) -> Option<&[Voxel; CHUNK_VOLUME]> {
-        let ci = self.chunk_index(c)?;
-        self.chunks[ci].as_deref().map(|chunk| &chunk.voxels)
+    /// Occupancy rows of a chunk: `rows[z + CHUNK * y]` has bit `x` set when that voxel
+    /// is solid. `None` when the chunk is empty or out of range.
+    pub(crate) fn chunk_occupancy(&self, c: IVec3) -> Option<&[u32; ROW_COUNT]> {
+        self.chunk(c).map(|chunk| &chunk.rows)
+    }
+
+    /// One horizontal slice of a chunk, indexed `x + CHUNK * z`. `None` when that slice
+    /// (or the chunk, or the coordinate) is empty.
+    pub(crate) fn chunk_slice(&self, c: IVec3, local_y: i32) -> Option<&[Voxel; SLICE]> {
+        let chunk = self.chunk(c)?;
+        match chunk.slices.get(local_y as usize) {
+            Some(Some(slice)) => Some(slice.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Bytes of the chunk index and the voxels it actually stores. Empty air is not counted
+    /// beyond the page table, which stays a pointer per page rather than per chunk.
+    pub fn stored_bytes(&self) -> usize {
+        let mut n = self.pages.capacity() * std::mem::size_of::<Option<Box<Page>>>();
+        for page in self.pages.iter().flatten() {
+            n += std::mem::size_of::<Page>();
+            for chunk in page.chunks.iter().flatten() {
+                n += std::mem::size_of::<Chunk>();
+                n += chunk.slices.iter().flatten().count() * SLICE;
+            }
+        }
+        n
     }
 
     /// Number of allocated (non-empty) 32x32x32 chunks.
     pub fn allocated_chunks(&self) -> usize {
-        self.chunks.iter().filter(|c| c.is_some()).count()
+        self.pages.iter().flatten().map(|p| p.chunks.iter().filter(|c| c.is_some()).count()).sum()
     }
 
     /// Size in voxels.
@@ -154,30 +240,70 @@ impl World {
         (p.x as u32) < self.size.x as u32 && (p.y as u32) < self.size.y as u32 && (p.z as u32) < self.size.z as u32
     }
 
-    fn chunk_index(&self, c: IVec3) -> Option<usize> {
-        if c.cmpge(IVec3::ZERO).all() && c.cmplt(self.size_chunks).all() {
-            Some(self.chunk_index_unchecked(c))
+    fn in_chunk_bounds(&self, c: IVec3) -> bool {
+        c.cmpge(IVec3::ZERO).all() && c.cmplt(self.size_chunks).all()
+    }
+
+    fn page_index(&self, p: IVec3) -> Option<usize> {
+        if p.cmpge(IVec3::ZERO).all() && p.cmplt(self.pages_size).all() {
+            Some((p.x + self.pages_size.x * (p.z + self.pages_size.z * p.y)) as usize)
         } else {
             None
         }
     }
 
-    /// For a chunk coordinate known to be inside the world.
-    #[inline]
-    fn chunk_index_unchecked(&self, c: IVec3) -> usize {
-        (c.x + self.size_chunks.x * (c.z + self.size_chunks.z * c.y)) as usize
+    fn local_in_page(c: IVec3) -> usize {
+        let l = c & (PAGE - 1);
+        (l.x + PAGE * (l.z + PAGE * l.y)) as usize
     }
 
-    fn chunk_coord(&self, index: usize) -> IVec3 {
-        let i = index as i32;
-        let s = self.size_chunks;
-        IVec3::new(i % s.x, i / (s.x * s.z), (i / s.x) % s.z)
+    fn chunk(&self, c: IVec3) -> Option<&Chunk> {
+        if !self.in_chunk_bounds(c) {
+            return None;
+        }
+        let pi = self.page_index(c >> PAGE_SHIFT)?;
+        self.pages[pi].as_ref()?.chunks[Self::local_in_page(c)].as_deref()
     }
 
-    #[inline]
-    fn local_index(p: IVec3) -> usize {
-        let l = p & (CHUNK - 1);
-        (l.x + CHUNK * (l.z + CHUNK * l.y)) as usize
+    /// The chunk at `c`, allocating its page and its storage when they are missing.
+    fn ensure_chunk(&mut self, c: IVec3) -> &mut Chunk {
+        let pi = self.page_index(c >> PAGE_SHIFT).expect("chunk is inside the world");
+        if self.pages[pi].is_none() {
+            self.pages[pi] = Some(Box::new(Page { chunks: std::array::from_fn(|_| None) }));
+        }
+        let li = Self::local_in_page(c);
+        let slot = &mut self.pages[pi].as_mut().unwrap().chunks[li];
+        if slot.is_none() {
+            *slot = Some(Chunk::new());
+        }
+        slot.as_mut().unwrap()
+    }
+
+    fn chunk_mut_existing(&mut self, c: IVec3) -> Option<&mut Chunk> {
+        if !self.in_chunk_bounds(c) {
+            return None;
+        }
+        let pi = self.page_index(c >> PAGE_SHIFT)?;
+        self.pages[pi].as_mut()?.chunks[Self::local_in_page(c)].as_mut().map(|c| c.as_mut())
+    }
+
+    /// Drops a chunk that no longer holds a solid voxel. A dirty one stays queued.
+    fn drop_chunk(&mut self, c: IVec3) {
+        let Some(pi) = self.page_index(c >> PAGE_SHIFT) else { return };
+        let Some(page) = self.pages[pi].as_mut() else { return };
+        let li = Self::local_in_page(c);
+        let Some(chunk) = page.chunks[li].as_ref() else { return };
+        if chunk.bricks != 0 {
+            return;
+        }
+        let dirty = chunk.dirty;
+        page.chunks[li] = None;
+        if dirty {
+            self.dirty_empty.insert(c);
+        }
+        if page.chunks.iter().all(|slot| slot.is_none()) {
+            self.pages[pi] = None;
+        }
     }
 
     /// The voxel at `p`; `EMPTY` outside the world.
@@ -186,15 +312,20 @@ impl World {
         if !self.in_bounds(p) {
             return EMPTY;
         }
-        match &self.chunks[self.chunk_index_unchecked(p >> CHUNK_SHIFT)] {
-            Some(chunk) => chunk.voxels[Self::local_index(p)],
+        match self.chunk(p >> CHUNK_SHIFT) {
+            Some(chunk) => chunk.voxel(p & (CHUNK - 1)),
             None => EMPTY,
         }
     }
 
     #[inline]
     pub fn is_solid(&self, p: IVec3) -> bool {
-        self.get(p) != EMPTY
+        if !self.in_bounds(p) {
+            return false;
+        }
+        let Some(chunk) = self.chunk(p >> CHUNK_SHIFT) else { return false };
+        let l = p & (CHUNK - 1);
+        chunk.rows[(l.z + CHUNK * l.y) as usize] & (1 << l.x) != 0
     }
 
     /// Whether the 8x8x8 brick `b` (in brick units: voxel coordinate >> 3) holds no
@@ -205,7 +336,7 @@ impl World {
         if !self.in_bounds(p) {
             return true;
         }
-        match &self.chunks[self.chunk_index_unchecked(p >> CHUNK_SHIFT)] {
+        match self.chunk(p >> CHUNK_SHIFT) {
             Some(chunk) => chunk.bricks & Chunk::brick_bit(p & (CHUNK - 1)) == 0,
             None => true,
         }
@@ -222,8 +353,7 @@ impl World {
         while x < x1 {
             let cx = x >> CHUNK_SHIFT;
             let end = ((cx + 1) << CHUNK_SHIFT).min(x1);
-            let ci = self.chunk_index_unchecked(IVec3::new(cx, y >> CHUNK_SHIFT, z >> CHUNK_SHIFT));
-            if let Some(chunk) = &self.chunks[ci] {
+            if let Some(chunk) = self.chunk(IVec3::new(cx, y >> CHUNK_SHIFT, z >> CHUNK_SHIFT)) {
                 if chunk.rows[row] & span_mask(x & (CHUNK - 1), end - (cx << CHUNK_SHIFT)) != 0 {
                     return true;
                 }
@@ -269,31 +399,41 @@ impl World {
             return false;
         }
         let c = p >> CHUNK_SHIFT;
-        let ci = self.chunk_index_unchecked(c);
-        let li = Self::local_index(p);
         let l = p & (CHUNK - 1);
-        let chunk = match &mut self.chunks[ci] {
-            Some(chunk) => chunk,
-            None => {
-                if v == EMPTY {
-                    return true;
-                }
-                self.chunks[ci].insert(Chunk::new())
+        if v == EMPTY && self.chunk(c).is_none() {
+            return true;
+        }
+        // A neighbour edit may already have queued this chunk before it held a voxel.
+        let transfer = self.dirty_empty.remove(&c);
+        let old = {
+            let chunk = self.ensure_chunk(c);
+            if transfer {
+                chunk.dirty = true;
             }
+            chunk.voxel(l)
         };
-        let old = chunk.voxels[li];
         if old == v {
             return true;
         }
         self.edits += 1;
         if old == EMPTY {
             self.solid_count += 1;
-            chunk.note(l, true);
         } else if v == EMPTY {
             self.solid_count -= 1;
-            chunk.note(l, false);
         }
-        chunk.voxels[li] = v;
+        let empty = {
+            let chunk = self.ensure_chunk(c);
+            if old == EMPTY {
+                chunk.note(l, true);
+            } else if v == EMPTY {
+                chunk.note(l, false);
+            }
+            chunk.put(l, v);
+            chunk.bricks == 0
+        };
+        if empty {
+            self.drop_chunk(c);
+        }
         self.mark_dirty(c);
         // A voxel on a chunk face (or edge, or corner) changes what the
         // neighbouring chunks must draw there, including corner darkening.
@@ -319,25 +459,33 @@ impl World {
     }
 
     fn mark_dirty(&mut self, c: IVec3) {
-        if let Some(ci) = self.chunk_index(c) {
-            if !self.dirty_flag[ci] {
-                self.dirty_flag[ci] = true;
-                self.dirty_queue.push_back(ci);
+        if !self.in_chunk_bounds(c) {
+            return;
+        }
+        if let Some(chunk) = self.chunk_mut_existing(c) {
+            if !chunk.dirty {
+                chunk.dirty = true;
+                self.dirty_queue.push_back(c);
             }
+        } else if self.dirty_empty.insert(c) {
+            self.dirty_queue.push_back(c);
         }
     }
 
     /// Hands out up to `max` chunks that need redrawing, oldest first.
     pub fn take_dirty(&mut self, max: usize) -> Vec<IVec3> {
         let n = max.min(self.dirty_queue.len());
-        let taken: Vec<usize> = self.dirty_queue.drain(..n).collect();
+        let mut taken = Vec::with_capacity(n);
+        for _ in 0..n {
+            let c = self.dirty_queue.pop_front().expect("dirty queue length was checked");
+            if let Some(chunk) = self.chunk_mut_existing(c) {
+                chunk.dirty = false;
+            } else {
+                self.dirty_empty.remove(&c);
+            }
+            taken.push(c);
+        }
         taken
-            .into_iter()
-            .map(|ci| {
-                self.dirty_flag[ci] = false;
-                self.chunk_coord(ci)
-            })
-            .collect()
     }
 
     pub fn dirty_count(&self) -> usize {
@@ -476,8 +624,7 @@ impl World {
                     let cx = x >> CHUNK_SHIFT;
                     let base = cx << CHUNK_SHIFT;
                     let end = (base + CHUNK).min(x1);
-                    let ci = self.chunk_index_unchecked(IVec3::new(cx, cy, cz));
-                    if let Some(chunk) = &self.chunks[ci] {
+                    if let Some(chunk) = self.chunk(IVec3::new(cx, cy, cz)) {
                         let mut bits = chunk.rows[row] & span_mask(x - base, end - base);
                         while bits != 0 {
                             let lx = bits.trailing_zeros() as i32;
@@ -490,7 +637,7 @@ impl World {
                             if local_x.abs() > half.x || local_z.abs() > half.z {
                                 continue;
                             }
-                            let voxel = chunk.voxels[row * CHUNK as usize + lx as usize];
+                            let voxel = chunk.voxel(IVec3::new(lx, y & (CHUNK - 1), z & (CHUNK - 1)));
                             if palette.breakable(voxel, power) {
                                 result.removed.push((p, voxel));
                             } else {
@@ -583,8 +730,12 @@ mod tests {
     }
 
     #[test]
-    fn new_world_is_all_dirty() {
-        assert_eq!(World::new(v(2, 1, 1)).dirty_count(), 2);
+    fn new_world_starts_clean() {
+        let w = World::new(v(512, 32, 512));
+        assert_eq!(w.dirty_count(), 0);
+        assert_eq!(w.allocated_chunks(), 0);
+        // A pointer per page, not per chunk: the full slot array would be tens of megabytes.
+        assert!(w.stored_bytes() < 8 * 1024 * 1024, "{}", w.stored_bytes());
     }
 
     #[test]
@@ -614,8 +765,41 @@ mod tests {
     #[test]
     fn take_dirty_respects_max() {
         let mut w = World::new(v(3, 1, 1));
+        w.set(v(5, 5, 5), 1);
+        w.set(v(37, 5, 5), 1);
+        w.set(v(69, 5, 5), 1);
         assert_eq!(w.take_dirty(2).len(), 2);
         assert_eq!(w.dirty_count(), 1);
+    }
+
+    #[test]
+    fn a_thin_crust_skips_the_empty_slices() {
+        let mut w = World::new(v(1, 1, 1));
+        for z in 0..CHUNK {
+            for x in 0..CHUNK {
+                for y in 0..8 {
+                    w.set(v(x, y, z), 1);
+                }
+            }
+        }
+        // Eight stored slices, not a dense 32³, plus the page and the row mask.
+        let dense = CHUNK_VOLUME + 64 * 1024;
+        assert!(w.stored_bytes() < dense / 2, "{}", w.stored_bytes());
+        assert_eq!(w.allocated_chunks(), 1);
+    }
+
+    #[test]
+    fn clearing_the_last_voxel_frees_the_chunk() {
+        let mut w = World::new(v(1, 1, 1));
+        w.set(v(1, 1, 1), 3);
+        assert_eq!(w.allocated_chunks(), 1);
+        w.set(v(1, 1, 1), EMPTY);
+        assert_eq!(w.allocated_chunks(), 0);
+        assert_eq!(w.get(v(1, 1, 1)), EMPTY);
+        assert!(!w.is_solid(v(1, 1, 1)));
+        // The emptied chunk still needs a redraw, then it is gone from the queue too.
+        assert_eq!(w.take_dirty(10), vec![v(0, 0, 0)]);
+        assert_eq!(w.dirty_count(), 0);
     }
 
     fn filled(size: IVec3, voxel: Voxel) -> World {

@@ -1264,6 +1264,14 @@ mod tests {
         let chunks = w.allocated_chunks();
         // Thin crust, same as the 4096 yard, plus the hills and the woods.
         assert!((80_000..140_000).contains(&chunks), "chunks={chunks}");
+        // Empty slices are not stored, so a chunk costs less than a solid 32³ even
+        // with its occupancy mask. A dense cube per chunk would not fit under this.
+        let dense = chunks.saturating_mul(32 * 32 * 32);
+        let bytes = w.stored_bytes();
+        assert!(
+            bytes < dense,
+            "voxel storage {bytes} bytes should stay under one dense chunk per allocated chunk ({dense})"
+        );
         let wheat = (680..760).any(|x| {
             (660..760).any(|z| {
                 let wx = x + MARGIN;

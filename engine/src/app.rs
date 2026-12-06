@@ -28,6 +28,17 @@ pub(crate) const MESH_EVICT_CHUNKS: i32 = 44;
 /// Low-detail tiles of distant terrain rebuilt per frame after the land in them changed
 /// (a crop grew, a blast landed) while they were on screen.
 pub(crate) const FAR_REBUILD_PER_FRAME: usize = 2;
+/// Far tiles built in the frame a world appears. The open yard (224 chunks on a side)
+/// is a few thousand of them and still appears at once; a larger map builds this
+/// neighbourhood and streams the rest.
+pub(crate) const FAR_SYNC_TILES: usize = 4096;
+/// Far tiles brought in per frame after that, nearest to the camera first.
+pub(crate) const FAR_STREAM_PER_FRAME: usize = 8;
+/// Resident far tiles never grow past this, however far the camera can see.
+pub(crate) const FAR_TILE_CAP: usize = 16_384;
+/// Extra chunks a far tile may sit past the horizon before it is dropped, so walking
+/// the border does not rebuild it on every step.
+pub(crate) const FAR_EVICT_MARGIN: i32 = 16;
 /// Past this many chunks from the camera a low-detail tile is drawn at its coarser
 /// level: its cells are then only a few pixels wide.
 pub(crate) const FAR_COARSE_CHUNKS: i32 = 72;
