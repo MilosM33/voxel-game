@@ -569,8 +569,10 @@ fn sway_height(
     if !found || best <= 0 { 0 } else { best as u32 }
 }
 
-/// Lowest voxel of the plant. Downward first; a flag leaf or petal steps across
-/// (up to a few voxels) onto the stalk that holds it.
+/// Lowest voxel of the plant. Downward steps are free. A few steps may go
+/// sideways or back up, so a flag leaf that droops away from its stalk still
+/// reaches the stalk and follows it to the ground. The leaf's own tip is not
+/// the root just because something sways underneath it.
 fn plant_root_y(
     world: &World,
     palette: &Palette,
@@ -585,42 +587,50 @@ fn plant_root_y(
     y
 }
 
-fn plant_root_uncached(world: &World, palette: &Palette, mut p: IVec3) -> i32 {
-    for _ in 0..256 {
-        if p.y > 0 && voxel_sways(world, palette, p - IVec3::Y) {
-            p.y -= 1;
-            continue;
-        }
-        if let Some(below) = find_stem(world, palette, p) {
-            p = below;
-            continue;
-        }
-        return p.y;
-    }
-    p.y
-}
-
-/// A swaying neighbour within a few steps that itself continues downward.
-fn find_stem(world: &World, palette: &Palette, start: IVec3) -> Option<IVec3> {
-    let mut seen = std::collections::HashSet::new();
+fn plant_root_uncached(world: &World, palette: &Palette, start: IVec3) -> i32 {
+    // Each sideways or upward step spends one of these. Down does not, so a
+    // tall stalk is followed all the way to the soil.
+    const EXTRA: u32 = 6;
+    let mut best_y = start.y;
+    let mut cost_of = std::collections::HashMap::new();
     let mut queue = std::collections::VecDeque::new();
+    cost_of.insert(start, 0u32);
     queue.push_back((start, 0u32));
-    seen.insert(start);
-    while let Some((p, dist)) = queue.pop_front() {
-        if dist > 0 && p.y > 0 && voxel_sways(world, palette, p - IVec3::Y) {
-            return Some(p - IVec3::Y);
-        }
-        if dist >= 6 {
+    let mut pops = 0u32;
+    while let Some((p, cost)) = queue.pop_front() {
+        if cost_of.get(&p).copied().unwrap_or(EXTRA) < cost {
             continue;
         }
-        for d in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
-            let n = p + d;
-            if seen.insert(n) && voxel_sways(world, palette, n) {
-                queue.push_back((n, dist + 1));
+        pops += 1;
+        if pops > 16384 {
+            break;
+        }
+        best_y = best_y.min(p.y);
+        if p.y > 0 {
+            let below = p - IVec3::Y;
+            if voxel_sways(world, palette, below)
+                && cost_of.get(&below).map(|&c| cost < c).unwrap_or(true)
+            {
+                cost_of.insert(below, cost);
+                // Same cost as `p`, so it stays ahead of every dearer step.
+                queue.push_front((below, cost));
+            }
+        }
+        if cost >= EXTRA {
+            continue;
+        }
+        for step in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::Y] {
+            let next = p + step;
+            let next_cost = cost + 1;
+            if voxel_sways(world, palette, next)
+                && cost_of.get(&next).map(|&c| next_cost < c).unwrap_or(true)
+            {
+                cost_of.insert(next, next_cost);
+                queue.push_back((next, next_cost));
             }
         }
     }
-    None
+    best_y
 }
 
 /// Bit `i` set when voxel `i` of a 32-voxel row is not empty.
@@ -1462,6 +1472,15 @@ mod tests {
         }
         world.set(v(10, 4, 8), 2);
         world.set(v(11, 4, 8), 2);
+        // A wheat flag: it steps down as it leaves the stalk, toward +X, which
+        // is the direction searched first. The tip still belongs to the stalk.
+        for y in 1..=24 {
+            world.set(v(20, y, 4), 2);
+        }
+        world.set(v(21, 16, 4), 2);
+        world.set(v(21, 15, 4), 2);
+        world.set(v(22, 15, 4), 2);
+        world.set(v(22, 14, 4), 2);
         // A trunk voxel beside a leaf, sharing a plane.
         world.set(v(4, 2, 4), 1);
         world.set(v(4, 2, 5), 2);
@@ -1484,6 +1503,12 @@ mod tests {
         assert!(sway_at(1, 5, 1) >= 4, "blade tip {}", sway_at(1, 5, 1));
         // The flag leaf takes the stalk's root, so its tip is four above the ground line.
         assert!(sway_at(12, 5, 8) >= 4, "flag leaf {}", sway_at(12, 5, 8));
+        // The drooping wheat tip bends with the stalk. Stopping on the tip would
+        // leave this corner nearly still while the joint on the stalk whips.
+        let joint = sway_at(21, 17, 4);
+        let droop = sway_at(23, 16, 4);
+        assert!(droop >= 12, "drooping tip {droop}");
+        assert!(joint >= droop && joint - droop <= 4, "joint {joint} tip {droop}");
         // The trunk corner stays put; the leaf's free corner moves.
         assert_eq!(sway_at(4, 2, 4), 0, "trunk");
         assert!(sway_at(5, 3, 6) > 0, "leaf free corner");
