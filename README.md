@@ -3,36 +3,43 @@
 A small voxel engine in Rust for simple games where everything is built from small
 cubes and everything breaks: shoot a wall and a hole appears, drive through it and it
 comes apart, cut the legs off a tower and it falls over. Physically-based sky, day/night
-cycle, sun and moon shadows, and HDR volumetric light shafts. Three demo games. Draws with
+cycle, sun and moon shadows, and HDR volumetric light shafts. The game is Micro Yard.
+Wreck Yard and Crystal Dig were removed. Draws with
 `wgpu` (Metal on macOS, Vulkan or DirectX elsewhere).
 
 ## Run
 
 ```sh
 cargo run --release -p micro_yard           # harvest wheat, plant crops, drive the tractor
-cargo run --release -p wreck_yard           # farm yard to shoot, blow up and drive through
-cargo run --release -p crystal_dig          # dig for crystals in a floating island
 cargo run --release -p voxel_engine --example flat   # a flat field to fly over and blast
 cargo test --workspace
 ```
 
 ## Micro Yard
 
-A farm you can work, with something to work towards. The goal at the top of the screen
-says what to do next; the panel on the left shows your coins and three open orders.
+A farm you can work, with a choice about the wheat. The goal at the top of the screen
+says what to do next. The panel on the left shows coins, the barn, eggs, milk and
+whether the animals are hungry. Wheat in the barn is not money.
 
 1. **Cut wild wheat** with the scythe (hold the left mouse button). Every bundle is one
-   wheat for the barn and one wheat seed.
-2. **Plant**: pick a seed with `3`–`7`, look at open ground and press `F`. The line under
-   the crosshair says what `F` will do, or why it cannot.
-3. **Wait**: a plant ripens in 20 to 35 seconds. Look at it to see how far it is. Ripe
+   wheat for the barn and one wheat seed. Coins stay at zero.
+2. **Sell** (`Tab`): the market opens on the sell page. Keys `1`–`7` sell the whole
+   stack of wheat, pumpkin, tomato, potato, cabbage, eggs or milk. That is the only
+   way to earn coins.
+3. **Feed** the chicken instead of selling the wheat. Look at it and press `F`. One
+   wheat makes it lay an egg about eight seconds later. An egg sells for more than the
+   wheat. A cow eats four wheat and gives milk, which pays better still and takes longer.
+4. **Plant**: pick a seed with `3`–`7`, look at open ground and press `F`. The line under
+   the crosshair says what `F` will do, or why it cannot. Looking at an animal feeds it
+   instead of planting.
+5. **Wait**: a plant ripens in 20 to 35 seconds. Look at it to see how far it is. Ripe
    plants throw up golden sparks.
-4. **Harvest**: cut a ripe plant for food and more seeds than you planted. The tractor
-   mows and harvests everything it drives over.
-5. **Orders** are delivered by themselves as soon as the barn holds enough, and pay coins.
-6. **Market** (`Tab`): coins buy seed bags and upgrades — fertiliser, a wider scythe, a
-   seed drill that plants a whole patch at once, a richer harvest — and in the end the
-   Farm of the Year trophy.
+6. **Harvest**: cut a ripe plant for food and more seeds than you planted. The tractor
+   mows and harvests everything it drives over. The food waits in the barn until you sell it.
+7. **Buy** (`X` on the market): coins buy seed bags, a chicken (25), a cow (80),
+   upgrades — fertiliser, a wider scythe, a seed drill, a richer harvest — and in the
+   end the Farm of the Year trophy (1500). The yard starts with one hungry chicken.
+   The pen holds six chickens and three cows.
 
 | Input | Action |
 |---|---|
@@ -41,9 +48,11 @@ says what to do next; the panel on the left shows your coins and three open orde
 | Hold left button | Swing the scythe, or fire the rifle |
 | `1` `2` or Q | Scythe, rifle |
 | `3`–`7` | Pick a seed: wheat, pumpkin, tomato, potato, cabbage |
-| F | Plant the seed where you look |
+| F | Plant the seed where you look, or feed the animal you look at |
 | E | Climb into the tractor when next to it, or out |
-| Tab | Open or close the market; `1`–`9` buy while it is open |
+| Tab | Open or close the market. It opens on Sell: `1`–`7` sell a stack |
+| X | While the market is open, switch between Sell and Buy |
+| 1–9, 0, - | On the buy page: seeds, upgrades, a chicken, a cow, the trophy |
 | J | Open or close the achievements |
 | H | Help |
 | Right button or G | Throw a grenade |
@@ -54,51 +63,13 @@ says what to do next; the panel on the left shows your coins and three open orde
 The yard is 4096 cubes on a side and all of it is on screen: full detail around the
 camera, low-detail terrain from there to the far fence.
 
-Press `J` to see the achievements: quick ones such as cutting your first wheat or
-climbing into the tractor, and long hauls such as cutting 100 000 wheat or playing for an
-hour. One wheat is 40 wheat cubes. A banner shows when one unlocks. Progress is kept in
+Press `J` to see the achievements: quick ones such as cutting your first wheat, selling
+it, or feeding an animal, and longer ones such as selling 100 wheat, collecting 20 eggs
+or playing for an hour. One wheat is 40 wheat cubes. A banner shows when one unlocks.
+Progress is kept in
 `achievements.txt` in your user data folder (`~/Library/Application Support/micro_yard`
 on macOS, `%APPDATA%\micro_yard` on Windows, `~/.local/share/micro_yard` on Linux) and
 survives restarts and `R`; delete the file to start over.
-
-## Wreck Yard
-
-A farm yard: a barn, brick walls, a fence, a water tower on legs, trees, crates and a
-tractor, each built from thousands of small cubes. Bullets chip wood and brick, a
-grenade also digs into the ground, and the tractor goes through wood and brick if it
-has a run-up. Anything cut loose from the ground falls and tumbles. The steel post
-breaks nothing. The window title counts the cubes wrecked.
-
-| Input | Action |
-|---|---|
-| Click | Grab the mouse (Escape lets go) |
-| Mouse | Look |
-| W A S D | Walk; in the tractor: drive and steer |
-| Space | Jump |
-| Hold left button | Shoot |
-| Right button or G | Throw a grenade |
-| E | Climb into the tractor when next to it, or out |
-| R | Rebuild the yard |
-| `[` / `]` | Rewind / fast-forward time of day |
-| T | Pause or resume the day/night clock |
-
-## Crystal Dig
-
-Twelve crystals are buried in a floating island. Pale patches on the grass mark where.
-Dig and blast down to them before the three minutes run out. Earth can be dug by hand;
-rock needs a bomb, and you have ten. Progress is shown in the window title.
-
-| Input | Action |
-|---|---|
-| Click | Grab the mouse (Escape lets go) |
-| Mouse | Look |
-| W A S D | Move |
-| Space | Jump |
-| Hold left button | Dig what the crosshair points at |
-| Right button or E | Throw a bomb |
-| R | New island |
-| `[` / `]` | Rewind / fast-forward time of day |
-| T | Pause or resume the day/night clock |
 
 ## Layout
 
@@ -117,7 +88,7 @@ rock needs a bomb, and you have ten. Progress is shown in the window title.
   - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing (shadows, sky LUT, HDR beams, overlay) and the window loop.
   - `far.rs` — low-detail terrain for the distance: one small mesh per 128×128 column of the world, in cells of 4 and of 8 cubes.
   - `ui.rs` — panels and pixel text drawn over the picture (`engine.ui`).
-- `games/micro_yard/`, `games/wreck_yard/`, `games/crystal_dig/` — the demo games.
+- `games/micro_yard/` — the game.
 - `docs/superpowers/` — the design and the build plan.
 
 ## Writing a game
