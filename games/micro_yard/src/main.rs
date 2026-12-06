@@ -13,6 +13,7 @@
 //! - R: rebuild world & tractor, `[` / `]`: rewind / fast-forward time of day, T: pause/resume clock
 
 mod animals;
+mod country;
 mod courtyard;
 mod farm;
 mod hud;
@@ -671,7 +672,7 @@ impl MicroYard {
         engine.camera.yaw = -0.22;
         engine.camera.pitch = -0.02;
         engine.camera.near = 2.0;
-        // The countryside is 7168 on a side. The far plane keeps a corner inside
+        // The countryside is 8192 on a side. The far plane keeps a corner inside
         // the clip, and off-screen land is frustum-culled so the extra range is not drawn.
         engine.camera.far = 16000.0;
         self.place_models(engine);
@@ -1497,7 +1498,7 @@ impl Game for MicroYard {
         engine.ambient = 0.44;
         engine.haze = 0.00022;
         engine.haze_range = 600.0;
-        // Past the far corner of the 7168 countryside, so the hills stay sharp
+        // Past the far corner of the 8192 countryside, so the hills stay sharp
         // and only the last stretch before the clip plane fades.
         engine.fog_start = 12500.0;
         engine.clouds = 0.55;
@@ -2429,9 +2430,11 @@ mod tests {
                 haze: 0.00022,
             },
             // Looking up the north ridge from the saddle, pines on the crest.
+            // The authored map sits `BAND` voxels in from the world origin.
             Shot {
                 name: "micro-yard-hills",
-                origin: IVec3::new(90, 0, 6),
+                origin: IVec3::new(90, 0, 6)
+                    + IVec3::new(country::BAND / 32, 0, country::BAND / 32),
                 size: IVec3::new(52, 16, 52),
                 pos: Vec3::new(320.0, 130.0, 1048.0),
                 yaw: -0.69,
@@ -2442,7 +2445,8 @@ mod tests {
             // The edge of the north wood, looking in at the trunks.
             Shot {
                 name: "micro-yard-forest",
-                origin: IVec3::new(90, 0, 6),
+                origin: IVec3::new(90, 0, 6)
+                    + IVec3::new(country::BAND / 32, 0, country::BAND / 32),
                 size: IVec3::new(52, 16, 52),
                 pos: Vec3::new(1220.0, 162.0, 1008.0),
                 yaw: 0.87,
@@ -2453,7 +2457,8 @@ mod tests {
             // The south-east hill and the wood on it.
             Shot {
                 name: "micro-yard-southeast",
-                origin: IVec3::new(169, 0, 166),
+                origin: IVec3::new(169, 0, 166)
+                    + IVec3::new(country::BAND / 32, 0, country::BAND / 32),
                 size: IVec3::new(48, 16, 48),
                 pos: Vec3::new(180.0, 250.0, 180.0),
                 yaw: -std::f32::consts::PI * 0.75,
@@ -2463,9 +2468,65 @@ mod tests {
             },
         ];
 
+        let mut generated = Vec::new();
+        for (name, kind) in [
+            ("micro-yard-generated-woods", BandKind::Woods),
+            ("micro-yard-generated-wheat", BandKind::Wheat),
+            ("micro-yard-generated-farm", BandKind::Farm),
+        ] {
+            let min_west = match kind {
+                BandKind::Farm => 400,
+                BandKind::Wheat => 340,
+                BandKind::Woods => 360,
+            };
+            let Some((x, z, yaw)) = seek_generated(&src, kind, min_west) else {
+                continue;
+            };
+            let (back, eye, pitch) = match kind {
+                BandKind::Woods => (260.0, 100.0, -0.18),
+                BandKind::Wheat => (230.0, 140.0, -0.34),
+                BandKind::Farm => (360.0, 130.0, -0.22),
+            };
+            let (origin, size, pos) = frame_generated(x, z, yaw, back, eye);
+            generated.push(Shot {
+                name,
+                origin,
+                size,
+                pos,
+                yaw,
+                pitch,
+                far: 2200.0,
+                haze: 0.0001,
+            });
+        }
+        // The new west hill, looking east into the woods that were already there.
+        let hill_z = 2400 + country::BAND;
+        let hill_oz = (hill_z / 32 - 12).max(0);
+        generated.insert(
+            0,
+            Shot {
+                name: "micro-yard-generated-hills",
+                origin: IVec3::new(0, 0, hill_oz),
+                size: IVec3::new(52, 16, 36),
+                pos: Vec3::new(
+                    140.0,
+                    courtyard::terrain_y(140, hill_z) as f32 + 160.0,
+                    (hill_z - hill_oz * 32) as f32,
+                ),
+                yaw: -std::f32::consts::FRAC_PI_2,
+                pitch: -0.16,
+                far: 2400.0,
+                haze: 0.0001,
+            },
+        );
+        assert!(
+            generated.len() >= 2,
+            "the generated country should show woods and wheat"
+        );
+
         let dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
-        for shot in shots {
+        for shot in shots.into_iter().chain(generated) {
             let crop = crop_world(&src, shot.origin, shot.size);
             let mut engine = Engine::new(&Config {
                 title: "Micro Yard".into(),
@@ -2840,6 +2901,113 @@ mod tests {
                 assert!(land * 17 > band.len() / 2, "only {land} of {} samples show land", band.len() / 17);
             }
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BandKind {
+        Woods,
+        Wheat,
+        Farm,
+    }
+
+    fn seek_generated(
+        world: &voxel_engine::World,
+        kind: BandKind,
+        min_west: i32,
+    ) -> Option<(i32, i32, f32)> {
+        let band = country::BAND;
+        let size = courtyard::WORLD_SIZE;
+        let pred = |v: u8| match kind {
+            BandKind::Woods => matches!(
+                v,
+                palette::PINE1
+                    | palette::PINE2
+                    | palette::PINE3
+                    | palette::BIRCH_W1
+                    | palette::LEAF1
+            ),
+            BandKind::Wheat => matches!(
+                v,
+                palette::WHEAT_STEM1
+                    | palette::WHEAT_GOLD1
+                    | palette::WHEAT_GOLD2
+                    | palette::WHEAT_GOLD3
+            ),
+            BandKind::Farm => matches!(v, palette::PLASTER1 | palette::PLASTER2 | palette::TILE1),
+        };
+        let hit = |x: i32, z: i32| -> bool {
+            let y = courtyard::terrain_y(x, z);
+            (20..150)
+                .step_by(10)
+                .any(|dy| pred(world.get(voxel_engine::IVec3::new(x, y + dy, z))))
+        };
+        // Inner half of each band, so the shot looks toward the older hills
+        // instead of off the outer edge of the map.
+        for x in (min_west..band - 24).rev().step_by(8) {
+            for z in (400..size - 400).step_by(14) {
+                if hit(x, z) {
+                    return Some((x, z, -std::f32::consts::FRAC_PI_2));
+                }
+            }
+        }
+        for x in (size - band + 24..size - band / 2).step_by(10) {
+            for z in (400..size - 400).step_by(14) {
+                if hit(x, z) {
+                    return Some((x, z, std::f32::consts::FRAC_PI_2));
+                }
+            }
+        }
+        for z in (band / 2..band - 24).rev().step_by(10) {
+            for x in (band + 200..size - band - 200).step_by(14) {
+                if hit(x, z) {
+                    return Some((x, z, std::f32::consts::PI));
+                }
+            }
+        }
+        for z in (size - band + 24..size - band / 2).step_by(10) {
+            for x in (band + 200..size - band - 200).step_by(14) {
+                if hit(x, z) {
+                    return Some((x, z, 0.0));
+                }
+            }
+        }
+        None
+    }
+
+    /// Crop framing a generated site. The camera stands back along `yaw`'s
+    /// reverse, on the ground, looking at `(wx, wz)`.
+    fn frame_generated(
+        wx: i32,
+        wz: i32,
+        yaw: f32,
+        back: f32,
+        eye: f32,
+    ) -> (voxel_engine::IVec3, voxel_engine::IVec3, Vec3) {
+        let span = 48;
+        let size = voxel_engine::IVec3::new(span, 16, span);
+        let cwx =
+            ((wx as f32 + yaw.sin() * back).round() as i32).clamp(48, courtyard::WORLD_SIZE - 48);
+        let cwz =
+            ((wz as f32 + yaw.cos() * back).round() as i32).clamp(48, courtyard::WORLD_SIZE - 48);
+        let margin = 64;
+        let min_x = cwx.min(wx) - margin;
+        let max_x = cwx.max(wx) + margin;
+        let min_z = cwz.min(wz) - margin;
+        let max_z = cwz.max(wz) + margin;
+        let mut ox = (min_x / 32).clamp(0, courtyard::WORLD_CHUNKS.x - span);
+        let mut oz = (min_z / 32).clamp(0, courtyard::WORLD_CHUNKS.z - span);
+        if max_x >= (ox + span) * 32 {
+            ox = (max_x / 32 - span + 1).clamp(0, courtyard::WORLD_CHUNKS.x - span);
+        }
+        if max_z >= (oz + span) * 32 {
+            oz = (max_z / 32 - span + 1).clamp(0, courtyard::WORLD_CHUNKS.z - span);
+        }
+        let pos = Vec3::new(
+            (cwx - ox * 32) as f32,
+            courtyard::terrain_y(cwx, cwz) as f32 + eye,
+            (cwz - oz * 32) as f32,
+        );
+        (voxel_engine::IVec3::new(ox, 0, oz), size, pos)
     }
 
     fn crop_world(

@@ -1,27 +1,34 @@
 //! Builds the Micro Yard countryside.
 //!
 //! The worked farm — road, tractor, wheat, birches, fence, farmhouse, and the
-//! outer fields — is the same 4096-wide yard as before. It sits in from every
-//! edge of a larger map, and the new ground around it is hills and forest.
+//! outer fields — is the same 4096-wide yard as before. Around it, the authored
+//! hills and woods stay as they were. Past that square the same country is
+//! generated: rolling hills, lanes, wheat, birch and pine, and farmhouses.
 //!
-//! Ground is 224 × 16 × 224 chunks = 7168 × 512 × 7168 voxels, a bit over
-//! three times the area of that 4096 yard.
+//! Ground is 256 × 16 × 256 chunks = 8192 × 512 × 8192 voxels.
+
+use std::sync::OnceLock;
 
 use voxel_engine::{IVec3, Vec3, Voxel, World};
 
+use crate::country;
 use crate::palette::*;
 
-/// World size in 32^3 chunks: 7168 x 512 x 7168 voxels.
-pub const WORLD_CHUNKS: IVec3 = IVec3::new(224, 16, 224);
+/// World size in 32^3 chunks: 8192 x 512 x 8192 voxels.
+pub const WORLD_CHUNKS: IVec3 = IVec3::new(256, 16, 256);
 pub const BASE_FLOOR: i32 = 24;
 
 /// Side of the world in voxels.
-pub const WORLD_SIZE: i32 = 224 * 32;
+pub const WORLD_SIZE: i32 = country::AUTHORED + 2 * country::BAND;
 /// The worked yard, kept as it was.
 pub const YARD: i32 = 4096;
 /// New country on each side of the yard. A multiple of the chunk size, so the
 /// farm still starts on a chunk boundary.
 pub const MARGIN: i32 = (WORLD_SIZE - YARD) / 2;
+/// Where the worked yard sits inside the authored countryside. The generated
+/// band is outside that countryside, so this offset does not move the farm
+/// relative to the hills.
+const YARD_IN_COUNTRY: i32 = (country::AUTHORED - YARD) / 2;
 
 /// Opening of the yard, inside yard-local coordinates. Terrain there is unchanged.
 const HERO: i32 = 1280;
@@ -214,6 +221,14 @@ const FENCES_EW: &[(i32, i32, i32)] = &[
 /// eases into the surrounding hills.
 #[inline]
 pub fn terrain_y(x: i32, z: i32) -> i32 {
+    if let Some((ax, az)) = generated_pad(x, z) {
+        return unflattened(ax, az);
+    }
+    unflattened(x, z)
+}
+
+/// Ground height before a generated house pad is levelled.
+fn unflattened(x: i32, z: i32) -> i32 {
     let (lx, lz) = to_yard(x, z);
     // Level the pad under each new farmhouse; the original house keeps the old ground.
     let (sx, sz) = plot_anchor(lx, lz).unwrap_or((lx, lz));
@@ -229,7 +244,24 @@ fn relief(x: i32, z: i32) -> f32 {
         return farm;
     }
     let t = smoothstep(out / 420.0);
-    farm * (1.0 - t) + wild_relief((x + MARGIN) as f32, (z + MARGIN) as f32) * t
+    let cx = x + YARD_IN_COUNTRY;
+    let cz = z + YARD_IN_COUNTRY;
+    farm * (1.0 - t) + blended_country(cx, cz) * t
+}
+
+/// Authored hills inside the old map, then the same rolls continued past it.
+fn blended_country(cx: i32, cz: i32) -> f32 {
+    let out = country::past_authored(cx).max(country::past_authored(cz));
+    if out == 0 {
+        return wild_relief(cx as f32, cz as f32);
+    }
+    let edge = wild_relief(
+        cx.clamp(0, country::AUTHORED - 1) as f32,
+        cz.clamp(0, country::AUTHORED - 1) as f32,
+    );
+    let far = beyond_relief(cx as f32, cz as f32);
+    let t = smoothstep(out as f32 / 520.0);
+    edge * (1.0 - t) + far * t
 }
 
 fn past_yard(v: i32) -> f32 {
@@ -245,7 +277,7 @@ fn past_yard(v: i32) -> f32 {
 /// Hills around the farm: long rolls, a ridge to the north, a rise to the
 /// south-east, and higher ground at the map's rim. `x` and `z` are world voxels.
 fn wild_relief(x: f32, z: f32) -> f32 {
-    let span = WORLD_SIZE as f32;
+    let span = country::AUTHORED as f32;
     let roll = 34.0 * (x * 0.00105).sin() * (z * 0.00097).cos()
         + 24.0 * (x * 0.00215 + 0.6).cos() * (z * 0.0019).sin()
         + 14.0 * (x * 0.0044 + 1.2).sin() * (z * 0.0038).cos();
@@ -263,6 +295,25 @@ fn wild_relief(x: f32, z: f32) -> f32 {
     let dz = (z - 6100.0) / 860.0;
     let southeast = 145.0 * (1.0 - dx * dx - dz * dz).max(0.0);
     (8.0 + roll + rim + north + southeast).max(0.0)
+}
+
+/// Hills past the authored map. The long rolls are the ones under the woods
+/// already there; the domes are the same shape as the south-east hill.
+fn beyond_relief(x: f32, z: f32) -> f32 {
+    let roll = 34.0 * (x * 0.00105).sin() * (z * 0.00097).cos()
+        + 24.0 * (x * 0.00215 + 0.6).cos() * (z * 0.0019).sin()
+        + 14.0 * (x * 0.0044 + 1.2).sin() * (z * 0.0038).cos();
+    let hills = dome(x, z, -250.0, 2400.0, 420.0, 88.0)
+        + dome(x, z, country::AUTHORED as f32 + 250.0, 4600.0, 440.0, 96.0)
+        + dome(x, z, 2800.0, -250.0, 400.0, 80.0)
+        + dome(x, z, 5200.0, country::AUTHORED as f32 + 250.0, 430.0, 92.0);
+    (8.0 + roll + hills).max(0.0)
+}
+
+fn dome(x: f32, z: f32, cx: f32, cz: f32, radius: f32, height: f32) -> f32 {
+    let dx = (x - cx) / radius;
+    let dz = (z - cz) / radius;
+    height * (1.0 - dx * dx - dz * dz).max(0.0)
 }
 
 fn farm_relief(x: i32, z: i32) -> f32 {
@@ -317,6 +368,15 @@ fn smoothstep(t: f32) -> f32 {
 /// Signed distance to the nearest lane, plus whether this cell is a rut or the grassy center strip.
 /// A rut reports the offset of its own lane, so a crossing does not shade it with the other road.
 fn road_at(x: i32, z: i32) -> (f32, bool, bool) {
+    let cx = x - country::BAND;
+    let cz = z - country::BAND;
+    if !country::in_authored(cx, cz) {
+        return country::road(cx, cz);
+    }
+    authored_road(x, z)
+}
+
+fn authored_road(x: i32, z: i32) -> (f32, bool, bool) {
     let (x, z) = to_yard(x, z);
     let wob = (hsh(x / 6, 0, z / 6, 1) - 0.5) * 8.0;
     let mut cross: f32 = 10_000.0;
@@ -358,6 +418,9 @@ fn road_at(x: i32, z: i32) -> (f32, bool, bool) {
 }
 
 fn in_field(x: i32, z: i32) -> bool {
+    if country::is_wheat(x, z) {
+        return true;
+    }
     let (x, z) = to_yard(x, z);
     FIELDS
         .iter()
@@ -372,6 +435,12 @@ fn near_field(x: i32, z: i32, pad: i32) -> bool {
 }
 
 fn near_house(x: i32, z: i32, pad: i32) -> bool {
+    if pads()
+        .iter()
+        .any(|h| x >= h.x - pad && x < h.x + h.w + pad && z >= h.z - pad && z < h.z + h.d + pad)
+    {
+        return true;
+    }
     let (x, z) = to_yard(x, z);
     HOUSES
         .iter()
@@ -857,7 +926,8 @@ fn place_expanded_trees(world: &mut World) {
     }
 }
 
-/// A stand of trees on the new ground. Coordinates are world voxels.
+/// A stand of trees on the authored hills. Coordinates are on that map,
+/// before the generated band shifts it in from the world origin.
 struct Grove {
     x: i32,
     z: i32,
@@ -948,6 +1018,9 @@ fn place_forest_tree(world: &mut World, x: i32, z: i32, pine: bool) {
 }
 
 fn place_forests(world: &mut World) {
+    // The generated band shifts the authored map, and the hills with it.
+    // The jitter stays on the old coordinates, so each stand keeps its shape.
+    let shift = country::BAND;
     for g in GROVES {
         let mut x = g.x - g.radius;
         while x <= g.x + g.radius {
@@ -959,7 +1032,7 @@ fn place_forests(world: &mut World) {
                     let jx = ((hsh(x, 0, z, 401) - 0.5) * 40.0) as i32;
                     let jz = ((hsh(x, 1, z, 402) - 0.5) * 40.0) as i32;
                     let pine = hsh(x, 2, z, 403) < g.pine;
-                    place_forest_tree(world, x + jx, z + jz, pine);
+                    place_forest_tree(world, x + jx + shift, z + jz + shift, pine);
                 }
                 z += g.step;
             }
@@ -1150,6 +1223,97 @@ fn build_farmhouse(world: &mut World, x0: i32, z0: i32) {
     }
 }
 
+struct Pad {
+    x: i32,
+    z: i32,
+    w: i32,
+    d: i32,
+}
+
+fn pads() -> &'static [Pad] {
+    static PADS: OnceLock<Vec<Pad>> = OnceLock::new();
+    PADS.get_or_init(choose_pads)
+}
+
+fn choose_pads() -> Vec<Pad> {
+    let mut out = Vec::new();
+    for choices in country::house_choices() {
+        let mut best: Option<(i32, (i32, i32))> = None;
+        for (x, z) in choices {
+            let gap = pad_gap(x, z);
+            if gap <= 8 && best.as_ref().map_or(true, |(g, _)| gap < *g) {
+                best = Some((gap, (x, z)));
+            }
+        }
+        if let Some((_, (x, z))) = best {
+            out.push(Pad {
+                x,
+                z,
+                w: country::HOUSE_W,
+                d: country::HOUSE_D,
+            });
+        }
+    }
+    out
+}
+
+/// Rise from the level pad to the ground just outside it.
+fn pad_gap(x0: i32, z0: i32) -> i32 {
+    let w = country::HOUSE_W;
+    let d = country::HOUSE_D;
+    let base = unflattened(x0 + w / 2, z0 + d / 2);
+    let mut worst = 0;
+    for x in (x0 - 9)..=(x0 + w + 8) {
+        worst = worst.max((unflattened(x, z0 - 9) - base).abs());
+        worst = worst.max((unflattened(x, z0 + d + 8) - base).abs());
+    }
+    for z in (z0 - 8)..(z0 + d + 8) {
+        worst = worst.max((unflattened(x0 - 9, z) - base).abs());
+        worst = worst.max((unflattened(x0 + w + 8, z) - base).abs());
+    }
+    worst
+}
+
+fn generated_pad(x: i32, z: i32) -> Option<(i32, i32)> {
+    pads()
+        .iter()
+        .find(|h| x >= h.x - 8 && x < h.x + h.w + 8 && z >= h.z - 8 && z < h.z + h.d + 8)
+        .map(|h| (h.x + h.w / 2, h.z + h.d / 2))
+}
+
+fn place_generated(world: &mut World) {
+    for tree in country::trees() {
+        let base = terrain_y(tree.x, tree.z);
+        let room = world.size().y - base - 16;
+        if room < 90 {
+            continue;
+        }
+        let seed = 900 + (hsh(tree.x, 4, tree.z, 419) * 4000.0) as u32;
+        let h = (112 + (hsh(tree.x, 5, tree.z, 420) * 36.0) as i32).min(room);
+        if tree.pine {
+            build_pine_tree(world, tree.x, tree.z, h, seed);
+        } else {
+            build_birch_tree(world, tree.x, tree.z, h + 12, seed);
+        }
+    }
+    for field in country::fields() {
+        build_wheat_field(world, field.x0, field.x1, field.z0, field.z1);
+    }
+    for fence in country::fences() {
+        if fence.to - fence.from < 90 {
+            continue;
+        }
+        if fence.along_z {
+            build_rail_fence(world, fence.fixed, fence.from, fence.to);
+        } else {
+            build_rail_fence_across(world, fence.fixed, fence.from, fence.to);
+        }
+    }
+    for house in pads() {
+        build_farmhouse(world, house.x, house.z);
+    }
+}
+
 pub fn build(world: &mut World) {
     build_terrain(world);
     for f in FIELDS {
@@ -1203,6 +1367,7 @@ pub fn build(world: &mut World) {
 
     place_expanded_trees(world);
     place_forests(world);
+    place_generated(world);
 }
 
 #[cfg(test)]
@@ -1218,6 +1383,7 @@ mod tests {
             chunks >= old * 10,
             "ground chunks {chunks} are under 10x {old}"
         );
+        assert_eq!(WORLD_SIZE, WORLD_CHUNKS.x * 32);
         let side = WORLD_CHUNKS.x * 32;
         assert!(
             side as i64 * side as i64 >= 4096 * 4096 * 2,
@@ -1238,15 +1404,16 @@ mod tests {
             terrain_y(4000 + MARGIN, 4000 + MARGIN) > BASE_FLOOR + 20,
             "far corner of the yard should rise"
         );
+        let ridge = country::BAND;
         assert!(
-            terrain_y(3600, 780) > BASE_FLOOR + 30,
+            terrain_y(3600 + ridge, 780 + ridge) > BASE_FLOOR + 30,
             "the north ridge should stand above the farm"
         );
         assert!(
-            terrain_y(6200, 6100) > BASE_FLOOR + 30,
+            terrain_y(6200 + ridge, 6100 + ridge) > BASE_FLOOR + 30,
             "the south-east hill should stand above the farm"
         );
-        let peak = terrain_y(3600, 780).max(terrain_y(6200, 6100));
+        let peak = terrain_y(3600 + ridge, 780 + ridge).max(terrain_y(6200 + ridge, 6100 + ridge));
         assert!(
             peak + 180 < WORLD_CHUNKS.y * 32,
             "a tree on the highest new hill would leave the world"
@@ -1262,8 +1429,9 @@ mod tests {
         // Old yard stayed under 9_000 chunks. The enlarged map is sparse the same way
         // (thin crust, not a solid cube) and much bigger.
         let chunks = w.allocated_chunks();
-        // Thin crust, same as the 4096 yard, plus the hills and the woods.
-        assert!((80_000..140_000).contains(&chunks), "chunks={chunks}");
+        // Thin crust, same as the 4096 yard, plus the hills, the woods, and the
+        // generated country around them.
+        assert!((80_000..220_000).contains(&chunks), "chunks={chunks}");
         // Empty slices are not stored, so a chunk costs less than a solid 32³ even
         // with its occupancy mask. A dense cube per chunk would not fit under this.
         let dense = chunks.saturating_mul(32 * 32 * 32);
@@ -1287,8 +1455,8 @@ mod tests {
         });
         assert!(wheat, "the hero wheat field is missing");
         let mut woods = 0;
-        for z in (520..1040).step_by(6) {
-            for x in (3200..4000).step_by(6) {
+        for z in (520 + country::BAND..1040 + country::BAND).step_by(6) {
+            for x in (3200 + country::BAND..4000 + country::BAND).step_by(6) {
                 let y = terrain_y(x, z) + 36;
                 let v = w.get(IVec3::new(x, y, z));
                 if matches!(
@@ -1302,6 +1470,23 @@ mod tests {
         assert!(
             woods > 40,
             "north forest is too thin, solid samples={woods}"
+        );
+        assert!(
+            band_contains(&w, |v| {
+                matches!(v, WHEAT_STEM1 | WHEAT_GOLD1 | WHEAT_GOLD2 | WHEAT_GOLD3)
+            }),
+            "the generated wheat is missing"
+        );
+        assert!(
+            band_contains(&w, |v| matches!(
+                v,
+                PINE1 | PINE2 | PINE3 | BIRCH_W1 | BARK1
+            )),
+            "the generated woods are missing"
+        );
+        assert!(
+            !pads().is_empty(),
+            "a generated farmhouse should stand where the slope can hold it"
         );
         let half = Vec3::new(14.0, 52.0, 14.0);
         assert!(!voxel_engine::overlaps_solid(&w, player_start(), half));
@@ -1427,5 +1612,103 @@ mod tests {
             ruts > 100,
             "expected the east crossing to have ruts, found {ruts}"
         );
+    }
+
+    /// The hills and the farm keep the heights they had before the generated band
+    /// was added around them. `legacy_height` is that older field, in the old
+    /// world coordinates.
+    #[test]
+    fn authored_heights_stay_put() {
+        for z in (0..country::AUTHORED).step_by(48) {
+            for x in (0..country::AUTHORED).step_by(48) {
+                let got = terrain_y(x + country::BAND, z + country::BAND);
+                let expect = legacy_height(x, z);
+                assert_eq!(got, expect, "authored height moved at ({x}, {z})");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_ground_eases_off_the_hills() {
+        let edge = country::BAND;
+        for i in (0..country::AUTHORED).step_by(16) {
+            let along = i + country::BAND;
+            for (a, b) in [
+                (edge - 1, edge),
+                (edge + country::AUTHORED - 1, edge + country::AUTHORED),
+            ] {
+                let step_x = (terrain_y(a, along) - terrain_y(b, along)).abs();
+                assert!(
+                    step_x <= 2,
+                    "cliff leaving the hills at x={a}/{b}, z={along}"
+                );
+                let step_z = (terrain_y(along, a) - terrain_y(along, b)).abs();
+                assert!(
+                    step_z <= 2,
+                    "cliff leaving the hills at z={a}/{b}, x={along}"
+                );
+            }
+        }
+        let mut low = i32::MAX;
+        let mut high = 0;
+        for z in (40..WORLD_SIZE - 40).step_by(64) {
+            let h = terrain_y(180, z);
+            low = low.min(h);
+            high = high.max(h);
+        }
+        assert!(
+            high > BASE_FLOOR + 30,
+            "the new west country should rise into hills"
+        );
+        assert!(
+            high - low > 20,
+            "the new country should keep rolling, high {high} low {low}"
+        );
+    }
+
+    fn legacy_height(world_x: i32, world_z: i32) -> i32 {
+        const OLD_MARGIN: i32 = 1536;
+        let lx = world_x - OLD_MARGIN;
+        let lz = world_z - OLD_MARGIN;
+        let (sx, sz) = plot_anchor(lx, lz).unwrap_or((lx, lz));
+        let farm = farm_relief(sx.clamp(0, YARD - 1), sz.clamp(0, YARD - 1));
+        let out = past_yard(sx).max(past_yard(sz));
+        let h = if out <= 0.0 {
+            farm
+        } else {
+            let t = smoothstep(out / 420.0);
+            farm * (1.0 - t) + wild_relief((sx + OLD_MARGIN) as f32, (sz + OLD_MARGIN) as f32) * t
+        };
+        BASE_FLOOR + h.round().max(0.0) as i32
+    }
+
+    fn band_contains(world: &World, pred: impl Fn(Voxel) -> bool) -> bool {
+        let bands = [0..country::BAND, (WORLD_SIZE - country::BAND)..WORLD_SIZE];
+        for x_range in bands.clone() {
+            for x in x_range.step_by(12) {
+                for z in (0..WORLD_SIZE).step_by(12) {
+                    if column_has(world, x, z, &pred) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for z_range in bands {
+            for z in z_range.step_by(12) {
+                for x in (country::BAND..WORLD_SIZE - country::BAND).step_by(12) {
+                    if column_has(world, x, z, &pred) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn column_has(world: &World, x: i32, z: i32, pred: &impl Fn(Voxel) -> bool) -> bool {
+        let y = terrain_y(x, z);
+        (16..140)
+            .step_by(8)
+            .any(|dy| pred(world.get(IVec3::new(x, y + dy, z))))
     }
 }
