@@ -363,7 +363,11 @@ impl MicroYard {
     /// Plants the selected seed on the soil square under the crosshair.
     fn plant_seed(&mut self, engine: &mut Engine) -> bool {
         let cam = engine.camera;
-        let Some(hit) = raycast(&engine.world, cam.pos, cam.forward(), PLANT_REACH) else {
+        // Third person sits behind the head, so a ray measured only from the camera
+        // ends in the air. The extra length is that follow distance. The soil still
+        // has to land within PLANT_REACH of the player.
+        let slack = (cam.pos - self.player.pos).length();
+        let Some(hit) = raycast(&engine.world, cam.pos, cam.forward(), PLANT_REACH + slack) else {
             return false;
         };
         if hit.normal.y <= 0 {
@@ -384,6 +388,8 @@ impl MicroYard {
         let n = removed.len();
         let sample: Vec<_> = removed.iter().step_by((n / 64).max(1)).copied().collect();
         engine.debris.burst(&sample, at, speed, &engine.palette);
+        // A bullet or a blast that erases a plant frees the square. It is not a harvest.
+        self.farm.release(&engine.world, &removed);
         engine.settle(&removed);
         self.wrecked += n;
         n
@@ -807,6 +813,49 @@ mod tests {
         // Not a blank sky: the row has to land some coloured pixels.
         let coloured = img.iter().filter(|p| p[0] > 40 || p[1] > 40).count();
         assert!(coloured > 1000, "the crop row did not show up ({coloured} coloured pixels)");
+    }
+
+    /// Third person stands well behind the head. The planting ray has to cover that
+    /// gap, and a blast that wipes the sprout has to free the square.
+    #[test]
+    fn third_person_plants_the_soil_underfoot_and_a_blast_frees_it() {
+        use voxel_engine::IVec3;
+        let mut engine = Engine::new(&Config {
+            title: "plant".into(),
+            world_chunks: IVec3::new(4, 2, 4),
+            debris_cap: 32,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 0..128 {
+            for x in 0..128 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        let mut game = MicroYard::new();
+        game.player.pos = Vec3::new(64.0, 57.0, 64.0);
+        engine.camera.pitch = -1.55;
+        game.place_camera(&mut engine);
+        assert!(game.plant_seed(&mut engine), "first person should plant the soil underfoot");
+        assert_eq!(game.farm.plot_count(), 1);
+        let seeds = game.farm.seeds[farm::Crop::Wheat as usize];
+
+        let sprout = (0..128)
+            .flat_map(|z| (0..128).map(move |x| IVec3::new(x, 6, z)))
+            .find(|&p| engine.world.get(p) == palette::SPROUT)
+            .expect("the sprout is above the tilled square");
+        game.break_world(&mut engine, sprout.as_vec3(), 8.0, 2, 40.0);
+        assert_eq!(game.farm.plot_count(), 0, "wiping the sprout frees the square");
+        assert_eq!(game.farm.seeds[farm::Crop::Wheat as usize], seeds, "a blast is not a harvest");
+
+        game.first_person = false;
+        game.place_camera(&mut engine);
+        assert!(
+            game.plant_seed(&mut engine),
+            "third person should still reach the soil under the player"
+        );
+        assert_eq!(game.farm.plot_count(), 1);
+        assert_eq!(game.farm.seeds[farm::Crop::Wheat as usize], seeds - 1);
     }
 
     #[test]

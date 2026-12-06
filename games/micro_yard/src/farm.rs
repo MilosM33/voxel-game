@@ -206,6 +206,33 @@ impl Farm {
         }
     }
 
+    /// Drops a square whose plant a bullet or a blast erased. A nick that leaves part
+    /// of the plant standing keeps the plot, so it can still be harvested. Nothing is
+    /// added to the pouch: this is not a harvest.
+    pub fn release(&mut self, world: &World, removed: &[(IVec3, Voxel)]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut hit = HashSet::new();
+        for &(p, v) in removed {
+            if is_crop_voxel(v) {
+                hit.insert(cell_of(p.x, p.z));
+            }
+        }
+        let mut changed = false;
+        for cell in hit {
+            let Some(plot) = self.plots.get(&cell).copied() else { continue };
+            if crop_top(world, plot.x, plot.z, plot.soil_y) > plot.soil_y {
+                continue;
+            }
+            self.plots.remove(&cell);
+            changed = true;
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
     /// Advances every growing plant. At most a few of them change shape this tick.
     pub fn grow(&mut self, world: &mut World, dt: f32) {
         if dt <= 0.0 || self.plots.is_empty() {
@@ -685,6 +712,40 @@ mod tests {
         farm.collect(&mut world, &removed);
         assert!(farm.seeds[Crop::Wheat as usize] > before_seeds);
         assert!(farm.produce[Crop::Wheat as usize] > before_grain);
+    }
+
+    #[test]
+    fn a_blast_frees_an_erased_plant_and_a_nick_does_not() {
+        let (mut world, soil) = bed();
+        let mut farm = Farm::new();
+        farm.select(Crop::Pumpkin);
+        let seeds = farm.seeds[Crop::Pumpkin as usize];
+        assert!(farm.try_plant(&mut world, soil));
+        let (x, z) = plot_at(soil);
+        let tip = IVec3::new(x, soil.y + 2, z);
+        let tip_v = world.get(tip);
+        world.set(tip, EMPTY);
+        farm.release(&world, &[(tip, tip_v)]);
+        assert_eq!(farm.plot_count(), 1, "a nicked plant still occupies its square");
+
+        let mut gone = Vec::new();
+        for y in (soil.y + 1)..(soil.y + 20) {
+            for dz in -ERASE_R..=ERASE_R {
+                for dx in -ERASE_R..=ERASE_R {
+                    let p = IVec3::new(x + dx, y, z + dz);
+                    let v = world.get(p);
+                    if is_crop_voxel(v) {
+                        gone.push((p, v));
+                        world.set(p, EMPTY);
+                    }
+                }
+            }
+        }
+        farm.release(&world, &gone);
+        assert_eq!(farm.plot_count(), 0);
+        assert_eq!(farm.seeds[Crop::Pumpkin as usize], seeds - 1, "a blast does not refund the seed");
+        assert_eq!(farm.produce[Crop::Pumpkin as usize], 0);
+        assert!(farm.try_plant(&mut world, soil), "the square can be planted again");
     }
 
     #[test]
