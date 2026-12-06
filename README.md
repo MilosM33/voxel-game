@@ -62,8 +62,9 @@ whether the animals are hungry. Wheat in the barn is not money.
 | `[` / `]`, T | Rewind / fast-forward time of day, stop the clock |
 | R | Start a new farm |
 
-The yard is 4096 cubes on a side and all of it is on screen: full detail around the
-camera, low-detail terrain from there to the far fence.
+The countryside is 7168 cubes on a side. The worked farm sits in the middle, and
+hills and forest run out to the fence on every side. Full detail is drawn around
+the camera, and low-detail terrain from there to the far hills.
 
 Press `J` to see the achievements: quick ones such as cutting your first wheat, selling
 it, or feeding an animal, and longer ones such as selling 100 wheat, collecting 20 eggs
