@@ -940,7 +940,10 @@ impl Game for WreckYard {
         engine.haze = 0.0022;
         engine.haze_range = 35.0;
         engine.debris.size = 0.8;
-        engine.camera.far = 1100.0;
+        // The farm is about 750 voxels corner to corner. Fog used to start at 660,
+        // so the far fence faded out. Keep the whole yard sharp and clip well past it.
+        engine.fog_start = 1400.0;
+        engine.camera.far = 2000.0;
         engine.camera.yaw = -1.2; // look east-northeast toward the field & tractor
         engine.camera.pitch = -0.10;
 

@@ -205,6 +205,10 @@ pub struct Engine {
     /// but gone at four times this. A short range with thick haze gives strong beams
     /// nearby without fogging out the distance.
     pub haze_range: f32,
+    /// Distance at which the horizon fog starts to fade the world into the sky.
+    /// `0` starts it at 60% of the camera's far plane. Set it near `camera.far` to
+    /// keep a large farm sharp all the way to the treeline.
+    pub fog_start: f32,
     /// Whether to draw a small cross at the centre of the screen.
     pub crosshair: bool,
     /// Whether to draw the frames-per-second number in the top-left corner of the screen.
@@ -243,6 +247,7 @@ impl Engine {
             ambient: 0.4,
             haze: 0.0,
             haze_range: 200.0,
+            fog_start: 0.0,
             crosshair: true,
             show_fps: true,
             fps: 0.0,

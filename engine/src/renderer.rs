@@ -29,6 +29,9 @@ const SHADOW_BIAS: f32 = 0.6;
 /// Chunks per cluster edge: 4x4x4 chunks (128x128x128 voxels) merged into one GPU buffer.
 const CLUSTER_SHIFT: i32 = 2;
 const CLUSTER: i32 = 1 << CLUSTER_SHIFT;
+/// Chunks per octant edge. A cluster is eight of these, so a cluster that only
+/// partly faces the camera can skip the octants that sit off screen.
+const OCT: i32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -447,6 +450,8 @@ const FACE_NORMALS: [Vec3; 6] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec
 const CHUNK_PLANES: usize = CHUNK as usize + 1;
 /// The same for a cluster: 0..=CHUNK * CLUSTER.
 const CLUSTER_PLANES: usize = (CHUNK * CLUSTER) as usize + 1;
+/// The same for one octant of a cluster: 0..=CHUNK * OCT.
+const OCT_PLANES: usize = (CHUNK * OCT) as usize + 1;
 
 /// One chunk's surface as the GPU draws it, kept so its cluster can be re-merged.
 #[derive(PartialEq)]
@@ -577,6 +582,24 @@ struct Member {
     slot: IVec3,
 }
 
+/// One 2x2x2-chunk corner of a cluster. Its indices sit after the cluster-wide
+/// plane runs and are only drawn when this corner is inside the view.
+struct Octant {
+    planes: Box<[[u32; OCT_PLANES + 1]; 6]>,
+    /// Corner of this octant in voxels. Facing tests are relative to it.
+    origin: Vec3,
+    min: Vec3,
+    max: Vec3,
+}
+
+fn octant_index(slot: IVec3) -> usize {
+    (slot.x >> 1) as usize | (((slot.y >> 1) as usize) << 1) | (((slot.z >> 1) as usize) << 2)
+}
+
+fn octant_origin_slot(index: usize) -> IVec3 {
+    IVec3::new((index as i32 & 1) * OCT, ((index as i32 >> 1) & 1) * OCT, ((index as i32 >> 2) & 1) * OCT)
+}
+
 /// Up to 4x4x4 chunks merged into one vertex and one index buffer. The indices are
 /// grouped by face direction and, within a direction, sorted by the plane each face
 /// lies on, so the faces that can face a point are one contiguous run per direction.
@@ -591,6 +614,9 @@ struct Cluster {
     min: Vec3,
     max: Vec3,
     members: Vec<Member>,
+    /// Off-screen corners of a cluster that still overlaps the view. Empty when the
+    /// cluster was merged with no chunks, which does not happen.
+    octants: Vec<Octant>,
 }
 
 /// Appends `r` to `ranges`, joining it onto the last one when they touch.
@@ -618,20 +644,97 @@ impl Cluster {
     /// are back faces (or edge-on) that culling would drop anyway. At most four runs:
     /// a -X suffix joins the +Y prefix after it, and -Y the +Z prefix.
     fn camera_ranges(&self, eye: Vec3, ranges: &mut Vec<std::ops::Range<u32>>) {
-        const EPS: f32 = 1e-3;
-        let last = CLUSTER_PLANES as f32;
-        for axis in 0..3 {
-            let local = eye[axis] - self.origin[axis];
-            // +: planes p < local (integers p <= ceil(local) - 1).
-            let below = (local + EPS).ceil().clamp(0.0, last) as usize;
-            let f = axis * 2;
-            push_range(ranges, self.planes[f][0]..self.planes[f][below]);
-            // -: planes p > local.
-            let above = ((local - EPS).floor() + 1.0).clamp(0.0, last) as usize;
-            let f = axis * 2 + 1;
-            push_range(ranges, self.planes[f][above]..self.planes[f][CLUSTER_PLANES]);
+        append_facing_ranges(&self.planes, self.origin, eye, ranges);
+    }
+}
+
+/// The six inward-facing clip planes of a DirectX/wgpu view-projection (z in 0..1).
+fn frustum_planes(view_proj: Mat4) -> [glam::Vec4; 6] {
+    let r0 = glam::Vec4::new(view_proj.x_axis.x, view_proj.y_axis.x, view_proj.z_axis.x, view_proj.w_axis.x);
+    let r1 = glam::Vec4::new(view_proj.x_axis.y, view_proj.y_axis.y, view_proj.z_axis.y, view_proj.w_axis.y);
+    let r2 = glam::Vec4::new(view_proj.x_axis.z, view_proj.y_axis.z, view_proj.z_axis.z, view_proj.w_axis.z);
+    let r3 = glam::Vec4::new(view_proj.x_axis.w, view_proj.y_axis.w, view_proj.z_axis.w, view_proj.w_axis.w);
+    [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2]
+}
+
+/// World-space bounds of a model mesh after `matrix` (rotation and scale included).
+fn transformed_aabb(min: Vec3, max: Vec3, matrix: &Mat4) -> (Vec3, Vec3) {
+    let mut lo = Vec3::MAX;
+    let mut hi = Vec3::MIN;
+    for i in 0..8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        );
+        let p = matrix.transform_point3(corner);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    (lo, hi)
+}
+
+/// True when the box may meet the view. A box that only touches a plane still counts,
+/// so a chunk sitting on the edge of the screen is not dropped.
+fn aabb_in_frustum(planes: &[glam::Vec4; 6], min: Vec3, max: Vec3) -> bool {
+    for p in planes {
+        let px = if p.x >= 0.0 { max.x } else { min.x };
+        let py = if p.y >= 0.0 { max.y } else { min.y };
+        let pz = if p.z >= 0.0 { max.z } else { min.z };
+        if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+            return false;
         }
     }
+    true
+}
+
+/// Faces of `planes` (cumulative index starts, one past the last plane at the end)
+/// that look toward `eye`. `origin` is the local zero of those plane indices.
+fn append_facing_ranges<const N: usize>(
+    planes: &[[u32; N]; 6],
+    origin: Vec3,
+    eye: Vec3,
+    ranges: &mut Vec<std::ops::Range<u32>>,
+) {
+    const EPS: f32 = 1e-3;
+    let slots = N - 1;
+    let last = slots as f32;
+    for axis in 0..3 {
+        let local = eye[axis] - origin[axis];
+        // +: planes p < local (integers p <= ceil(local) - 1).
+        let below = (local + EPS).ceil().clamp(0.0, last) as usize;
+        let f = axis * 2;
+        push_range(ranges, planes[f][0]..planes[f][below]);
+        // -: planes p > local.
+        let above = ((local - EPS).floor() + 1.0).clamp(0.0, last) as usize;
+        let f = axis * 2 + 1;
+        push_range(ranges, planes[f][above]..planes[f][slots]);
+    }
+}
+
+/// Appends `parts` grouped by face direction and plane. `slot` is in chunks relative
+/// to the group's own corner. Returns the cumulative index starts.
+fn append_grouped<const N: usize>(
+    indices: &mut Vec<u32>,
+    parts: &[(IVec3, &ChunkMesh, u32)],
+) -> Box<[[u32; N]; 6]> {
+    let plane_count = N - 1;
+    let mut planes = Box::new([[0u32; N]; 6]);
+    for (f, starts) in planes.iter_mut().enumerate() {
+        let axis = f / 2;
+        for p in 0..plane_count {
+            starts[p] = indices.len() as u32;
+            for (slot, mesh, first) in parts {
+                let local = p as i32 - slot[axis] * CHUNK;
+                if (0..CHUNK_PLANES as i32).contains(&local) {
+                    let (s, e) = (mesh.planes[f][local as usize], mesh.planes[f][local as usize + 1]);
+                    indices.extend(mesh.indices[s as usize..e as usize].iter().map(|&v| v + first));
+                }
+            }
+        }
+        starts[plane_count] = indices.len() as u32;
+    }
+    planes
 }
 
 /// Face directions lit by a light shining along `-toward`; the others are back faces
@@ -1838,21 +1941,37 @@ impl Renderer {
                 vertices.extend_from_slice(&m.vertices);
             }
             // Direction by direction, plane by plane, the chunks' runs on that plane.
-            let mut planes = Box::new([[0u32; CLUSTER_PLANES + 1]; 6]);
-            for (f, starts) in planes.iter_mut().enumerate() {
-                let axis = f / 2;
-                for (p, start) in starts.iter_mut().take(CLUSTER_PLANES).enumerate() {
-                    *start = indices.len() as u32;
-                    for (i, (slot, m)) in parts.iter().enumerate() {
-                        let local = p as i32 - slot[axis] * CHUNK;
-                        if (0..CHUNK_PLANES as i32).contains(&local) {
-                            let (s, e) = (m.planes[f][local as usize], m.planes[f][local as usize + 1]);
-                            let first = first_vertex[i];
-                            indices.extend(m.indices[s as usize..e as usize].iter().map(|&v| v + first));
-                        }
+            // This is what a fully on-screen cluster draws, and what the shadow map uses.
+            let grouped: Vec<(IVec3, &ChunkMesh, u32)> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, (slot, mesh))| (*slot, *mesh, first_vertex[i]))
+                .collect();
+            let planes = append_grouped::<{ CLUSTER_PLANES + 1 }>(&mut indices, &grouped);
+            // The same triangles again, one 2x2x2 corner at a time, so a cluster that
+            // only straddles the view can skip the corners that are off screen.
+            let mut octants = Vec::with_capacity(8);
+            for oct_i in 0..8 {
+                let origin_slot = octant_origin_slot(oct_i);
+                let mut oct_parts = Vec::new();
+                let mut min = Vec3::MAX;
+                let mut max = Vec3::MIN;
+                for (slot, mesh, first) in &grouped {
+                    if octant_index(*slot) != oct_i {
+                        continue;
                     }
+                    oct_parts.push((*slot - origin_slot, *mesh, *first));
+                    let lo = Vec3::new(mesh.min[0] as f32, mesh.min[1] as f32, mesh.min[2] as f32);
+                    let hi = Vec3::new(mesh.max[0] as f32, mesh.max[1] as f32, mesh.max[2] as f32);
+                    min = min.min(lo);
+                    max = max.max(hi);
                 }
-                starts[CLUSTER_PLANES] = indices.len() as u32;
+                if oct_parts.is_empty() {
+                    continue;
+                }
+                let oct_planes = append_grouped::<{ OCT_PLANES + 1 }>(&mut indices, &oct_parts);
+                let origin = (base * CHUNK + origin_slot * CHUNK).as_vec3();
+                octants.push(Octant { planes: oct_planes, origin, min, max });
             }
             let members: Vec<Member> = parts
                 .iter()
@@ -1874,7 +1993,7 @@ impl Renderer {
             let origin = (base * CHUNK).as_vec3();
             self.clusters.insert(
                 cc,
-                Cluster { vertices: vertices_buf, indices: indices_buf, planes, origin, min, max, members },
+                Cluster { vertices: vertices_buf, indices: indices_buf, planes, origin, min, max, members, octants },
             );
         }
         self.merge_vertices = vertices;
@@ -2005,7 +2124,7 @@ impl Renderer {
             ambient_ground: lighting.ambient_ground.extend(engine.haze.max(0.0)).to_array(),
             sun_transmittance: lighting.sun_transmittance.extend(engine.haze_range.max(1.0)).to_array(),
             fog: [
-                cam.far * 0.6,
+                if engine.fog_start > 1.0 { engine.fog_start.min(cam.far) } else { cam.far * 0.6 },
                 cam.far,
                 SHADOW_BIAS / light_depth,
                 1.0 / SHADOW_SIZE as f32,
@@ -2061,22 +2180,11 @@ impl Renderer {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
             })
         };
-        // Extract 6 inward-facing frustum planes from DirectX/wgpu clip-space view_proj (z in 0..1).
-        let r0 = glam::Vec4::new(view_proj.x_axis.x, view_proj.y_axis.x, view_proj.z_axis.x, view_proj.w_axis.x);
-        let r1 = glam::Vec4::new(view_proj.x_axis.y, view_proj.y_axis.y, view_proj.z_axis.y, view_proj.w_axis.y);
-        let r2 = glam::Vec4::new(view_proj.x_axis.z, view_proj.y_axis.z, view_proj.z_axis.z, view_proj.w_axis.z);
-        let r3 = glam::Vec4::new(view_proj.x_axis.w, view_proj.y_axis.w, view_proj.z_axis.w, view_proj.w_axis.w);
-        let frustum = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2];
+        // One voxel of slack so a chunk that sits exactly on the clip plane is kept.
+        let frustum = frustum_planes(view_proj);
         let box_visible = |min: Vec3, max: Vec3| -> bool {
-            for p in &frustum {
-                let px = if p.x >= 0.0 { max.x } else { min.x };
-                let py = if p.y >= 0.0 { max.y } else { min.y };
-                let pz = if p.z >= 0.0 { max.z } else { min.z };
-                if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
-                    return false;
-                }
-            }
-            true
+            let pad = Vec3::splat(1.0);
+            aabb_in_frustum(&frustum, min - pad, max + pad)
         };
 
         // Visible clusters sorted front-to-back for hardware early-z.
@@ -2099,13 +2207,21 @@ impl Renderer {
             .collect();
         let models_moved = shadow_models != self.last_shadow_models;
 
-        let draw_models = |pass: &mut wgpu::RenderPass| {
+        let mut model_draws = 0u32;
+        let draw_models = |pass: &mut wgpu::RenderPass, drawn: &mut u32| {
             for (slot, id) in drawn_models.iter().enumerate() {
                 let (_, mesh) = &self.models[id];
+                let matrix = Mat4::from_cols_array(&matrices[slot + 1]);
+                let (lo, hi) = transformed_aabb(mesh.min, mesh.max, &matrix);
+                // Models outside the view still cast shadows; they are not drawn into the scene.
+                if !box_visible(lo, hi) {
+                    continue;
+                }
                 let instance = slot as u32 + 1;
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, instance..instance + 1);
+                *drawn += 1;
             }
         };
 
@@ -2118,7 +2234,7 @@ impl Renderer {
             })
         };
         let mut stats = DrawStats::default();
-        stats.draw_calls = drawn_models.len() as u32;
+        stats.draw_calls = 0;
         let mut encoder = self.device.create_command_encoder(&Default::default());
 
         // The world shadow: all of it when the world is new or the light jumped, otherwise
@@ -2324,7 +2440,18 @@ impl Renderer {
                 pass.set_bind_group(2, &self.voxels.group, &[]);
                 for &(_, c) in &visible_clusters {
                     ranges.clear();
-                    c.camera_ranges(eye, &mut ranges);
+                    // A cluster that is entirely in frame keeps one batched draw. One that
+                    // only overlaps the frame skips the octants that sit off screen.
+                    let all_inside = c.members.iter().all(|m| box_visible(m.min, m.max));
+                    if all_inside || c.octants.is_empty() {
+                        c.camera_ranges(eye, &mut ranges);
+                    } else {
+                        for oct in &c.octants {
+                            if box_visible(oct.min, oct.max) {
+                                append_facing_ranges(&oct.planes, oct.origin, eye, &mut ranges);
+                            }
+                        }
+                    }
                     if ranges.is_empty() {
                         continue;
                     }
@@ -2341,7 +2468,8 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_bind_group(1, &self.scene_group, &[]);
             pass.set_vertex_buffer(1, self.instances.buffer.slice(..));
-            draw_models(&mut pass);
+            draw_models(&mut pass, &mut model_draws);
+            stats.draw_calls += model_draws;
             if !debris.indices.is_empty() {
                 pass.set_vertex_buffer(0, self.dynamic_vertices.buffer.slice(..));
                 pass.set_index_buffer(self.dynamic_indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -2713,6 +2841,44 @@ mod tests {
     fn save(name: &str, pixels: &[[u8; 4]]) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
         save_bmp(&dir.join(name), W, H, pixels).unwrap();
+    }
+
+    #[test]
+    fn frustum_keeps_what_is_in_front_and_drops_what_is_off_screen() {
+        use glam::camera::rh::{proj, view};
+        let vp = proj::directx::perspective(60f32.to_radians(), 16.0 / 9.0, 0.1, 200.0)
+            * view::look_to_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let planes = frustum_planes(vp);
+        assert!(aabb_in_frustum(&planes, Vec3::new(-2.0, -2.0, -30.0), Vec3::new(2.0, 2.0, -8.0)));
+        // Behind the camera.
+        assert!(!aabb_in_frustum(&planes, Vec3::new(-2.0, -2.0, 4.0), Vec3::new(2.0, 2.0, 20.0)));
+        // Beside the view, far off to the right.
+        assert!(!aabb_in_frustum(&planes, Vec3::new(80.0, -2.0, -30.0), Vec3::new(100.0, 2.0, -10.0)));
+        // Past the far plane.
+        assert!(!aabb_in_frustum(&planes, Vec3::new(-2.0, -2.0, -400.0), Vec3::new(2.0, 2.0, -250.0)));
+    }
+
+    #[test]
+    fn facing_ranges_drop_planes_the_camera_is_behind() {
+        // Two planes of +X faces (0 and 1) and one -X face on plane 1.
+        // Index layout: +X plane0 [0,3), +X plane1 [3,6), end 6; -X empty then plane1 [6,9), end 9.
+        let mut px = [0u32; 4];
+        px[0] = 0;
+        px[1] = 3;
+        px[2] = 6;
+        px[3] = 6;
+        let mut nx = [0u32; 4];
+        nx[0] = 6;
+        nx[1] = 6;
+        nx[2] = 9;
+        nx[3] = 9;
+        let empty = [0u32; 4];
+        let planes = [px, nx, empty, empty, empty, empty];
+        let mut ranges = Vec::new();
+        // Eye at x = 0.5 sees +X plane 0 only (p < 0.5) and no -X (those need p > 0.5, plane 1 is).
+        append_facing_ranges(&planes, Vec3::ZERO, Vec3::new(0.5, 0.0, 0.0), &mut ranges);
+        assert!(ranges.contains(&(0..3)), "the near +X plane should be drawn: {ranges:?}");
+        assert!(!ranges.iter().any(|r| r.start >= 3 && r.end <= 6), "the far +X plane faces away: {ranges:?}");
     }
 
     fn scene() -> Engine {

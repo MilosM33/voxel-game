@@ -108,6 +108,28 @@ pub const WHITE: Voxel = 97;
 pub const GRENADE_BODY: Voxel = 98;
 pub const GRENADE_BAND: Voxel = 99;
 
+// Planted crops (100..=116). Tilled earth stays put under a scythe; the plants do not.
+pub const TILLED: Voxel = 100;
+pub const SEED_BROWN: Voxel = 101;
+pub const SPROUT: Voxel = 102;
+pub const CROP_LEAF: Voxel = 103;
+pub const CROP_LEAF_DARK: Voxel = 104;
+pub const CROP_STEM: Voxel = 105;
+pub const WHEAT_EAR_A: Voxel = 106;
+pub const WHEAT_EAR_B: Voxel = 107;
+pub const PUMPKIN_A: Voxel = 108;
+pub const PUMPKIN_B: Voxel = 109;
+pub const PUMPKIN_STEM: Voxel = 110;
+pub const TOMATO_RED: Voxel = 111;
+pub const TOMATO_GREEN: Voxel = 112;
+pub const POTATO: Voxel = 113;
+pub const POTATO_FLOWER: Voxel = 114;
+pub const CABBAGE_IN: Voxel = 115;
+pub const CABBAGE_OUT: Voxel = 116;
+/// First and last voxel that belongs to a planted crop (not the tilled soil under it).
+pub const CROP_VOXEL_FIRST: Voxel = SEED_BROWN;
+pub const CROP_VOXEL_LAST: Voxel = CABBAGE_OUT;
+
 pub fn setup_palette(p: &mut Palette) {
     let anchors: &[(Voxel, [u8; 3])] = &[
         (BEDROCK, [78, 80, 86]),
@@ -212,8 +234,28 @@ pub fn setup_palette(p: &mut Palette) {
         (WHITE, [242, 240, 234], SOFT),
         (GRENADE_BODY, [62, 86, 60], HARD),
         (GRENADE_BAND, [234, 192, 62], HARD),
+        // Planted crops
+        (SEED_BROWN, [124, 82, 42], SOFT),
+        (SPROUT, [150, 196, 64], SOFT),
+        (CROP_LEAF, [72, 154, 46], SOFT),
+        (CROP_LEAF_DARK, [44, 108, 34], SOFT),
+        (CROP_STEM, [96, 142, 48], SOFT),
+        (WHEAT_EAR_A, [236, 198, 72], SOFT),
+        (WHEAT_EAR_B, [208, 164, 48], SOFT),
+        (PUMPKIN_A, [232, 118, 28], SOFT),
+        (PUMPKIN_B, [190, 82, 18], SOFT),
+        (PUMPKIN_STEM, [68, 118, 38], SOFT),
+        (TOMATO_RED, [214, 42, 32], SOFT),
+        (TOMATO_GREEN, [154, 174, 52], SOFT),
+        (POTATO, [176, 138, 84], SOFT),
+        (POTATO_FLOWER, [232, 214, 236], SOFT),
+        (CABBAGE_IN, [190, 214, 112], SOFT),
+        (CABBAGE_OUT, [62, 128, 46], SOFT),
     ];
     for &(v, rgb, h) in mats {
         p.set(v, rgb, h);
     }
+    // Tilled soil is ground: a scythe cuts the plant and leaves the bed.
+    p.set(TILLED, [98, 68, 40], GROUND);
+    p.set_anchor(TILLED, true);
 }
