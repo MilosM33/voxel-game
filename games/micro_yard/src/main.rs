@@ -347,9 +347,9 @@ impl MicroYard {
         engine.camera.yaw = -0.22;
         engine.camera.pitch = -0.02;
         engine.camera.near = 2.0;
-        // The yard is 4096 on a side. The far plane keeps a corner inside the clip,
-        // and off-screen land is frustum-culled so the extra range is not drawn.
-        engine.camera.far = 9000.0;
+        // The countryside is 7168 on a side. The far plane keeps a corner inside
+        // the clip, and off-screen land is frustum-culled so the extra range is not drawn.
+        engine.camera.far = 16000.0;
         self.place_models(engine);
         self.place_camera(engine);
         engine.set_title("Micro Yard");
@@ -1170,9 +1170,9 @@ impl Game for MicroYard {
         engine.ambient = 0.44;
         engine.haze = 0.00022;
         engine.haze_range = 600.0;
-        // Past the far corner of the 4096 yard, so the treeline stays sharp
+        // Past the far corner of the 7168 countryside, so the hills stay sharp
         // and only the last stretch before the clip plane fades.
-        engine.fog_start = 7500.0;
+        engine.fog_start = 12500.0;
         engine.clouds = 0.55;
         engine.debris.size = 2.0;
         for achievement in achievements() {
@@ -1342,7 +1342,8 @@ mod tests {
         let mut game = MicroYard::new();
         let mut engine = Engine::new(&config());
         game.init(&mut engine);
-        game.player.pos = Vec3::new(624.0, courtyard::terrain_y(624, 760) as f32 + 52.01, 760.0);
+        let (wx, wz) = (624 + courtyard::MARGIN, 760 + courtyard::MARGIN);
+        game.player.pos = Vec3::new(wx as f32, courtyard::terrain_y(wx, wz) as f32 + 52.01, wz as f32);
         engine.camera.pos = game.head();
         engine.camera.yaw = -PI * 0.5;
         engine.camera.pitch = -0.2;
@@ -1381,7 +1382,8 @@ mod tests {
         assert_eq!(engine.achievements.get("cubes_wrecked"), wrecked);
         assert!(engine.achievements.is_unlocked("first_cut"));
         // And counting carries on from there after the rebuild.
-        game.player.pos = Vec3::new(624.0, courtyard::terrain_y(624, 760) as f32 + 52.01, 760.0);
+        let (wx, wz) = (624 + courtyard::MARGIN, 760 + courtyard::MARGIN);
+        game.player.pos = Vec3::new(wx as f32, courtyard::terrain_y(wx, wz) as f32 + 52.01, wz as f32);
         engine.camera.pos = game.head();
         engine.camera.yaw = -PI * 0.5;
         engine.camera.pitch = -0.2;
@@ -1981,7 +1983,8 @@ mod tests {
 
         // Slash wheat strands with the scythe and verify wheat is cut + scatter particles spawn
         game.tool = Tool::Scythe;
-        game.player.pos = Vec3::new(624.0, courtyard::terrain_y(624, 760) as f32 + 52.01, 760.0);
+        let (wx, wz) = (624 + courtyard::MARGIN, 760 + courtyard::MARGIN);
+        game.player.pos = Vec3::new(wx as f32, courtyard::terrain_y(wx, wz) as f32 + 52.01, wz as f32);
         engine.camera.pos = game.head();
         engine.camera.yaw = -PI * 0.5; // look +X into tall wheat field
         engine.camera.pitch = -0.2;
@@ -2039,9 +2042,8 @@ mod tests {
         assert!(!game.driving);
     }
 
-    /// Pictures of the enlarged yard. Each shot is a crop wide enough to show
-    /// several fields, so the test does not build the whole yard three times;
-    /// `snapshot`, like the window, meshes the chunks near the camera.
+    /// Pictures of the yard and the hills and woods around it. Each shot is a
+    /// crop, and `snapshot` meshes the chunks near the camera the way the window does.
     #[test]
     fn enlarged_yard_snapshots() {
         use voxel_engine::IVec3;
@@ -2059,11 +2061,13 @@ mod tests {
             far: f32,
             haze: f32,
         }
+        // The worked yard moved out by MARGIN, which is 48 chunks.
+        let shift = IVec3::new(courtyard::MARGIN / 32, 0, courtyard::MARGIN / 32);
         let shots = [
             // Opening farm: road, wheat edge, birches, the west house.
             Shot {
                 name: "micro-yard-hero",
-                origin: IVec3::new(4, 0, 8),
+                origin: IVec3::new(4, 0, 8) + shift,
                 size: IVec3::new(40, 11, 40),
                 pos: Vec3::new(400.0, 150.0, 620.0),
                 yaw: -0.35,
@@ -2075,7 +2079,7 @@ mod tests {
             // so the frame is countryside, not the edge of the copied region.
             Shot {
                 name: "micro-yard-overview",
-                origin: IVec3::new(18, 0, 6),
+                origin: IVec3::new(18, 0, 6) + shift,
                 size: IVec3::new(64, 11, 64),
                 pos: Vec3::new(874.0, 320.0, 958.0),
                 yaw: -2.15,
@@ -2086,7 +2090,7 @@ mod tests {
             // Standing in the new wheat, same stalks and verge flowers.
             Shot {
                 name: "micro-yard-wheat",
-                origin: IVec3::new(40, 0, 8),
+                origin: IVec3::new(40, 0, 8) + shift,
                 size: IVec3::new(40, 11, 40),
                 pos: Vec3::new(220.0, 130.0, 480.0),
                 yaw: -1.35,
@@ -2094,17 +2098,45 @@ mod tests {
                 far: 2500.0,
                 haze: 0.00022,
             },
+            // Looking up the north ridge from the saddle, pines on the crest.
+            Shot {
+                name: "micro-yard-hills",
+                origin: IVec3::new(90, 0, 6),
+                size: IVec3::new(52, 16, 52),
+                pos: Vec3::new(320.0, 130.0, 1048.0),
+                yaw: -0.69,
+                pitch: -0.02,
+                far: 1200.0,
+                haze: 0.0001,
+            },
+            // The edge of the north wood, looking in at the trunks.
+            Shot {
+                name: "micro-yard-forest",
+                origin: IVec3::new(90, 0, 6),
+                size: IVec3::new(52, 16, 52),
+                pos: Vec3::new(1220.0, 162.0, 1008.0),
+                yaw: 0.87,
+                pitch: -0.12,
+                far: 1100.0,
+                haze: 0.00012,
+            },
+            // The south-east hill and the wood on it.
+            Shot {
+                name: "micro-yard-southeast",
+                origin: IVec3::new(169, 0, 166),
+                size: IVec3::new(48, 16, 48),
+                pos: Vec3::new(180.0, 250.0, 180.0),
+                yaw: -std::f32::consts::PI * 0.75,
+                pitch: -0.32,
+                far: 1500.0,
+                haze: 0.00008,
+            },
         ];
-
-        let crops: Vec<World> = shots
-            .iter()
-            .map(|s| crop_world(&src, s.origin, s.size))
-            .collect();
-        drop(src);
 
         let dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
-        for (shot, crop) in shots.into_iter().zip(crops) {
+        for shot in shots {
+            let crop = crop_world(&src, shot.origin, shot.size);
             let mut engine = Engine::new(&Config {
                 title: "Micro Yard".into(),
                 world_chunks: shot.size,
@@ -2138,7 +2170,7 @@ mod tests {
         }
     }
 
-    /// The whole 4096-wide yard from the spawn, drawn the way the window draws it:
+    /// The whole countryside from the spawn, drawn the way the window draws it:
     /// only the terrain within the load radius is meshed and given voxel bricks.
     #[test]
     fn spawn_view_of_the_whole_yard() {
@@ -2164,8 +2196,11 @@ mod tests {
         game.init(&mut engine);
         game.driving = true;
         // Inside the hero field, heading +X across it.
-        let ground = courtyard::terrain_y(720, 700) as f32;
-        game.tractor.place(Vec3::new(720.0, ground + BODY_ORIGIN_Y, 700.0), -PI * 0.5);
+        let ground = courtyard::terrain_y(720 + courtyard::MARGIN, 700 + courtyard::MARGIN) as f32;
+        game.tractor.place(
+            Vec3::new(720.0 + courtyard::MARGIN as f32, ground + BODY_ORIGIN_Y, 700.0 + courtyard::MARGIN as f32),
+            -PI * 0.5,
+        );
         let mut highest = f32::MIN;
         for _ in 0..200 {
             game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: 0.0, brake: false }, dt);
@@ -2174,7 +2209,11 @@ mod tests {
             let lift = p.y - BODY_ORIGIN_Y - courtyard::terrain_y(p.x as i32, p.z as i32) as f32;
             highest = highest.max(lift);
         }
-        assert!(game.tractor.pos.x > 1100.0, "only got to x {}", game.tractor.pos.x);
+        assert!(
+            game.tractor.pos.x > 1100.0 + courtyard::MARGIN as f32,
+            "only got to x {}",
+            game.tractor.pos.x
+        );
         assert!(highest < 3.0, "rode up {highest} cubes on the wheat");
         assert!(game.farm.produce[farm::Crop::Wheat as usize] > 20, "mowing is still a harvest");
     }
@@ -2189,12 +2228,13 @@ mod tests {
         let mut engine = Engine::new(&config());
         game.init(&mut engine);
         game.driving = true;
-        // The birch at (475, 485), straight ahead.
+        // The birch at yard (475, 485), straight ahead.
         let floating = |engine: &Engine| -> std::collections::HashSet<IVec3> {
             let mut seeds = Vec::new();
+            let m = courtyard::MARGIN;
             for y in 0..420 {
-                for z in (400..570).step_by(2) {
-                    for x in (400..550).step_by(2) {
+                for z in ((400 + m)..(570 + m)).step_by(2) {
+                    for x in ((400 + m)..(550 + m)).step_by(2) {
                         let p = IVec3::new(x, y, z);
                         if engine.world.is_solid(p) {
                             seeds.push(p);
@@ -2206,9 +2246,16 @@ mod tests {
         };
         // Leaves the world builder leaves loose are not the tractor's doing.
         let before = floating(&engine);
-        let ground = courtyard::terrain_y(560, 725) as f32;
-        game.tractor.place(Vec3::new(560.0, ground + BODY_ORIGIN_Y, 725.0), 85f32.atan2(240.0));
-        let trunk = IVec3::new(475, courtyard::terrain_y(475, 485) + 40, 485);
+        let ground = courtyard::terrain_y(560 + courtyard::MARGIN, 725 + courtyard::MARGIN) as f32;
+        game.tractor.place(
+            Vec3::new(560.0 + courtyard::MARGIN as f32, ground + BODY_ORIGIN_Y, 725.0 + courtyard::MARGIN as f32),
+            85f32.atan2(240.0),
+        );
+        let trunk = IVec3::new(
+            475 + courtyard::MARGIN,
+            courtyard::terrain_y(475 + courtyard::MARGIN, 485 + courtyard::MARGIN) + 40,
+            485 + courtyard::MARGIN,
+        );
         assert!(engine.world.is_solid(trunk));
         for _ in 0..200 {
             game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: 0.0, brake: false }, dt);
@@ -2405,8 +2452,16 @@ mod tests {
 
         // The starting chicken, west of the tractor, from a few steps away.
         game.show_market = false;
-        let eye = Vec3::new(560.0, courtyard::terrain_y(560, 880) as f32 + 70.0, 880.0);
-        let hen = Vec3::new(470.0, courtyard::terrain_y(470, 800) as f32 + 22.0, 800.0);
+        let eye = Vec3::new(
+            560.0 + courtyard::MARGIN as f32,
+            courtyard::terrain_y(560 + courtyard::MARGIN, 880 + courtyard::MARGIN) as f32 + 70.0,
+            880.0 + courtyard::MARGIN as f32,
+        );
+        let hen = Vec3::new(
+            470.0 + courtyard::MARGIN as f32,
+            courtyard::terrain_y(470 + courtyard::MARGIN, 800 + courtyard::MARGIN) as f32 + 22.0,
+            800.0 + courtyard::MARGIN as f32,
+        );
         let look = hen - eye;
         engine.camera.pos = eye;
         engine.camera.yaw = (-look.x).atan2(-look.z);

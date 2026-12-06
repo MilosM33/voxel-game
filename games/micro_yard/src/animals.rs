@@ -9,17 +9,22 @@ use voxel_engine::{IVec3, Voxel, VoxelGrid, World};
 use crate::palette::*;
 
 /// Grass west of the tractor, in front of the hero wheat. `(x, z)`; the game supplies `y`.
+/// The pen moved with the farm when the countryside grew around it.
 pub const CHICKEN_SLOTS: [(i32, i32); 6] = [
-    (470, 800),
-    (500, 790),
-    (445, 830),
-    (520, 820),
-    (455, 760),
-    (490, 850),
+    (470 + crate::courtyard::MARGIN, 800 + crate::courtyard::MARGIN),
+    (500 + crate::courtyard::MARGIN, 790 + crate::courtyard::MARGIN),
+    (445 + crate::courtyard::MARGIN, 830 + crate::courtyard::MARGIN),
+    (520 + crate::courtyard::MARGIN, 820 + crate::courtyard::MARGIN),
+    (455 + crate::courtyard::MARGIN, 760 + crate::courtyard::MARGIN),
+    (490 + crate::courtyard::MARGIN, 850 + crate::courtyard::MARGIN),
 ];
 
 /// A cow needs more verge than a chicken. Same coordinates: `(x, z)`.
-pub const COW_SLOTS: [(i32, i32); 3] = [(400, 780), (380, 840), (420, 900)];
+pub const COW_SLOTS: [(i32, i32); 3] = [
+    (400 + crate::courtyard::MARGIN, 780 + crate::courtyard::MARGIN),
+    (380 + crate::courtyard::MARGIN, 840 + crate::courtyard::MARGIN),
+    (420 + crate::courtyard::MARGIN, 900 + crate::courtyard::MARGIN),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnimalKind {
@@ -315,7 +320,11 @@ fn take_products(queued: &mut f32, dt: f32, cycle: f32, room: u32) -> u32 {
 
 /// Three wood posts around the first chicken, clear of the tractor and the wheat.
 pub fn stamp_pen(world: &mut World) {
-    let posts = [(430, 780), (430, 830), (510, 830)];
+    let posts = [
+        (430 + crate::courtyard::MARGIN, 780 + crate::courtyard::MARGIN),
+        (430 + crate::courtyard::MARGIN, 830 + crate::courtyard::MARGIN),
+        (510 + crate::courtyard::MARGIN, 830 + crate::courtyard::MARGIN),
+    ];
     for (x, z) in posts {
         let y = crate::courtyard::terrain_y(x, z);
         for dy in 1..24 {
@@ -424,18 +433,19 @@ mod tests {
         assert_eq!(herd.fed_total, 0);
         assert_eq!(herd.bought, 0);
         assert_eq!(herd.animals[0].queued, 0.0);
+        let m = crate::courtyard::MARGIN;
         assert_eq!(
             CHICKEN_SLOTS,
             [
-                (470, 800),
-                (500, 790),
-                (445, 830),
-                (520, 820),
-                (455, 760),
-                (490, 850)
+                (470 + m, 800 + m),
+                (500 + m, 790 + m),
+                (445 + m, 830 + m),
+                (520 + m, 820 + m),
+                (455 + m, 760 + m),
+                (490 + m, 850 + m)
             ]
         );
-        assert_eq!(COW_SLOTS, [(400, 780), (380, 840), (420, 900)]);
+        assert_eq!(COW_SLOTS, [(400 + m, 780 + m), (380 + m, 840 + m), (420 + m, 900 + m)]);
     }
 
     #[test]
