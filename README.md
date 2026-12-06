@@ -62,9 +62,11 @@ whether the animals are hungry. Wheat in the barn is not money.
 | `[` / `]`, T | Rewind / fast-forward time of day, stop the clock |
 | R | Start a new farm |
 
-The countryside is 7168 cubes on a side. The worked farm sits in the middle, and
-hills and forest run out to the fence on every side. Full detail is drawn around
-the camera, and low-detail terrain from there to the far hills.
+The countryside is 8192 cubes on a side. The worked farm sits in the middle of
+the hills and woods, and the same country continues past them: more rolling
+hills, birch and pine, wheat, lanes and farmhouses, generated from the map
+rather than placed one by one. Full detail is drawn around the camera, and
+low-detail terrain from there to the far hills.
 
 Press `J` to see the achievements: quick ones such as cutting your first wheat, selling
 it, or feeding an animal, and longer ones such as selling 100 wheat, collecting 20 eggs
