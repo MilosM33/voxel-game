@@ -310,15 +310,26 @@ fn fist_cuff(hand: Mat4) -> Vec3 {
 }
 
 /// World lengths of the two bones. A far fist stretches them so the forearm still
-/// ends on the cuff; a near fist shortens them so the elbow only bends a little.
+/// ends on the cuff. Inside the natural reach the bones are a little longer than
+/// the span, and that extra length eases to zero as the fist arrives, so the elbow
+/// settles onto the straight line instead of popping.
 fn bone_lengths(dist: f32) -> (f32, f32) {
     let upper = UPPER_ARM_VOXELS as f32 * PERSON_SCALE;
     let fore = FOREARM_VOXELS as f32 * PERSON_SCALE;
-    let sum = upper + fore;
+    let reach = upper + fore;
     let dist = dist.max(1.0);
-    let wanted = if dist >= sum { dist } else { (dist / 0.86).max(dist + 0.5) };
-    let s = wanted / sum;
-    (upper * s, fore * s)
+    let wanted = if dist >= reach {
+        dist
+    } else {
+        let bent = (dist / 0.86).max(dist + 0.5);
+        // Full bend through most of the reach, then a smoothstep onto a straight arm.
+        let t = (dist / reach).clamp(0.0, 1.0);
+        let u = ((t - 0.70) / 0.30).clamp(0.0, 1.0);
+        let s = u * u * (3.0 - 2.0 * u);
+        bent * (1.0 - s) + dist * s
+    };
+    let scale = wanted / reach;
+    (upper * scale, fore * scale)
 }
 
 fn solve_elbow(shoulder: Vec3, wrist: Vec3, pole: Vec3, upper: f32, fore: f32) -> Vec3 {
@@ -333,6 +344,7 @@ fn solve_elbow(shoulder: Vec3, wrist: Vec3, pole: Vec3, upper: f32, fore: f32) -
         let axis = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
         bend = axis.cross(dir);
     }
+    let bend = bend.normalize();
     shoulder + dir * along + bend * height
 }
 
@@ -3120,6 +3132,42 @@ mod tests {
             rest_left.distance(aimed_left) > 1.0,
             "aim pitch should move the forward fist, rest {rest_left:?} aim {aimed_left:?}"
         );
+    }
+
+    #[test]
+    fn the_elbow_eases_out_and_follows_a_unit_pole() {
+        let reach = (UPPER_ARM_VOXELS + FOREARM_VOXELS) as f32 * PERSON_SCALE;
+        let off_line = |dist: f32, pole: Vec3| {
+            let (upper, fore) = bone_lengths(dist);
+            let elbow = solve_elbow(Vec3::ZERO, Vec3::new(0.0, 0.0, -dist), pole, upper, fore);
+            Vec3::new(elbow.x, elbow.y, 0.0).length()
+        };
+        let height = |dist: f32| {
+            let (upper, fore) = bone_lengths(dist);
+            let along = (upper * upper + dist * dist - fore * fore) / (2.0 * dist);
+            (upper * upper - along * along).max(0.0).sqrt()
+        };
+        // The pole is longer than 1. The elbow still sits one law-of-cosines height off the line.
+        let pole = Vec3::new(0.35, -0.85, -1.25);
+        for dist in [20.0, 35.0, reach - 1.0, reach, reach + 4.0] {
+            let off = off_line(dist, pole);
+            assert!((off - height(dist)).abs() < 0.05, "dist {dist}: offset {off} height {}", height(dist));
+            assert!((off - off_line(dist, pole.normalize())).abs() < 0.02, "pole length moved the elbow");
+        }
+        // A pole parallel to the arm uses the fallback axis, still at unit length.
+        let parallel = Vec3::new(0.0, 0.0, -4.0);
+        let dist = 30.0;
+        assert!((off_line(dist, parallel) - height(dist)).abs() < 0.05, "fallback bend was not a unit");
+        // Across full reach the elbow slides onto the line. The old step was several body voxels.
+        let mut prev = off_line(reach - 8.0, pole);
+        let mut dist = reach - 8.0;
+        while dist < reach + 4.0 {
+            dist += 0.25;
+            let off = off_line(dist, pole);
+            assert!((off - prev).abs() < 1.0, "elbow jumped from {prev} to {off} at dist {dist}");
+            prev = off;
+        }
+        assert!(off_line(reach, pole) < 0.05, "a fully reached arm should be straight");
     }
 
     #[test]
