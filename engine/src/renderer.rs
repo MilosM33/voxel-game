@@ -51,6 +51,8 @@ struct Globals {
     fog: [f32; 4],
     /// xyz: world size in chunks, w: chunks stored in one voxel slab.
     world_chunks: [u32; 4],
+    /// xyz: point plants sway around. w: radius in voxels, past which they stay still.
+    sway: [f32; 4],
 }
 
 /// Rebuild the cached world shadow once the light has turned by about a third of a degree.
@@ -500,9 +502,10 @@ struct BuiltChunk {
 ///
 /// A vertex's fourth component is the face index, plus bit 3, 4 or 5 when its x, y or z
 /// lies on the chunk's upper boundary: from any vertex of a face, the shader then knows
-/// which chunk (and so which brick) the face belongs to.
-fn build_chunk_mesh(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
-    let mesh: SurfaceMesh = mesh_chunk_surface(world, chunk);
+/// which chunk (and so which brick) the face belongs to. Bits 6 and up are how far a
+/// swaying plant corner sits above its root, or 0.
+fn build_chunk_mesh(world: &World, chunk: IVec3, palette: &Palette) -> Option<ChunkMesh> {
+    let mesh: SurfaceMesh = mesh_chunk_surface(world, chunk, palette);
     if mesh.indices.is_empty() {
         return None;
     }
@@ -526,7 +529,7 @@ fn build_chunk_mesh(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
                     upper |= 8 << a;
                 }
             }
-            [p[0], p[1], p[2], v.normal as u32 | upper]
+            [p[0], p[1], p[2], v.normal as u32 | upper | (v.sway.min(1023) << 6)]
         })
         .collect();
     // Counting sort of each direction's triangles by plane (all three corners share it).
@@ -557,18 +560,18 @@ fn build_chunk_mesh(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
 
 /// A chunk's mesh and, when it has faces, its padded brick. Pure, so many chunks can be
 /// built on several threads at once.
-fn build_chunk(world: &World, chunk: IVec3) -> BuiltChunk {
-    let mesh = build_chunk_mesh(world, chunk);
+fn build_chunk(world: &World, chunk: IVec3, palette: &Palette) -> BuiltChunk {
+    let mesh = build_chunk_mesh(world, chunk, palette);
     let brick = mesh.as_ref().map(|_| fill_brick(world, chunk));
     BuiltChunk { mesh, brick }
 }
 
 /// Builds the given chunks, spread over all cores when there is more than one.
-fn build_chunks(world: &World, chunks: &[IVec3]) -> Vec<BuiltChunk> {
+fn build_chunks(world: &World, palette: &Palette, chunks: &[IVec3]) -> Vec<BuiltChunk> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(chunks.len());
     if threads <= 1 {
-        return chunks.iter().map(|&c| build_chunk(world, c)).collect();
+        return chunks.iter().map(|&c| build_chunk(world, c, palette)).collect();
     }
     let next = AtomicUsize::new(0);
     let mut out: Vec<BuiltChunk> = (0..chunks.len()).map(|_| BuiltChunk { mesh: None, brick: None }).collect();
@@ -580,7 +583,7 @@ fn build_chunks(world: &World, chunks: &[IVec3]) -> Vec<BuiltChunk> {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&chunk) = chunks.get(i) else { break };
-                        done.push((i, build_chunk(world, chunk)));
+                        done.push((i, build_chunk(world, chunk, palette)));
                     }
                     done
                 })
@@ -1814,10 +1817,10 @@ impl Renderer {
     /// that are resident (all of them after [`remesh_all`](Self::remesh_all)).
     /// Spreading this over frames is what keeps a big blast from stalling the game.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn remesh(&mut self, world: &mut World, _palette: &Palette, max: usize) {
+    pub fn remesh(&mut self, world: &mut World, palette: &Palette, max: usize) {
         let chunks: Vec<IVec3> =
             world.take_dirty(max).into_iter().filter(|&c| self.columns.contains(&column_of(c))).collect();
-        self.build(world, &chunks);
+        self.build(world, palette, &chunks);
     }
 
     pub fn rendered_chunk_voxels(&self) -> usize {
@@ -1827,7 +1830,7 @@ impl Renderer {
     /// Throws away all chunk meshes and builds every one from scratch,
     /// leaving the world's change tracking alone.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn remesh_all(&mut self, world: &World, _palette: &Palette) {
+    pub fn remesh_all(&mut self, world: &World, palette: &Palette) {
         self.discard_chunk_meshes(world);
         let size = world.size_chunks();
         let mut chunks = Vec::new();
@@ -1837,7 +1840,7 @@ impl Renderer {
                 chunks.extend((0..size.y).map(|y| IVec3::new(x, y, z)).filter(|&c| !world.chunk_is_empty(c)));
             }
         }
-        self.build(world, &chunks);
+        self.build(world, palette, &chunks);
         // A new world's shadow map is drawn whole; no rectangles needed.
         self.shadow_chunks.clear();
     }
@@ -1883,7 +1886,7 @@ impl Renderer {
     pub fn retain_near(
         &mut self,
         world: &mut World,
-        _palette: &Palette,
+        palette: &Palette,
         eye: Vec3,
         load_chunks: i32,
         evict_chunks: i32,
@@ -1892,7 +1895,7 @@ impl Renderer {
         reset: bool,
     ) {
         if reset {
-            self.load_around(world, eye, load_chunks);
+            self.load_around(world, palette, eye, load_chunks);
             // The neighbourhood is built from the voxels as they are now. Drop the
             // launch backlog so later frames do not mesh the rest of the map.
             world.take_dirty(usize::MAX);
@@ -1922,7 +1925,7 @@ impl Renderer {
         }
         let mut chunks: Vec<IVec3> = dirty.into_iter().filter(|&c| self.columns.contains(&column_of(c))).collect();
         self.stream_missing(world, eye, load_chunks, stream_budget, &mut chunks);
-        self.build(world, &chunks);
+        self.build(world, palette, &chunks);
 
         // Land that just lost its full detail needs a far tile at once, or it would be a
         // hole; changed tiles that are on screen follow a few a frame. A changed tile
@@ -2056,11 +2059,11 @@ impl Renderer {
 
     /// Throws everything away and builds the terrain within `load_chunks` of `eye` from
     /// the voxels as they are, leaving the world's change tracking alone.
-    fn load_around(&mut self, world: &World, eye: Vec3, load_chunks: i32) {
+    fn load_around(&mut self, world: &World, palette: &Palette, eye: Vec3, load_chunks: i32) {
         self.discard_chunk_meshes(world);
         let mut chunks = Vec::new();
         self.stream_missing(world, eye, load_chunks, usize::MAX, &mut chunks);
-        self.build(world, &chunks);
+        self.build(world, palette, &chunks);
         self.build_far_beyond(world, eye);
         // A new world's shadow map is drawn whole; no rectangles needed.
         self.shadow_chunks.clear();
@@ -2166,13 +2169,13 @@ impl Renderer {
 
     /// Meshes `chunks` on all cores and takes the results: new and changed surfaces go
     /// into their clusters and the shadow map, bricks into the voxel atlas.
-    fn build(&mut self, world: &World, chunks: &[IVec3]) {
+    fn build(&mut self, world: &World, palette: &Palette, chunks: &[IVec3]) {
         self.last_built = chunks.len();
         if chunks.is_empty() {
             self.last_merge_ms = 0.0;
             return;
         }
-        let built = build_chunks(world, chunks);
+        let built = build_chunks(world, palette, chunks);
         let start = std::time::Instant::now();
         let new_bricks =
             chunks.iter().zip(&built).filter(|(c, b)| b.brick.is_some() && !self.voxels.slots.contains_key(c)).count();
@@ -2483,6 +2486,10 @@ impl Renderer {
                 1.0 / SHADOW_SIZE as f32,
             ],
             world_chunks: self.voxels.slot_dims(),
+            sway: {
+                let focus = engine.sway_focus.unwrap_or(cam.pos);
+                [focus.x, focus.y, focus.z, engine.sway_radius.max(0.0)]
+            },
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         if let Some(r) = self.rebuild.as_ref().filter(|_| !rebuild_done) {
@@ -3158,7 +3165,7 @@ pub fn snapshot(engine: &Engine, width: u32, height: u32) -> Option<Vec<[u8; 4]>
     }
     let mut renderer = offscreen_renderer()?;
     // The terrain the window would have around the camera: all of a small world.
-    renderer.load_around(&engine.world, engine.camera.pos, crate::app::MESH_LOAD_CHUNKS);
+    renderer.load_around(&engine.world, &engine.palette, engine.camera.pos, crate::app::MESH_LOAD_CHUNKS);
     capture(&mut renderer, engine, width, height)
 }
 
@@ -4036,6 +4043,57 @@ mod light_tests {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn nearby_plants_sway_between_frames_and_distant_ones_do_not() {
+        let mut engine = Engine::new(&Default::default());
+        engine.crosshair = false;
+        engine.show_fps = false;
+        engine.clouds = 0.0;
+        engine.palette.set(1, [40, 70, 30], 1);
+        engine.palette.set(2, [240, 30, 30], 1);
+        engine.palette.set_sway(2, true);
+        for x in 0..24 {
+            for z in 0..24 {
+                engine.world.set(IVec3::new(x, 0, z), 1);
+            }
+        }
+        for y in 1..=14 {
+            engine.world.set(IVec3::new(8, y, 8), 2);
+        }
+        // Looking along -Z at the stalk from a few voxels south of it.
+        engine.camera.pos = Vec3::new(8.0, 8.0, 22.0);
+        engine.camera.yaw = 0.0;
+        engine.camera.pitch = 0.0;
+        engine.sway_focus = Some(engine.camera.pos);
+        engine.sway_radius = crate::engine::SWAY_RADIUS;
+
+        let reds = |img: &[[u8; 4]]| -> Vec<usize> {
+            img.iter()
+                .enumerate()
+                .filter(|(_, p)| p[0] > 70 && p[0] > p[1] + 25 && p[0] > p[2] + 25)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        engine.elapsed = 0.0;
+        let Some(near_a) = snapshot(&engine, 128, 96) else {
+            return;
+        };
+        engine.elapsed = 2.4;
+        let near_b = snapshot(&engine, 128, 96).unwrap();
+        let a = reds(&near_a);
+        let b = reds(&near_b);
+        assert!(a.len() > 20 && b.len() > 20, "the stalk is not in the picture ({} {})", a.len(), b.len());
+        assert_ne!(a, b, "a plant inside the radius did not move");
+
+        // The same stalk, with the player far enough away that it is outside the radius.
+        engine.sway_focus = Some(engine.camera.pos + Vec3::Z * (crate::engine::SWAY_RADIUS + 50.0));
+        engine.elapsed = 0.0;
+        let far_a = reds(&snapshot(&engine, 128, 96).unwrap());
+        engine.elapsed = 2.4;
+        let far_b = reds(&snapshot(&engine, 128, 96).unwrap());
+        assert_eq!(far_a, far_b, "a plant past the radius moved");
+    }
 
     /// Needs no GPU, so a shader mistake is caught even where the render tests skip.
     #[test]
