@@ -393,12 +393,15 @@ impl MicroYard {
             return 0;
         }
         let n = removed.len();
-        let sample: Vec<_> = removed.iter().step_by((n / 64).max(1)).copied().collect();
+        // A top that is no longer held up is wiped here. settle would otherwise keep a
+        // big one as a loose chunk, and that chunk bakes back into the world with no plot.
+        let shredded = self.farm.shred_detached(&mut engine.world, &engine.palette, &removed);
+        let mut gone = removed;
+        gone.extend(shredded);
+        let sample: Vec<_> = gone.iter().step_by((gone.len() / 64).max(1)).copied().collect();
         engine.debris.burst(&sample, at, speed, &engine.palette);
-        // Settle first. A stem cut leaves the top standing until it is detached, and
-        // release has to see that the plant is actually gone.
-        engine.settle(&removed);
-        self.farm.release(&engine.world, &removed);
+        engine.settle(&gone);
+        self.farm.release(&engine.world, &gone);
         self.wrecked += n;
         n
     }
@@ -900,6 +903,62 @@ mod tests {
         game.break_world(&mut engine, base.as_vec3() + Vec3::splat(0.5), 1.2, 2, 20.0);
         assert_eq!(game.farm.plot_count(), 0, "the fallen top should free the square");
         assert_eq!(game.farm.seeds[farm::Crop::Wheat as usize], seeds, "the fall is not a harvest");
+        assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
+    }
+
+    /// A ripe plant is big enough to become a loose chunk. Cutting it must not leave
+    /// crop voxels that can bake back onto a square with no plot.
+    #[test]
+    fn a_ripe_top_does_not_become_a_loose_chunk() {
+        use voxel_engine::IVec3;
+        let mut engine = Engine::new(&Config {
+            title: "ripe".into(),
+            world_chunks: IVec3::new(4, 4, 4),
+            debris_cap: 256,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 10..120 {
+            for x in 10..120 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        let mut game = MicroYard::new();
+        assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
+        for _ in 0..3 {
+            game.farm.grow(&mut engine.world, 6.1);
+        }
+        let seeds = game.farm.seeds[farm::Crop::Wheat as usize];
+        let crop_voxels = (5..90)
+            .flat_map(|y| (30..80).flat_map(move |z| (30..80).map(move |x| IVec3::new(x, y, z))))
+            .filter(|&p| {
+                let v = engine.world.get(p);
+                (palette::CROP_VOXEL_FIRST..=palette::CROP_VOXEL_LAST).contains(&v)
+            })
+            .count();
+        assert!(crop_voxels > 32, "the ripe plant should be big enough to be a chunk, got {crop_voxels}");
+        let base = (5..20)
+            .find_map(|y| {
+                (30..80).find_map(|z| {
+                    (30..80).find_map(|x| {
+                        let p = IVec3::new(x, y, z);
+                        (engine.world.get(p) == palette::CROP_STEM).then_some(p)
+                    })
+                })
+            })
+            .expect("ripe wheat stands on a stem");
+        game.break_world(&mut engine, base.as_vec3() + Vec3::splat(0.5), 1.2, 2, 20.0);
+        assert_eq!(game.farm.plot_count(), 0);
+        assert_eq!(engine.loose_chunks(), 0, "the top must not survive as a loose chunk");
+        let left = (0..90)
+            .flat_map(|y| (30..80).flat_map(move |z| (30..80).map(move |x| IVec3::new(x, y, z))))
+            .filter(|&p| {
+                let v = engine.world.get(p);
+                (palette::CROP_VOXEL_FIRST..=palette::CROP_VOXEL_LAST).contains(&v)
+            })
+            .count();
+        assert_eq!(left, 0, "crop voxels must not remain to be baked back");
+        assert_eq!(game.farm.seeds[farm::Crop::Wheat as usize], seeds);
         assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
     }
 

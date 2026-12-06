@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use voxel_engine::{IVec3, Voxel, World, EMPTY};
+use voxel_engine::{find_detached, IVec3, Palette, Voxel, World, EMPTY};
 
 use crate::palette::*;
 
@@ -217,6 +217,44 @@ impl Farm {
     /// Voxels removed to open the last bed. Settling them drops anything the cut left unsupported.
     pub fn take_cleared(&mut self) -> Vec<(IVec3, Voxel)> {
         std::mem::take(&mut self.cleared)
+    }
+
+    /// Removes a plant that the blast has already cut loose, before `settle` can turn the
+    /// top into a loose chunk. A ripe top is big enough to land later and be written
+    /// back into the world with no plot. A nick that is still holding onto the ground
+    /// is left alone. The returned voxels should burst as debris; they are not a harvest.
+    pub fn shred_detached(
+        &mut self,
+        world: &mut World,
+        palette: &Palette,
+        removed: &[(IVec3, Voxel)],
+    ) -> Vec<(IVec3, Voxel)> {
+        if self.plots.is_empty() || removed.is_empty() {
+            return Vec::new();
+        }
+        const SIDES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
+        let near_crop = removed.iter().any(|&(p, v)| {
+            is_crop_voxel(v) || SIDES.iter().any(|&s| is_crop_voxel(world.get(p + s)))
+        });
+        if !near_crop {
+            return Vec::new();
+        }
+        let seeds: Vec<IVec3> = removed.iter().flat_map(|&(p, _)| SIDES.map(|s| p + s)).collect();
+        let mut shredded = Vec::new();
+        for part in find_detached(world, palette, &seeds, 250_000) {
+            if !part.iter().any(|&p| is_crop_voxel(world.get(p))) {
+                continue;
+            }
+            for p in part {
+                let v = world.get(p);
+                if v == EMPTY {
+                    continue;
+                }
+                shredded.push((p, v));
+                world.set(p, EMPTY);
+            }
+        }
+        shredded
     }
 
     /// Drops a square whose plant a bullet or a blast erased. Call this after `settle`:
@@ -495,14 +533,14 @@ fn stamp(world: &mut World, plot: &Plot) {
         (Crop::Wheat, 2) => {
             stem(world, x, z, y, y + 36, CROP_STEM);
             put(world, x - 1, y + 14, z, CROP_LEAF);
-            put(world, x - 2, y + 13, z, CROP_LEAF_DARK);
+            put(world, x - 2, y + 14, z, CROP_LEAF_DARK);
             put(world, x, y + 22, z + 1, CROP_LEAF);
-            put(world, x, y + 21, z + 2, CROP_LEAF);
+            put(world, x, y + 22, z + 2, CROP_LEAF);
         }
         (Crop::Wheat, _) => {
             stem(world, x, z, y, y + 52, CROP_STEM);
             put(world, x - 1, y + 20, z, CROP_LEAF);
-            put(world, x - 2, y + 19, z, CROP_LEAF_DARK);
+            put(world, x - 2, y + 20, z, CROP_LEAF_DARK);
             put(world, x, y + 32, z + 1, CROP_LEAF);
             put(world, x + 1, y + 48, z, CROP_STEM);
             for dy in 49..64 {
