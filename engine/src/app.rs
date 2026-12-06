@@ -15,8 +15,16 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::engine::{ticks_for_frame, Config, Engine, FpsMeter, Game, TICK};
 use crate::renderer::Renderer;
 
-/// Chunks re-meshed per frame while the game runs.
+/// Edited chunks rebuilt per frame while the game runs.
 pub(crate) const REMESH_PER_FRAME: usize = 8;
+/// Newly entered chunks built per frame as the camera moves.
+pub(crate) const STREAM_PER_FRAME: usize = 64;
+/// Horizontal reach of resident terrain meshes, in chunks. Past this the world
+/// streams in, so a large map is not fully meshed at launch.
+pub(crate) const MESH_LOAD_CHUNKS: i32 = 36;
+/// A chunk already on the GPU is kept a little farther than the load radius,
+/// so walking along the border does not rebuild it every frame.
+pub(crate) const MESH_EVICT_CHUNKS: i32 = 44;
 
 /// Everything that exists only while there is a window.
 struct Screen {
@@ -75,13 +83,9 @@ impl Screen {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        if std::mem::take(&mut engine.full_remesh) {
-            // A new world: draw all of it now, and forget the per-chunk backlog.
-            self.renderer.remesh_all(&engine.world, &engine.palette);
-            engine.world.take_dirty(usize::MAX);
-        }
-        self.renderer.remesh(&mut engine.world, &engine.palette, REMESH_PER_FRAME);
-        engine.set_rendered_chunk_voxels(self.renderer.rendered_chunk_voxels());
+        // A replaced world meshes the neighbourhood now. Later frames only refresh
+        // edits and the ring of chunks the camera has walked into.
+        self.renderer.prepare(engine);
 
         use wgpu::CurrentSurfaceTexture as Frame;
         let (frame, reconfigure) = match self.surface.get_current_texture() {
@@ -166,7 +170,7 @@ impl<G: Game> ApplicationHandler for App<G> {
         }
         match Screen::new(event_loop, &self.title) {
             Ok(screen) => {
-                // Mesh the whole starting world up front so it does not pop in.
+                // Mesh the neighbourhood around the camera up front so it does not pop in.
                 self.engine.full_remesh = true;
                 self.last_frame = Instant::now();
                 self.screen = Some(screen);

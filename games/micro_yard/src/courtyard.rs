@@ -1,42 +1,316 @@
-//! Builds an expansive, non-monotone, high-detail rural voxel farm world
-//! (40 x 14 x 40 chunks = 1280 x 448 x 1280 voxels):
-//! - Rolling grassy hills & distant treeline
-//! - Muddy two-track dirt farm road with tufted grass center strip & wildflower verges
-//! - Dense golden wheat field with individual multi-tone stalks & field-edge poppies/cornflowers
-//! - Ultra-detailed sculpted red tractor with chevron-tread tires, recessed grille, glass cab & work lights
-//! - Tall slender white birch trees with lacy drooping multi-tone canopies
-//! - Weathered wooden rail fence, half-timbered farmhouse, and stone well
+//! Builds an expansive, non-monotone, high-detail rural voxel farm world.
+//!
+//! Ground is 128 × 14 × 128 chunks = 4096 × 448 × 4096 voxels, a bit over ten
+//! times the previous 1280 × 1280 yard (40 × 40 chunks). The opening farm —
+//! road, tractor, wheat, birches, fence and farmhouse — stays where it was.
+//! The new land continues in the same style: rolling rims, two-track lanes,
+//! wheat fields, rail fences, half-timbered houses and birch / pine groves.
 
 use voxel_engine::{IVec3, Vec3, Voxel, World};
 
 use crate::palette::*;
 
-/// World size in 32^3 chunks: 1280 x 448 x 1280 voxels.
-pub const WORLD_CHUNKS: IVec3 = IVec3::new(40, 14, 40);
+/// World size in 32^3 chunks: 4096 x 448 x 4096 voxels.
+pub const WORLD_CHUNKS: IVec3 = IVec3::new(128, 14, 128);
 pub const BASE_FLOOR: i32 = 24;
+
+/// Previous yard extent. Terrain inside this square is unchanged.
+const HERO: i32 = 1280;
+
+struct Plot {
+    x: i32,
+    z: i32,
+    w: i32,
+    d: i32,
+}
+
+struct Rect {
+    x0: i32,
+    x1: i32,
+    z0: i32,
+    z1: i32,
+}
+
+/// Gently curving two-track. `along_z` runs north–south (center is an x);
+/// otherwise the track runs east–west (center is a z).
+struct Track {
+    along_z: bool,
+    base: f32,
+    amp: f32,
+    freq: f32,
+    phase: f32,
+    t0: i32,
+    t1: i32,
+}
+
+const TRACKS: &[Track] = &[
+    // Original lane, carried the full length of the enlarged map.
+    Track {
+        along_z: true,
+        base: 415.0,
+        amp: 18.0,
+        freq: 0.0065,
+        phase: 0.0,
+        t0: 180,
+        t1: 3920,
+    },
+    // East–west lane through the new fields.
+    Track {
+        along_z: false,
+        base: 1860.0,
+        amp: 22.0,
+        freq: 0.0042,
+        phase: 0.6,
+        t0: 520,
+        t1: 3920,
+    },
+    // Second north–south lane on the east side.
+    Track {
+        along_z: true,
+        base: 2620.0,
+        amp: 26.0,
+        freq: 0.0036,
+        phase: 1.1,
+        t0: 240,
+        t1: 3800,
+    },
+    // Southern lane.
+    Track {
+        along_z: false,
+        base: 3180.0,
+        amp: 16.0,
+        freq: 0.0055,
+        phase: 0.3,
+        t0: 280,
+        t1: 3900,
+    },
+];
+
+/// Half-timbered farmhouses. The first is the original west farmstead.
+const HOUSES: &[Plot] = &[
+    Plot {
+        x: 72,
+        z: 410,
+        w: 170,
+        d: 140,
+    },
+    Plot {
+        x: 1280,
+        z: 700,
+        w: 170,
+        d: 140,
+    },
+    Plot {
+        x: 1100,
+        z: 1980,
+        w: 170,
+        d: 140,
+    },
+    // On the flat pasture. The fence breaks around it; x=72 is the west ridge,
+    // and a level pad there cuts through the eight-voxel crust.
+    Plot {
+        x: 160,
+        z: 2200,
+        w: 170,
+        d: 140,
+    },
+    Plot {
+        x: 1400,
+        z: 3360,
+        w: 170,
+        d: 140,
+    },
+    Plot {
+        x: 3000,
+        z: 1980,
+        w: 170,
+        d: 140,
+    },
+    Plot {
+        x: 3680,
+        z: 1200,
+        w: 170,
+        d: 140,
+    },
+];
+
+const FIELDS: &[Rect] = &[
+    // Hero wheat, west edge still meets the scythe and the tractor.
+    Rect {
+        x0: 636,
+        x1: 1244,
+        z0: 280,
+        z1: 1220,
+    },
+    Rect {
+        x0: 1500,
+        x1: 2400,
+        z0: 360,
+        z1: 1600,
+    },
+    Rect {
+        x0: 700,
+        x1: 2400,
+        z0: 2160,
+        z1: 3000,
+    },
+    Rect {
+        x0: 2900,
+        x1: 3520,
+        z0: 400,
+        z1: 1650,
+    },
+    Rect {
+        x0: 2900,
+        x1: 3600,
+        z0: 2200,
+        z1: 3000,
+    },
+    Rect {
+        x0: 1900,
+        x1: 3400,
+        z0: 3620,
+        z1: 3780,
+    },
+];
+
+/// North–south rail fences: (x, z0, z1), broken where a lane crosses.
+const FENCES_NS: &[(i32, i32, i32)] = &[
+    // Broken around the farmhouse at (160, 2200). Its roof reaches z 2188..2352.
+    (285, 220, 2152),
+    (285, 2400, 3080),
+    (285, 3320, 3900),
+    (2490, 400, 1680),
+    (2490, 2020, 3000),
+    // Stops north of the south wheat strip (z starts at 3620).
+    (2490, 3360, 3528),
+];
+
+/// East–west rail fences: (z, x0, x1).
+const FENCES_EW: &[(i32, i32, i32)] = &[
+    (1720, 500, 2420),
+    (1720, 2800, 3800),
+    (3040, 600, 2420),
+    (3040, 2800, 3600),
+];
 
 /// Smooth rolling hill height at `(x, z)` in voxel coordinates.
 #[inline]
 pub fn terrain_y(x: i32, z: i32) -> i32 {
+    // Level the pad under each new farmhouse; the original house keeps the old ground.
+    let (sx, sz) = plot_anchor(x, z).unwrap_or((x, z));
+    BASE_FLOOR + relief(sx, sz).round().max(0.0) as i32
+}
+
+fn relief(x: i32, z: i32) -> f32 {
     let xf = x as f32;
     let zf = z as f32;
-    // Flat in the main foreground road, tractor & wheat zone; gently rising hills in the north & far edges
+    // Flat in the main foreground road, tractor & wheat zone; gently rising hills in the north & far edges.
     let north = ((290.0 - zf) / 290.0).clamp(0.0, 1.0);
     let west = ((210.0 - xf) / 210.0).clamp(0.0, 1.0);
-    let hill_n = north * north * (46.0 + 18.0 * (xf * 0.008).sin() + 10.0 * (xf * 0.019 + 1.1).cos());
+    let hill_n =
+        north * north * (46.0 + 18.0 * (xf * 0.008).sin() + 10.0 * (xf * 0.019 + 1.1).cos());
     let hill_w = west * west * (24.0 + 10.0 * (zf * 0.009).cos());
     let undul = if z < 360 || x < 230 {
         3.0 * (xf * 0.015).sin() * (zf * 0.015).cos()
     } else {
         0.0
     };
-    BASE_FLOOR + (hill_n + hill_w + undul).round().max(0.0) as i32
+
+    // Same kind of ridges along the new north, east and south rims.
+    // The extra north ridge and the pasture roll ease in past the old yard,
+    // so the ground does not step at x = 1280 or z = 1280.
+    let blend = 520.0;
+    let into_east = smoothstep((xf - HERO as f32) / blend);
+    let into_south = smoothstep((zf - HERO as f32) / blend);
+    let n = ((460.0 - zf) / 460.0).clamp(0.0, 1.0);
+    let hill_far_n = n
+        * n
+        * (44.0 + 16.0 * (xf * 0.006).cos() + 8.0 * (xf * 0.013 + 0.4).sin())
+        * into_east;
+    let east = ((xf - 3320.0) / 780.0).clamp(0.0, 1.0);
+    let south = ((zf - 3480.0) / 620.0).clamp(0.0, 1.0);
+    let hill_e = east * east * (40.0 + 14.0 * (zf * 0.0052).sin() + 8.0 * (zf * 0.011).cos());
+    let hill_s = south * south * (34.0 + 12.0 * (xf * 0.0046).cos());
+    let roll = into_east.max(into_south)
+        * (4.5 * (xf * 0.0033).sin() * (zf * 0.0029).cos()
+            + 2.5 * (xf * 0.0077 + 0.8).cos() * (zf * 0.0068).sin());
+
+    hill_n + hill_w + undul + hill_far_n + hill_e + hill_s + roll
 }
 
-/// Center X of the gently curving two-track farm road at coordinate `z`.
-#[inline]
-fn road_cx(z: i32) -> f32 {
-    415.0 + 18.0 * (z as f32 * 0.0065).sin()
+/// Flattened ground under a new farmhouse, if `(x, z)` lies on its pad.
+fn plot_anchor(x: i32, z: i32) -> Option<(i32, i32)> {
+    HOUSES
+        .iter()
+        .skip(1)
+        .find(|h| x >= h.x - 8 && x < h.x + h.w + 8 && z >= h.z - 8 && z < h.z + h.d + 8)
+        .map(|h| (h.x + h.w / 2, h.z + h.d / 2))
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Signed distance to the nearest lane, plus whether this cell is a rut or the grassy center strip.
+/// A rut reports the offset of its own lane, so a crossing does not shade it with the other road.
+fn road_at(x: i32, z: i32) -> (f32, bool, bool) {
+    let wob = (hsh(x / 6, 0, z / 6, 1) - 0.5) * 8.0;
+    let mut cross: f32 = 10_000.0;
+    let mut best = f32::MAX;
+    let mut rut_cross: f32 = 10_000.0;
+    let mut best_rut = f32::MAX;
+    let mut rut = false;
+    let mut center = false;
+    for t in TRACKS {
+        let (along, perp) = if t.along_z {
+            (z, x as f32)
+        } else {
+            (x, z as f32)
+        };
+        if along <= t.t0 || along >= t.t1 {
+            continue;
+        }
+        let signed = perp - (t.base + t.amp * (along as f32 * t.freq + t.phase).sin());
+        let abs = signed.abs();
+        let this_rut =
+            (signed + 48.0).abs() + wob * 0.45 < 16.0 || (signed - 48.0).abs() + wob * 0.45 < 16.0;
+        if this_rut && abs < best_rut {
+            best_rut = abs;
+            rut_cross = signed;
+            rut = true;
+        }
+        if abs < 34.0 {
+            center = true;
+        }
+        if abs < best {
+            best = abs;
+            cross = signed;
+        }
+    }
+    if rut {
+        cross = rut_cross;
+    }
+    (cross, rut, center)
+}
+
+fn in_field(x: i32, z: i32) -> bool {
+    FIELDS
+        .iter()
+        .any(|f| x >= f.x0 && x < f.x1 && z >= f.z0 && z < f.z1)
+}
+
+fn near_field(x: i32, z: i32, pad: i32) -> bool {
+    FIELDS
+        .iter()
+        .any(|f| x >= f.x0 - pad && x < f.x1 + pad && z >= f.z0 - pad && z < f.z1 + pad)
+}
+
+fn near_house(x: i32, z: i32, pad: i32) -> bool {
+    HOUSES
+        .iter()
+        .any(|h| x >= h.x - pad && x < h.x + h.w + pad && z >= h.z - pad && z < h.z + h.d + pad)
 }
 
 /// Player spawn on the grassy verge looking directly at the sculpted red tractor,
@@ -113,7 +387,10 @@ fn fill_capsule(world: &mut World, a: Vec3, b: Vec3, r: f32, cols: &[Voxel], see
                 let p = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
                 let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
                 if (p - (a + ab * t)).length_squared() <= r2 {
-                    world.set(IVec3::new(x, y, z), pick(cols, hsh(x / 2, y / 2, z / 2, seed)));
+                    world.set(
+                        IVec3::new(x, y, z),
+                        pick(cols, hsh(x / 2, y / 2, z / 2, seed)),
+                    );
                 }
             }
         }
@@ -126,7 +403,6 @@ fn build_terrain(world: &mut World) {
     let muds = [MUD1, MUD2, DIRT1, DIRT2, DIRT3, SAND1];
 
     for z in 0..s.z {
-        let rcx = road_cx(z);
         for x in 0..s.x {
             let top = terrain_y(x, z);
             // Solid thin crust (skips allocating unseen deep underground chunks under hills!)
@@ -135,12 +411,7 @@ fn build_terrain(world: &mut World) {
                 world.set(IVec3::new(x, y, z), if y < 14 { BEDROCK } else { DIRT2 });
             }
 
-            let dx_road = x as f32 - rcx;
-            let wob = (hsh(x / 6, 0, z / 6, 1) - 0.5) * 8.0;
-            let in_left_rut = ((dx_road + 48.0).abs() + wob * 0.45) < 16.0 && z > 180;
-            let in_right_rut = ((dx_road - 48.0).abs() + wob * 0.45) < 16.0 && z > 180;
-            let in_rut = in_left_rut || in_right_rut;
-            let in_road_center = dx_road.abs() < 34.0 && z > 180;
+            let (dx_road, in_rut, in_road_center) = road_at(x, z);
 
             if in_rut {
                 // Recessed muddy tire track with pebbles, dark mud & sandy edges
@@ -162,17 +433,25 @@ fn build_terrain(world: &mut World) {
                 // Rich multi-tone grass ground
                 let g_base = pick(&grasses, hsh(x / 4, 0, z / 4, 5));
                 let g_fine = pick(&grasses, hsh(x, 0, z, 6));
-                let v = if hsh(x, 2, z, 7) < 0.45 { g_fine } else { g_base };
+                let v = if hsh(x, 2, z, 7) < 0.45 {
+                    g_fine
+                } else {
+                    g_base
+                };
                 world.set(IVec3::new(x, top - 2, z), DIRT1);
                 world.set(IVec3::new(x, top - 1, z), v);
 
-                // Grass tufts & wildflowers (skip under tractor footprint and cottage footprint)
+                // Grass tufts & wildflowers (skip under tractor footprint, cottage footprints and wheat)
                 let near_tractor = x >= 490 && x <= 635 && z >= 620 && z <= 820;
                 let near_spawn = (x - 510).abs() <= 24 && (z - 925).abs() <= 24;
-                let in_wheat = x >= 635 && x < 1245 && z >= 280 && z < 1220;
-                let near_house = x >= 50 && x <= 265 && z >= 340 && z <= 610;
-                if !near_tractor && !near_spawn && !in_wheat && !near_house && z > 220 {
-                    let is_verge = dx_road > 60.0 && dx_road < 215.0 || dx_road < -62.0 && dx_road > -130.0;
+                if !near_tractor
+                    && !near_spawn
+                    && !in_field(x, z)
+                    && !near_house(x, z, 6)
+                    && z > 220
+                {
+                    let is_verge =
+                        dx_road > 60.0 && dx_road < 215.0 || dx_road < -62.0 && dx_road > -130.0;
                     let tuft_chance = if in_road_center {
                         0.26
                     } else if is_verge {
@@ -189,7 +468,13 @@ fn build_terrain(world: &mut World) {
                         }
                         // Poppies, blue cornflowers, dandelions & daisies on the verges & road strip!
                         let fl_r = hsh(x, 5, z, 11);
-                        let fl_prob = if is_verge { 0.14 } else if in_road_center { 0.045 } else { 0.012 };
+                        let fl_prob = if is_verge {
+                            0.14
+                        } else if in_road_center {
+                            0.045
+                        } else {
+                            0.012
+                        };
                         if fl_r < fl_prob {
                             let col = if fl_r < fl_prob * 0.48 {
                                 pick(&[POPPY1, POPPY2], hsh(x, 6, z, 12))
@@ -217,10 +502,7 @@ fn build_terrain(world: &mut World) {
 /// Detailed botanical wheat field: each strand is topologically independent (spaced so
 /// neighbors don't touch) with a slender stem, arching flag leaves, and a braided/tapered
 /// drooping golden wheat ear — so every individual strand can be cut and toppled on its own.
-fn build_wheat_field(world: &mut World) {
-    let (x0, x1) = (636, 1244);
-    let (z0, z1) = (280, 1220);
-
+fn build_wheat_field(world: &mut World, x0: i32, x1: i32, z0: i32, z1: i32) {
     for z in (z0..z1).step_by(6) {
         for x in (x0..x1).step_by(6) {
             let jx = (hsh(x, 0, z, 20) * 2.0) as i32;
@@ -228,6 +510,10 @@ fn build_wheat_field(world: &mut World) {
             let sx = x + jx;
             let sz = z + jz;
             if sx >= x1 - 4 || sz >= z1 - 4 {
+                continue;
+            }
+            let (cross, rut, _) = road_at(sx, sz);
+            if rut || cross.abs() < 150.0 || near_house(sx, sz, 18) {
                 continue;
             }
             let edge_dist = sx - x0;
@@ -290,7 +576,11 @@ fn build_wheat_field(world: &mut World) {
                 for dy in 0..fh {
                     world.set(IVec3::new(fx, base + dy, sz), GRASS3);
                 }
-                let fl = if hsh(sx, 13, sz, 33) < 0.62 { POPPY1 } else { CORNFLOWER1 };
+                let fl = if hsh(sx, 13, sz, 33) < 0.62 {
+                    POPPY1
+                } else {
+                    CORNFLOWER1
+                };
                 for dx in -1..=1 {
                     for dz in -1..=1 {
                         world.set(IVec3::new(fx + dx, base + fh, sz + dz), fl);
@@ -310,7 +600,13 @@ fn build_birch_tree(world: &mut World, cx: i32, cz: i32, height: i32, seed: u32)
     // Slender white trunk with horizontal dark lenticel knots & mossy base
     for dy in 0..height {
         let t = dy as f32 / height as f32;
-        let r = (7.5 * (1.0 - t * 0.65) + if dy < 14 { (14 - dy) as f32 * 0.35 } else { 0.0 }).max(2.2);
+        let r = (7.5 * (1.0 - t * 0.65)
+            + if dy < 14 {
+                (14 - dy) as f32 * 0.35
+            } else {
+                0.0
+            })
+        .max(2.2);
         let tx = cx as f32 + lean_x * t * t;
         let tz = cz as f32 + lean_z * t * t;
         let r_i = r.ceil() as i32;
@@ -321,10 +617,15 @@ fn build_birch_tree(world: &mut World, cx: i32, cz: i32, height: i32, seed: u32)
                     let vz = tz as i32 + dz;
                     let col = if dy < 10 && hsh(vx, dy, vz, seed + 1) < 0.35 {
                         MOSS1
-                    } else if (dy % 9 == 0 || dy % 13 == 0) && hsh(vx / 3, dy / 2, vz / 3, seed + 2) < 0.38 {
+                    } else if (dy % 9 == 0 || dy % 13 == 0)
+                        && hsh(vx / 3, dy / 2, vz / 3, seed + 2) < 0.38
+                    {
                         BIRCH_KNOT
                     } else {
-                        pick(&[BIRCH_W1, BIRCH_W1, BIRCH_W2], hsh(vx / 2, dy / 4, vz / 2, seed + 3))
+                        pick(
+                            &[BIRCH_W1, BIRCH_W1, BIRCH_W2],
+                            hsh(vx / 2, dy / 4, vz / 2, seed + 3),
+                        )
                     };
                     world.set(IVec3::new(vx, base + dy, vz), col);
                 }
@@ -348,30 +649,48 @@ fn build_birch_tree(world: &mut World, cx: i32, cz: i32, height: i32, seed: u32)
         // Delicate white sub-branch reaching into cluster
         fill_capsule(
             world,
-            Vec3::new(cx as f32 + lean_x * t * t, (ky - 8) as f32, cz as f32 + lean_z * t * t),
+            Vec3::new(
+                cx as f32 + lean_x * t * t,
+                (ky - 8) as f32,
+                cz as f32 + lean_z * t * t,
+            ),
             Vec3::new(kx as f32, ky as f32, kz as f32),
             1.6,
             &[BIRCH_W2, BIRCH_KNOT],
             seed + 10 + i as u32,
         );
 
-        paint_box(world, kx - rx, kx + rx, ky - ry - 10, ky + ry, kz - rx, kz + rx, |x, y, z| {
-            let dx = (x - kx) as f32 / rx as f32;
-            let dy = (y - ky) as f32 / ry as f32;
-            let dz = (z - kz) as f32 / rx as f32;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            // Lacy perforated foliage + drooping vertical leaf strands!
-            let strand = hsh(x / 2, 0, z / 2, seed + 20 + i as u32);
-            let in_crown = d2 <= 0.85 && hsh(x / 2, y / 2, z / 2, seed + 30 + i as u32) < 0.42;
-            let droop = dx * dx + dz * dz < 0.72 && y < ky && y > ky - ry - (strand * 14.0) as i32 && strand < 0.28 && hsh(x, y / 2, z, seed + 40) < 0.55;
-            if in_crown || droop {
-                let top_bias = if dy > 0.2 { 0.7 } else { 0.3 };
-                let s = (hsh(x / 2, y / 2, z / 2, seed + 50) * 0.7 + top_bias * 0.3).clamp(0.0, 0.999);
-                Some(pick(&leaves, s))
-            } else {
-                None
-            }
-        });
+        paint_box(
+            world,
+            kx - rx,
+            kx + rx,
+            ky - ry - 10,
+            ky + ry,
+            kz - rx,
+            kz + rx,
+            |x, y, z| {
+                let dx = (x - kx) as f32 / rx as f32;
+                let dy = (y - ky) as f32 / ry as f32;
+                let dz = (z - kz) as f32 / rx as f32;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                // Lacy perforated foliage + drooping vertical leaf strands!
+                let strand = hsh(x / 2, 0, z / 2, seed + 20 + i as u32);
+                let in_crown = d2 <= 0.85 && hsh(x / 2, y / 2, z / 2, seed + 30 + i as u32) < 0.42;
+                let droop = dx * dx + dz * dz < 0.72
+                    && y < ky
+                    && y > ky - ry - (strand * 14.0) as i32
+                    && strand < 0.28
+                    && hsh(x, y / 2, z, seed + 40) < 0.55;
+                if in_crown || droop {
+                    let top_bias = if dy > 0.2 { 0.7 } else { 0.3 };
+                    let s = (hsh(x / 2, y / 2, z / 2, seed + 50) * 0.7 + top_bias * 0.3)
+                        .clamp(0.0, 0.999);
+                    Some(pick(&leaves, s))
+                } else {
+                    None
+                }
+            },
+        );
     }
 }
 
@@ -394,26 +713,106 @@ fn build_pine_tree(world: &mut World, cx: i32, cz: i32, height: i32, seed: u32) 
         for dz in -r..=r {
             for dx in -r..=r {
                 if dx * dx + dz * dz <= r * r && hsh(cx + dx, dy / 2, cz + dz, seed + 5) < 0.65 {
-                    world.set(IVec3::new(cx + dx, base + dy, cz + dz), pick(&pines, hsh((cx + dx) / 2, dy / 2, (cz + dz) / 2, seed + 6)));
+                    world.set(
+                        IVec3::new(cx + dx, base + dy, cz + dz),
+                        pick(&pines, hsh((cx + dx) / 2, dy / 2, (cz + dz) / 2, seed + 6)),
+                    );
                 }
             }
         }
     }
 }
 
-/// Weathered wooden rail fence running along the west side of the dirt farm road.
+fn try_tree(world: &mut World, x: i32, z: i32, pine: bool) {
+    if x < 70 || z < 70 || x > 4020 || z > 4020 {
+        return;
+    }
+    // The opening yard keeps its hand-placed trees.
+    if x < 1320 && z < 1320 {
+        return;
+    }
+    if near_field(x, z, 70) || near_house(x, z, 190) {
+        return;
+    }
+    let (cross, rut, _) = road_at(x, z);
+    if rut || cross.abs() < 150.0 {
+        return;
+    }
+    let seed = 300 + (hsh(x, 9, z, 216) * 5000.0) as u32;
+    let h = 155 + (hsh(x, 3, z, 217) * 35.0) as i32;
+    if pine {
+        build_pine_tree(world, x, z, h, seed);
+    } else {
+        build_birch_tree(world, x, z, h + 20, seed);
+    }
+}
+
+/// Birches beside the new farmsteads, and a pine / birch treeline on the new rims.
+fn place_expanded_trees(world: &mut World) {
+    for x in (1460..3600).step_by(250) {
+        let z = 130 + (hsh(x, 0, 3, 210) * 70.0) as i32;
+        try_tree(world, x, z, true);
+    }
+    for z in (260..3700).step_by(270) {
+        let x = 3840 + ((hsh(4, 0, z, 211) - 0.5) * 90.0) as i32;
+        try_tree(world, x, z, hsh(x, 1, z, 212) < 0.72);
+    }
+    for x in (360..3700).step_by(280) {
+        let z = 3920 + ((hsh(x, 5, 6, 213) - 0.5) * 50.0) as i32;
+        try_tree(world, x, z, hsh(x, 2, z, 214) < 0.6);
+    }
+    for z in (1500..3300).step_by(360) {
+        let x = 130 + (hsh(0, z, 1, 215) * 40.0) as i32;
+        try_tree(world, x, z, true);
+    }
+    // Birch groves in the pastures between the new fields. Unsafe spots are skipped.
+    for &(x, z) in &[
+        (1340, 430),
+        (1360, 1140),
+        (860, 2080),
+        (1560, 2040),
+        (200, 1860),
+        (250, 2580),
+        (1020, 3520),
+        (1240, 3700),
+        (2840, 2080),
+        (3560, 2060),
+        (3300, 3480),
+        (2100, 1720),
+        (2480, 1400),
+        (1700, 2100),
+        (2600, 900),
+        (2200, 3400),
+    ] {
+        try_tree(world, x, z, false);
+    }
+}
+
+/// Weathered wooden rail fence running along the west side of a dirt lane (constant x).
 fn build_rail_fence(world: &mut World, x: i32, z0: i32, z1: i32) {
     let woods = [WOOD1, WOOD2, WOOD3, WOOD4];
     for z in (z0..=z1).step_by(84) {
         let base = terrain_y(x, z);
         // Sturdy weathered post (8x8x52) with mossy base
-        paint_box(world, x - 4, x + 4, base, base + 52, z - 4, z + 4, |px, py, pz| {
-            if py < base + 8 && hsh(px, py, pz, 70) < 0.4 {
-                Some(MOSS1)
-            } else {
-                Some(pick(&[TIMBER1, TIMBER2, WOOD2, WOOD4], hsh(px / 2, py / 6, pz / 2, 71)))
-            }
-        });
+        paint_box(
+            world,
+            x - 4,
+            x + 4,
+            base,
+            base + 52,
+            z - 4,
+            z + 4,
+            |px, py, pz| {
+                if py < base + 8 && hsh(px, py, pz, 70) < 0.4 {
+                    Some(MOSS1)
+                } else {
+                    Some(pick(
+                        &[TIMBER1, TIMBER2, WOOD2, WOOD4],
+                        hsh(px / 2, py / 6, pz / 2, 71),
+                    ))
+                }
+            },
+        );
         // Two horizontal rails spanning to the next post
         if z + 84 <= z1 {
             let next_base = terrain_y(x, z + 84);
@@ -435,33 +834,128 @@ fn build_rail_fence(world: &mut World, x: i32, z0: i32, z1: i32) {
     }
 }
 
-/// Compact weathered half-timbered farmhouse tucked on the west farmstead.
+/// Same rail fence running east–west (constant z).
+fn build_rail_fence_across(world: &mut World, z: i32, x0: i32, x1: i32) {
+    let woods = [WOOD1, WOOD2, WOOD3, WOOD4];
+    for x in (x0..=x1).step_by(84) {
+        let base = terrain_y(x, z);
+        paint_box(
+            world,
+            x - 4,
+            x + 4,
+            base,
+            base + 52,
+            z - 4,
+            z + 4,
+            |px, py, pz| {
+                if py < base + 8 && hsh(px, py, pz, 70) < 0.4 {
+                    Some(MOSS1)
+                } else {
+                    Some(pick(
+                        &[TIMBER1, TIMBER2, WOOD2, WOOD4],
+                        hsh(px / 2, py / 6, pz / 2, 71),
+                    ))
+                }
+            },
+        );
+        if x + 84 <= x1 {
+            let next_base = terrain_y(x + 84, z);
+            for &ry in &[20, 38] {
+                for rx in (x + 4)..(x + 80) {
+                    let frac = (rx - x) as f32 / 84.0;
+                    let y0 = base + ry + ((next_base - base) as f32 * frac) as i32;
+                    for dy in 0..6 {
+                        for dz in -2..=2 {
+                            world.set(
+                                IVec3::new(rx, y0 + dy, z + dz),
+                                pick(&woods, hsh(rx / 12, (y0 + dy) / 2, (z + dz) / 2, 72)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact weathered half-timbered farmhouse tucked on a farmstead.
 fn build_farmhouse(world: &mut World, x0: i32, z0: i32) {
     let (w, d, h) = (170, 140, 128);
     let base = terrain_y(x0 + w / 2, z0 + d / 2);
     // Stone plinth
-    paint_box(world, x0 - 2, x0 + w + 2, base - 4, base + 24, z0 - 2, z0 + d + 2, |x, y, z| {
-        let shell = x < x0 + 12 || x >= x0 + w - 12 || z < z0 + 12 || z >= z0 + d - 12;
-        shell.then_some(pick(&[STONE1, STONE2, STONE3, MORTAR], hsh(x / 16, y / 8, z / 16, 80)))
-    });
+    paint_box(
+        world,
+        x0 - 2,
+        x0 + w + 2,
+        base - 4,
+        base + 24,
+        z0 - 2,
+        z0 + d + 2,
+        |x, y, z| {
+            let shell = x < x0 + 12 || x >= x0 + w - 12 || z < z0 + 12 || z >= z0 + d - 12;
+            shell.then_some(pick(
+                &[STONE1, STONE2, STONE3, MORTAR],
+                hsh(x / 16, y / 8, z / 16, 80),
+            ))
+        },
+    );
     // Half-timbered plaster walls
-    paint_box(world, x0, x0 + w, base + 24, base + h, z0, z0 + d, |x, y, z| {
-        let shell = x < x0 + 10 || x >= x0 + w - 10 || z < z0 + 10 || z >= z0 + d - 10;
-        if !shell {
-            return None;
-        }
-        let beam = y < base + 32 || y >= base + h - 8 || (x - x0) % 54 < 8 || (z - z0) % 46 < 8;
-        Some(if beam {
-            pick(&[TIMBER1, TIMBER2], hsh(x / 4, y / 4, z / 4, 81))
-        } else {
-            pick(&[PLASTER1, PLASTER2, PLASTER3], hsh(x / 12, y / 12, z / 12, 82))
-        })
-    });
+    paint_box(
+        world,
+        x0,
+        x0 + w,
+        base + 24,
+        base + h,
+        z0,
+        z0 + d,
+        |x, y, z| {
+            let shell = x < x0 + 10 || x >= x0 + w - 10 || z < z0 + 10 || z >= z0 + d - 10;
+            if !shell {
+                return None;
+            }
+            let beam = y < base + 32 || y >= base + h - 8 || (x - x0) % 54 < 8 || (z - z0) % 46 < 8;
+            Some(if beam {
+                pick(&[TIMBER1, TIMBER2], hsh(x / 4, y / 4, z / 4, 81))
+            } else {
+                pick(
+                    &[PLASTER1, PLASTER2, PLASTER3],
+                    hsh(x / 12, y / 12, z / 12, 82),
+                )
+            })
+        },
+    );
     // East-facing windows with green shutters
     for wz in [z0 + 36, z0 + 96] {
-        fill_box(world, x0 + w - 10, x0 + w, base + 56, base + 96, wz - 16, wz + 16, GLASS1);
-        fill_box(world, x0 + w - 2, x0 + w + 2, base + 56, base + 96, wz - 28, wz - 17, SHUTTER1);
-        fill_box(world, x0 + w - 2, x0 + w + 2, base + 56, base + 96, wz + 17, wz + 28, SHUTTER2);
+        fill_box(
+            world,
+            x0 + w - 10,
+            x0 + w,
+            base + 56,
+            base + 96,
+            wz - 16,
+            wz + 16,
+            GLASS1,
+        );
+        fill_box(
+            world,
+            x0 + w - 2,
+            x0 + w + 2,
+            base + 56,
+            base + 96,
+            wz - 28,
+            wz - 17,
+            SHUTTER1,
+        );
+        fill_box(
+            world,
+            x0 + w - 2,
+            x0 + w + 2,
+            base + 56,
+            base + 96,
+            wz + 17,
+            wz + 28,
+            SHUTTER2,
+        );
     }
     // Terracotta pitched roof
     for z in (z0 - 12)..=(z0 + d + 12) {
@@ -478,9 +972,18 @@ fn build_farmhouse(world: &mut World, x0: i32, z0: i32) {
 
 pub fn build(world: &mut World) {
     build_terrain(world);
-    build_wheat_field(world);
-    build_rail_fence(world, 285, 220, 1210);
-    build_farmhouse(world, 72, 410);
+    for f in FIELDS {
+        build_wheat_field(world, f.x0, f.x1, f.z0, f.z1);
+    }
+    for &(x, z0, z1) in FENCES_NS {
+        build_rail_fence(world, x, z0, z1);
+    }
+    for &(z, x0, x1) in FENCES_EW {
+        build_rail_fence_across(world, z, x0, x1);
+    }
+    for h in HOUSES {
+        build_farmhouse(world, h.x, h.z);
+    }
 
     // Tall slender white birches right behind the tractor & framing the scene (like the reference!)
     build_birch_tree(world, 475, 485, 195, 101);
@@ -510,6 +1013,8 @@ pub fn build(world: &mut World) {
             build_birch_tree(world, tx, tz, h, seed);
         }
     }
+
+    place_expanded_trees(world);
 }
 
 #[cfg(test)]
@@ -518,14 +1023,131 @@ mod tests {
     use voxel_engine::Palette;
 
     #[test]
+    fn map_covers_at_least_ten_times_the_old_yard() {
+        let chunks = WORLD_CHUNKS.x as i64 * WORLD_CHUNKS.z as i64;
+        let old = 40i64 * 40;
+        assert!(
+            chunks >= old * 10,
+            "ground chunks {chunks} are under 10x {old}"
+        );
+        assert_eq!(terrain_y(560, 725), BASE_FLOOR);
+        assert_eq!(terrain_y(510, 925), BASE_FLOOR);
+        assert!(terrain_y(400, 40) > BASE_FLOOR + 20);
+        assert!(
+            terrain_y(4000, 200) > BASE_FLOOR + 15,
+            "east-north rim should rise"
+        );
+        assert!(
+            terrain_y(4000, 4000) > BASE_FLOOR + 20,
+            "far corner should rise"
+        );
+    }
+
+    #[test]
     fn rural_world_builds_with_sparse_chunks_and_clear_spawn() {
         let mut p = Palette::new();
         setup_palette(&mut p);
         let mut w = World::new(WORLD_CHUNKS);
         build(&mut w);
-        assert!(w.allocated_chunks() > 1_500 && w.allocated_chunks() < 9_000, "chunks={}", w.allocated_chunks());
+        // Old yard stayed under 9_000 chunks. The enlarged map is sparse the same way
+        // (thin crust, not a solid cube) and much bigger.
+        let chunks = w.allocated_chunks();
+        assert!((30_000..70_000).contains(&chunks), "chunks={chunks}");
         let half = Vec3::new(14.0, 52.0, 14.0);
         assert!(!voxel_engine::overlaps_solid(&w, player_start(), half));
-        assert!(voxel_engine::overlaps_solid(&w, player_start() - Vec3::Y * 2.0, half));
+        assert!(voxel_engine::overlaps_solid(
+            &w,
+            player_start() - Vec3::Y * 2.0,
+            half
+        ));
+        let size = w.size();
+        assert!(size.x as i64 * size.z as i64 >= 1280 * 1280 * 10);
+    }
+
+    #[test]
+    fn fences_stay_outside_houses_and_wheat() {
+        for h in HOUSES {
+            let x0 = h.x - 12;
+            let x1 = h.x + h.w + 12;
+            let z0 = h.z - 12;
+            let z1 = h.z + h.d + 12;
+            for &(x, fz0, fz1) in FENCES_NS {
+                let cuts = (x - 4) < x1 && (x + 4) > x0 && (fz0 - 4) < z1 && (fz1 + 4) > z0;
+                assert!(!cuts, "north-south fence at x={x} cuts the house at ({}, {})", h.x, h.z);
+            }
+            for &(z, fx0, fx1) in FENCES_EW {
+                let cuts = (z - 4) < z1 && (z + 4) > z0 && (fx0 - 4) < x1 && (fx1 + 4) > x0;
+                assert!(!cuts, "east-west fence at z={z} cuts the house at ({}, {})", h.x, h.z);
+            }
+        }
+        for f in FIELDS {
+            for &(x, z0, z1) in FENCES_NS {
+                let cuts = x >= f.x0 && x < f.x1 && z1 > f.z0 && z0 < f.z1;
+                assert!(!cuts, "fence x={x} runs through wheat ({}, {})-({}, {})", f.x0, f.z0, f.x1, f.z1);
+            }
+            for &(z, x0, x1) in FENCES_EW {
+                let cuts = z >= f.z0 && z < f.z1 && x1 > f.x0 && x0 < f.x1;
+                assert!(!cuts, "fence z={z} runs through wheat");
+            }
+        }
+    }
+
+    /// A level pad must stay within the eight-voxel crust of the hillside around it,
+    /// and the step up off the pad must stay within the player's step height.
+    #[test]
+    fn farmhouse_pads_stay_within_the_crust() {
+        const CRUST: i32 = 8;
+        for h in HOUSES.iter().skip(1) {
+            let pad = terrain_y(h.x + h.w / 2, h.z + h.d / 2);
+            for z in (h.z - 9)..(h.z + h.d + 9) {
+                for x in (h.x - 9)..(h.x + h.w + 9) {
+                    let gap = (terrain_y(x, z) - pad).abs();
+                    assert!(
+                        gap <= CRUST,
+                        "house ({}, {}) opens a {gap}-voxel gap at ({x}, {z})",
+                        h.x,
+                        h.z
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_ground_eases_out_of_the_old_yard() {
+        for z in (0..4096).step_by(32) {
+            let step = (terrain_y(HERO - 1, z) - terrain_y(HERO, z)).abs();
+            assert!(step <= 1, "cliff on x={HERO} at z={z}");
+            let step_z = (terrain_y(z, HERO - 1) - terrain_y(z, HERO)).abs();
+            assert!(step_z <= 1, "cliff on z={HERO} at x={z}");
+        }
+        for i in HERO..(HERO + 560) {
+            for at in [40, 200, 900, 1400, 2200, 3600] {
+                assert!(
+                    (terrain_y(i, at) - terrain_y(i - 1, at)).abs() <= 2,
+                    "steep east slope at ({i}, {at})"
+                );
+                assert!(
+                    (terrain_y(at, i) - terrain_y(at, i - 1)).abs() <= 2,
+                    "steep south slope at ({at}, {i})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rut_shading_uses_the_lane_the_rut_belongs_to() {
+        let mut ruts = 0;
+        for z in 1600..2200 {
+            for x in 2400..2900 {
+                let (cross, rut, _) = road_at(x, z);
+                if rut {
+                    ruts += 1;
+                    let off = (cross.abs() - 48.0).abs();
+                    assert!(off < 20.0, "rut at ({x}, {z}) shaded with offset {cross}");
+                }
+            }
+        }
+        assert!(ruts > 100, "expected the east crossing to have ruts, found {ruts}");
     }
 }

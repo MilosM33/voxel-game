@@ -50,13 +50,17 @@ struct Globals {
     world_chunks: vec4<u32>,
 };
 
-// The world volume, so a merged face can be painted per cube. Stored as (x, z, y):
-// a chunk's memory order is x, then z, then y, and this matches that without a transpose.
-@group(2) @binding(0) var voxel_vol: texture_3d<u32>;
+// Voxels of the resident chunks, so a merged face can be painted per cube. Each chunk
+// owns a 34^3 brick of the atlas: its voxels plus a one-voxel border from its neighbours,
+// stored (x, z, y) like a chunk's own memory order.
+@group(2) @binding(0) var voxel_atlas: texture_3d<u32>;
 struct Palette {
     colors: array<vec4<f32>, 256>,
 };
 @group(2) @binding(1) var<uniform> palette: Palette;
+// One texel per chunk, (x, z, y): 0 when the chunk has no brick, else 1 + its slot
+// (x | y << 6 | z << 12, in bricks).
+@group(2) @binding(2) var chunk_slots: texture_3d<u32>;
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
@@ -136,15 +140,11 @@ fn sample_sky(dir: vec3<f32>) -> vec3<f32> {
 
 // ---- world voxel lookup (merged terrain faces) ----
 
-fn load_voxel(p: vec3<i32>) -> u32 {
-    if (any(p < vec3<i32>(0))) {
-        return 0u;
-    }
-    let edge = globals.world_chunks.xyz * 32u;
-    if (any(vec3<u32>(p) >= edge)) {
-        return 0u;
-    }
-    return textureLoad(voxel_vol, vec3<i32>(p.x, p.z, p.y), 0).r;
+const BRICK: i32 = 34;
+
+// Padded voxel `l` (0..=33 on each axis: chunk-local + 1) of the brick at atlas texel `b`.
+fn brick_voxel(b: vec3<i32>, l: vec3<i32>) -> u32 {
+    return textureLoad(voxel_atlas, b + vec3<i32>(l.x, l.z, l.y), 0).r;
 }
 
 struct FaceAxes {
@@ -177,23 +177,25 @@ fn ao_level(side_u: bool, side_v: bool, diagonal: bool) -> u32 {
 
 // Same corner darkening the mesher used to bake, evaluated per voxel on a merged face.
 // The eight samples are the ring around the open cell in front of the face; the four
-// corners share them, so each voxel face costs eight volume reads rather than twelve.
-fn ao_brightness(ip: vec3<i32>, normal: vec3<f32>, world: vec3<f32>) -> f32 {
+// corners share them, so each voxel face costs eight reads rather than twelve. `l` is the
+// face's voxel in its chunk's padded brick `b`; the ring is at most one voxel outside the
+// chunk, which the brick's border holds.
+fn ao_brightness(b: vec3<i32>, l: vec3<i32>, ip: vec3<i32>, normal: vec3<f32>, world: vec3<f32>) -> f32 {
     let axes = face_axes(normal);
     let frac = world - vec3<f32>(ip);
     let fu = clamp(dot(frac, vec3<f32>(axes.u)), 0.0, 1.0);
     let fv = clamp(dot(frac, vec3<f32>(axes.v)), 0.0, 1.0);
-    let o = ip + vec3<i32>(normal);
+    let o = l + vec3<i32>(normal);
     let u = axes.u;
     let v = axes.v;
-    let n_u = load_voxel(o - u) != 0u;
-    let p_u = load_voxel(o + u) != 0u;
-    let n_v = load_voxel(o - v) != 0u;
-    let p_v = load_voxel(o + v) != 0u;
-    let b00 = AO_BRIGHTNESS[ao_level(n_u, n_v, load_voxel(o - u - v) != 0u)];
-    let b10 = AO_BRIGHTNESS[ao_level(p_u, n_v, load_voxel(o + u - v) != 0u)];
-    let b01 = AO_BRIGHTNESS[ao_level(n_u, p_v, load_voxel(o - u + v) != 0u)];
-    let b11 = AO_BRIGHTNESS[ao_level(p_u, p_v, load_voxel(o + u + v) != 0u)];
+    let n_u = brick_voxel(b, o - u) != 0u;
+    let p_u = brick_voxel(b, o + u) != 0u;
+    let n_v = brick_voxel(b, o - v) != 0u;
+    let p_v = brick_voxel(b, o + v) != 0u;
+    let b00 = AO_BRIGHTNESS[ao_level(n_u, n_v, brick_voxel(b, o - u - v) != 0u)];
+    let b10 = AO_BRIGHTNESS[ao_level(p_u, n_v, brick_voxel(b, o + u - v) != 0u)];
+    let b01 = AO_BRIGHTNESS[ao_level(n_u, p_v, brick_voxel(b, o - u + v) != 0u)];
+    let b11 = AO_BRIGHTNESS[ao_level(p_u, p_v, brick_voxel(b, o + u + v) != 0u)];
     return mix(mix(b00, b10, fu), mix(b01, b11, fv), fv);
 }
 
@@ -436,16 +438,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return shade(srgb_to_linear(in.color), normalize(in.normal), in.world_pos);
 }
 
-// xyz: voxel-edge position (exact integers, so 16-bit is lossless), w: face index.
+// xyz: voxel-edge position (exact integers, so 16-bit is lossless), w: face index in
+// bits 0..2, and bits 3, 4, 5 set when x, y, z lies on the upper boundary of the chunk
+// the face belongs to.
 struct SurfaceIn {
     @location(0) packed: vec4<u32>,
 };
 
-// Terrain passes only what varies: the position, and the face direction unblended.
+// Terrain passes only what varies: the position, and per face (unblended) its direction,
+// its chunk's corner and where that chunk's brick sits in the atlas (x < 0: none).
 struct WorldOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) @interpolate(flat) face: u32,
+    @location(2) @interpolate(flat) chunk_origin: vec3<i32>,
+    @location(3) @interpolate(flat) brick: vec3<i32>,
 };
 
 @vertex
@@ -454,7 +461,18 @@ fn vs_world(in: SurfaceIn) -> WorldOut {
     let pos = vec3<f32>(in.packed.xyz);
     out.clip = globals.view_proj * vec4<f32>(pos, 1.0);
     out.world_pos = pos;
-    out.face = in.packed.w;
+    out.face = in.packed.w & 7u;
+    // A corner on the chunk's upper boundary belongs to it, not to the next chunk.
+    let upper = (vec3<u32>(in.packed.w) >> vec3<u32>(3u, 4u, 5u)) & vec3<u32>(1u);
+    let chunk = (in.packed.xyz - upper) >> vec3<u32>(5u);
+    out.chunk_origin = vec3<i32>(chunk * 32u);
+    let slot = textureLoad(chunk_slots, vec3<i32>(chunk.xzy), 0).r;
+    if (slot == 0u) {
+        out.brick = vec3<i32>(-1);
+    } else {
+        let s = slot - 1u;
+        out.brick = vec3<i32>(vec3<u32>(s & 63u, (s >> 6u) & 63u, s >> 12u)) * BRICK;
+    }
     return out;
 }
 
@@ -466,11 +484,21 @@ fn vs_shadow_world(in: SurfaceIn) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_world(in: WorldOut) -> @location(0) vec4<f32> {
     let normal = FACE_NORMAL[in.face];
-    // Half a voxel into the solid, so the sample stays on this cube at the face boundary.
-    let ip = vec3<i32>(floor(in.world_pos - normal * 0.5));
-    let voxel = load_voxel(ip);
-    let rgb = palette.colors[voxel].rgb;
-    let ao = ao_brightness(ip, normal, in.world_pos);
+    // Half a voxel into the solid, so the sample stays on this cube at the face boundary;
+    // kept inside the face's own chunk where a fragment lies exactly on its edge.
+    let local = clamp(
+        vec3<i32>(floor(in.world_pos - normal * 0.5)) - in.chunk_origin,
+        vec3<i32>(0),
+        vec3<i32>(31),
+    );
+    let ip = in.chunk_origin + local;
+    var rgb = palette.colors[0].rgb;
+    var ao = 1.0;
+    if (in.brick.x >= 0) {
+        let l = local + vec3<i32>(1);
+        rgb = palette.colors[brick_voxel(in.brick, l)].rgb;
+        ao = ao_brightness(in.brick, l, ip, normal, in.world_pos);
+    }
     return shade(srgb_to_linear(rgb * ao), normal, in.world_pos);
 }
 

@@ -115,36 +115,55 @@ impl GrowBuffer {
     }
 }
 
-/// Palette indices for the whole world, so a merged face can be coloured per voxel.
-/// A 3D texture keeps a voxel and its neighbours on the same cache line; the old
-/// storage-buffer indirection re-decoded a chunk slot for every one of those reads.
+/// Edge of a chunk's padded brick in the voxel atlas: the chunk plus a one-voxel border
+/// copied from its neighbours, so every read a terrain fragment makes (its own voxel and
+/// the eight around the open cell in front of it) comes from one brick.
+const BRICK: i32 = CHUNK + 2;
+const BRICK_VOLUME: usize = (BRICK * BRICK * BRICK) as usize;
+/// Bricks per axis of the atlas a slot can address: slot coordinates are packed six
+/// bits each into the chunk table.
+const ATLAS_GRID_MAX: i32 = 64;
+/// Bricks along x and y of the atlas once it has grown past its first few slots; it
+/// then grows along z, one 32x32 layer of bricks (about 40 MB) at a time.
+const ATLAS_LAYER: i32 = 32;
+
+/// Palette indices of the chunks that have a mesh, so a merged face can be coloured and
+/// shaded per voxel. Each resident chunk owns a slot in a 3D atlas holding its padded
+/// brick; a table with one texel per chunk says which slot (0: none). Memory follows the
+/// resident set rather than the world, and a fragment still reads one brick only.
 struct VoxelPool {
     layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    /// The bricks, stored (x, z, y) like a chunk's own memory order.
+    atlas: wgpu::Texture,
+    /// Size of `atlas` in bricks.
+    grid: IVec3,
+    /// One texel per chunk of the world, (x, z, y): 0, or 1 + the packed slot.
+    table: wgpu::Texture,
     palette_buf: wgpu::Buffer,
+    /// The world size the table was made for.
     size: IVec3,
-    /// Chunks that currently hold texels, so emptying one zeroes it and a fresh world does not.
-    uploaded: HashSet<IVec3>,
-    staging: Vec<u8>,
+    /// Slot of each chunk that has a brick.
+    slots: HashMap<IVec3, IVec3>,
+    free: Vec<IVec3>,
 }
 
 impl VoxelPool {
     fn new(device: &wgpu::Device) -> Self {
+        let volume = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("voxels"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                volume(0, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -155,6 +174,8 @@ impl VoxelPool {
                     },
                     count: None,
                 },
+                // Read once per vertex: every vertex of a face belongs to one chunk.
+                volume(2, wgpu::ShaderStages::VERTEX),
             ],
         });
         let palette_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -163,121 +184,263 @@ impl VoxelPool {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (texture, view) = Self::volume(device, 1, 1, 1);
-        let group = Self::bind(device, &layout, &view, &palette_buf);
+        let grid = IVec3::ONE;
+        let atlas = Self::atlas_texture(device, grid);
+        let table = Self::table_texture(device, IVec3::ONE);
+        let group = Self::bind(device, &layout, &atlas, &table, &palette_buf);
         Self {
             layout,
             group,
-            texture,
-            view,
+            atlas,
+            grid,
+            table,
             palette_buf,
             size: IVec3::ONE,
-            uploaded: HashSet::new(),
-            staging: Vec::new(),
+            slots: HashMap::new(),
+            free: vec![IVec3::ZERO],
         }
     }
 
-    fn volume(device: &wgpu::Device, width: u32, height: u32, depth: u32) -> (wgpu::Texture, wgpu::TextureView) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("voxels"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: depth },
+    fn volume(device: &wgpu::Device, label: &str, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
-        });
-        let view = texture.create_view(&Default::default());
-        (texture, view)
+        })
+    }
+
+    fn atlas_extent(grid: IVec3) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: (grid.x * BRICK) as u32,
+            height: (grid.y * BRICK) as u32,
+            depth_or_array_layers: (grid.z * BRICK) as u32,
+        }
+    }
+
+    fn atlas_texture(device: &wgpu::Device, grid: IVec3) -> wgpu::Texture {
+        Self::volume(device, "voxel atlas", Self::atlas_extent(grid), wgpu::TextureFormat::R8Uint)
+    }
+
+    fn table_texture(device: &wgpu::Device, size: IVec3) -> wgpu::Texture {
+        let extent = wgpu::Extent3d {
+            width: size.x as u32,
+            height: size.z as u32,
+            depth_or_array_layers: size.y as u32,
+        };
+        Self::volume(device, "chunk slots", extent, wgpu::TextureFormat::R32Uint)
     }
 
     fn bind(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        view: &wgpu::TextureView,
+        atlas: &wgpu::Texture,
+        table: &wgpu::Texture,
         palette: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
+        let atlas = atlas.create_view(&Default::default());
+        let table = table.create_view(&Default::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("voxels"),
             layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas) },
                 wgpu::BindGroupEntry { binding: 1, resource: palette.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&table) },
             ],
         })
     }
 
+    /// Bytes of GPU memory the atlas and the chunk table take.
+    fn gpu_bytes(&self) -> u64 {
+        let e = Self::atlas_extent(self.grid);
+        let atlas = e.width as u64 * e.height as u64 * e.depth_or_array_layers as u64;
+        atlas + self.size.x as u64 * self.size.y as u64 * self.size.z as u64 * 4
+    }
+
+    /// Forgets every brick and makes an all-empty table for a world of `size` chunks.
+    /// The atlas keeps its size: its slots are simply all free again.
     fn reset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: IVec3) {
-        let limit = device.limits().max_texture_dimension_3d;
-        let width = (size.x.max(1) * CHUNK) as u32;
-        let height = (size.z.max(1) * CHUNK) as u32;
-        let depth = (size.y.max(1) * CHUNK) as u32;
+        let limit = device.limits().max_texture_dimension_3d as i32;
+        let size = size.max(IVec3::ONE);
         assert!(
-            width <= limit && height <= limit && depth <= limit,
-            "world {width}x{depth}x{height} exceeds the 3D texture limit {limit}"
+            size.max_element() <= limit,
+            "world of {size} chunks exceeds the 3D texture limit {limit} of the chunk table"
         );
-        let (texture, view) = Self::volume(device, width, height, depth);
+        self.table = Self::table_texture(device, size);
         if device.features().contains(wgpu::Features::CLEAR_TEXTURE) {
             let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.clear_texture(&texture, &Default::default());
+            encoder.clear_texture(&self.table, &Default::default());
             queue.submit([encoder.finish()]);
         } else {
-            let row_pitch = (width as usize).next_multiple_of(TEXEL_ROW_ALIGN);
-            let zeros = vec![0u8; row_pitch * height as usize * depth as usize];
+            let row = (size.x as usize * 4).next_multiple_of(TEXEL_ROW_ALIGN);
+            let zeros = vec![0u8; row * size.z as usize * size.y as usize];
             queue.write_texture(
-                texture.as_image_copy(),
+                self.table.as_image_copy(),
                 &zeros,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(row_pitch as u32),
-                    rows_per_image: Some(height),
+                    bytes_per_row: Some(row as u32),
+                    rows_per_image: Some(size.z as u32),
                 },
-                wgpu::Extent3d { width, height, depth_or_array_layers: depth },
+                self.table.size(),
             );
         }
-        self.texture = texture;
-        self.view = view;
-        self.group = Self::bind(device, &self.layout, &self.view, &self.palette_buf);
         self.size = size;
-        self.uploaded.clear();
+        self.slots.clear();
+        self.free = Self::slots_between(IVec3::ZERO, self.grid);
+        self.group = Self::bind(device, &self.layout, &self.atlas, &self.table, &self.palette_buf);
     }
 
+    /// Slots of a `to` grid that are not in a `from` grid, the low ones handed out first.
+    fn slots_between(from: IVec3, to: IVec3) -> Vec<IVec3> {
+        let mut out = Vec::new();
+        for z in 0..to.z {
+            for y in 0..to.y {
+                for x in 0..to.x {
+                    let s = IVec3::new(x, y, z);
+                    if s.cmpge(from).any() {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Makes sure `more` chunks without a brick yet can get one, growing the atlas (and
+    /// copying what it holds on the GPU) when the free slots run short.
+    /// With `slack`, a growing atlas gets an eighth more room than asked for, so that
+    /// streaming does not grow it again a few frames later.
+    fn reserve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, more: usize, slack: bool) {
+        if self.free.len() >= more {
+            return;
+        }
+        let need = self.slots.len() + more;
+        let limit = (device.limits().max_texture_dimension_3d as i32 / BRICK).min(ATLAS_GRID_MAX);
+        let mut grid = self.grid;
+        while ((grid.x * grid.y * grid.z) as usize) < need {
+            if grid.x < ATLAS_LAYER || grid.y < ATLAS_LAYER {
+                // Small worlds: double the footprint until a layer is full size.
+                if grid.x <= grid.y { grid.x = (grid.x * 2).min(ATLAS_LAYER) } else { grid.y = (grid.y * 2).min(ATLAS_LAYER) }
+            } else if grid.z < limit {
+                let layers = need.div_ceil((grid.x * grid.y) as usize) as i32;
+                let layers = if slack { layers + layers / 8 } else { layers };
+                grid.z = layers.clamp(grid.z + 1, limit);
+            } else if grid.x < limit || grid.y < limit {
+                grid.x = (grid.x + ATLAS_LAYER / 2).min(limit);
+                grid.y = (grid.y + ATLAS_LAYER / 2).min(limit);
+            } else {
+                panic!("{need} resident chunks do not fit the voxel atlas ({} slots)", grid.x * grid.y * grid.z);
+            }
+        }
+        let atlas = Self::atlas_texture(device, grid);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(self.atlas.as_image_copy(), atlas.as_image_copy(), Self::atlas_extent(self.grid));
+        queue.submit([encoder.finish()]);
+        let mut added = Self::slots_between(self.grid, grid);
+        added.append(&mut self.free);
+        self.free = added;
+        self.atlas = atlas;
+        self.grid = grid;
+        self.group = Self::bind(device, &self.layout, &self.atlas, &self.table, &self.palette_buf);
+    }
+
+    fn set_table(&self, queue: &wgpu::Queue, chunk: IVec3, value: u32) {
+        let mut copy = self.table.as_image_copy();
+        copy.origin = wgpu::Origin3d { x: chunk.x as u32, y: chunk.z as u32, z: chunk.y as u32 };
+        queue.write_texture(
+            copy,
+            &value.to_le_bytes(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Drops a chunk's brick and frees its slot.
     fn free_chunk(&mut self, queue: &wgpu::Queue, chunk: IVec3) {
-        if self.uploaded.remove(&chunk) {
-            self.staging.clear();
-            self.staging.resize((CHUNK * CHUNK * CHUNK) as usize, 0);
-            self.write_chunk(queue, chunk, &self.staging);
+        if let Some(slot) = self.slots.remove(&chunk) {
+            self.set_table(queue, chunk, 0);
+            self.free.push(slot);
         }
     }
 
-    /// Copies one chunk into the volume. The chunk's bytes are already x, then z, then y,
-    /// which is the texture's own row order, so they go up as they are: `write_texture`
-    /// (unlike a buffer copy) takes rows of any length and pads them itself.
-    fn upload(&mut self, queue: &wgpu::Queue, chunk: IVec3, voxels: &[u8]) {
-        self.write_chunk(queue, chunk, voxels);
-        self.uploaded.insert(chunk);
-    }
-
-    fn write_chunk(&self, queue: &wgpu::Queue, chunk: IVec3, data: &[u8]) {
-        let mut copy = self.texture.as_image_copy();
-        copy.origin = wgpu::Origin3d {
-            x: (chunk.x * CHUNK) as u32,
-            y: (chunk.z * CHUNK) as u32,
-            z: (chunk.y * CHUNK) as u32,
+    /// Writes a chunk's padded brick (from [`fill_brick`]) into its slot, taking a free
+    /// one if it has none; [`reserve`](Self::reserve) must have made room.
+    fn upload(&mut self, queue: &wgpu::Queue, chunk: IVec3, brick: &[u8]) {
+        let slot = match self.slots.get(&chunk) {
+            Some(&slot) => slot,
+            None => {
+                let slot = self.free.pop().expect("voxel atlas slots were reserved");
+                self.slots.insert(chunk, slot);
+                let packed = slot.x | slot.y << 6 | slot.z << 12;
+                self.set_table(queue, chunk, 1 + packed as u32);
+                slot
+            }
         };
+        let mut copy = self.atlas.as_image_copy();
+        let at = slot * BRICK;
+        copy.origin = wgpu::Origin3d { x: at.x as u32, y: at.y as u32, z: at.z as u32 };
         queue.write_texture(
             copy,
-            data,
+            brick,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(CHUNK as u32),
-                rows_per_image: Some(CHUNK as u32),
+                bytes_per_row: Some(BRICK as u32),
+                rows_per_image: Some(BRICK as u32),
             },
-            wgpu::Extent3d { width: CHUNK as u32, height: CHUNK as u32, depth_or_array_layers: CHUNK as u32 },
+            wgpu::Extent3d { width: BRICK as u32, height: BRICK as u32, depth_or_array_layers: BRICK as u32 },
         );
     }
+}
+
+/// A chunk's voxels with a one-voxel border from its 26 neighbours (zero outside the
+/// world), as rows of x, then z, then y: padded voxel (x, y, z) is at
+/// `x + BRICK * (z + BRICK * y)` and is world voxel `chunk * CHUNK - 1 + (x, y, z)`.
+fn fill_brick(world: &World, chunk: IVec3) -> Box<[u8]> {
+    let mut out = vec![0u8; BRICK_VOLUME].into_boxed_slice();
+    let mut near: [[[Option<&[u8; (CHUNK * CHUNK * CHUNK) as usize]>; 3]; 3]; 3] = Default::default();
+    for (dy, plane) in near.iter_mut().enumerate() {
+        for (dz, row) in plane.iter_mut().enumerate() {
+            for (dx, c) in row.iter_mut().enumerate() {
+                *c = world.chunk_voxels(chunk + IVec3::new(dx as i32 - 1, dy as i32 - 1, dz as i32 - 1));
+            }
+        }
+    }
+    // Padded index 0 is the neighbour's last voxel, 1..=CHUNK this chunk's, CHUNK + 1 the next one's first.
+    let split = |p: i32| -> (usize, i32) {
+        match p {
+            0 => (0, CHUNK - 1),
+            p if p <= CHUNK => (1, p - 1),
+            _ => (2, 0),
+        }
+    };
+    let n = CHUNK as usize;
+    for py in 0..BRICK {
+        let (ny, ly) = split(py);
+        for pz in 0..BRICK {
+            let (nz, lz) = split(pz);
+            let src = (CHUNK * (lz + CHUNK * ly)) as usize;
+            let dst = (BRICK * (pz + BRICK * py)) as usize;
+            let row = &mut out[dst..dst + BRICK as usize];
+            if let Some(v) = near[ny][nz][0] {
+                row[0] = v[src + n - 1];
+            }
+            if let Some(v) = near[ny][nz][1] {
+                row[1..=n].copy_from_slice(&v[src..src + n]);
+            }
+            if let Some(v) = near[ny][nz][2] {
+                row[n + 1] = v[src];
+            }
+        }
+    }
+    out
 }
 
 /// Outward normals of the six face directions, in the order of `SurfaceMesh::face_start`.
@@ -307,9 +470,18 @@ struct ChunkMesh {
     rendered_voxels: usize,
 }
 
+/// A chunk as [`build_chunk`] made it: its surface, and its padded brick when it has one.
+struct BuiltChunk {
+    mesh: Option<ChunkMesh>,
+    brick: Option<Box<[u8]>>,
+}
+
 /// Meshes one chunk and packs it for the GPU; `None` when it has no faces.
-/// Pure, so many chunks can be built on several threads at once.
-fn build_chunk(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
+///
+/// A vertex's fourth component is the face index, plus bit 3, 4 or 5 when its x, y or z
+/// lies on the chunk's upper boundary: from any vertex of a face, the shader then knows
+/// which chunk (and so which brick) the face belongs to.
+fn build_chunk_mesh(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
     let mesh: SurfaceMesh = mesh_chunk_surface(world, chunk);
     if mesh.indices.is_empty() {
         return None;
@@ -326,11 +498,15 @@ fn build_chunk(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
                 (v.pos[1] as i32 + origin.y) as u16,
                 (v.pos[2] as i32 + origin.z) as u16,
             ];
+            let mut upper = 0u16;
             for a in 0..3 {
                 min[a] = min[a].min(p[a]);
                 max[a] = max[a].max(p[a]);
+                if p[a] as i32 == origin[a] + CHUNK {
+                    upper |= 8 << a;
+                }
             }
-            [p[0], p[1], p[2], v.normal as u16]
+            [p[0], p[1], p[2], v.normal as u16 | upper]
         })
         .collect();
     // Counting sort of each direction's triangles by plane (all three corners share it).
@@ -359,17 +535,23 @@ fn build_chunk(world: &World, chunk: IVec3) -> Option<ChunkMesh> {
     Some(ChunkMesh { vertices, indices, planes, min, max, rendered_voxels: mesh.rendered_voxels })
 }
 
+/// A chunk's mesh and, when it has faces, its padded brick. Pure, so many chunks can be
+/// built on several threads at once.
+fn build_chunk(world: &World, chunk: IVec3) -> BuiltChunk {
+    let mesh = build_chunk_mesh(world, chunk);
+    let brick = mesh.as_ref().map(|_| fill_brick(world, chunk));
+    BuiltChunk { mesh, brick }
+}
+
 /// Builds the given chunks, spread over all cores when there is more than one.
-/// `alongside` runs on the calling thread meanwhile.
-fn build_chunks(world: &World, chunks: &[IVec3], alongside: impl FnOnce()) -> Vec<Option<ChunkMesh>> {
+fn build_chunks(world: &World, chunks: &[IVec3]) -> Vec<BuiltChunk> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(chunks.len());
     if threads <= 1 {
-        alongside();
         return chunks.iter().map(|&c| build_chunk(world, c)).collect();
     }
     let next = AtomicUsize::new(0);
-    let mut out: Vec<Option<ChunkMesh>> = (0..chunks.len()).map(|_| None).collect();
+    let mut out: Vec<BuiltChunk> = (0..chunks.len()).map(|_| BuiltChunk { mesh: None, brick: None }).collect();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
@@ -384,7 +566,6 @@ fn build_chunks(world: &World, chunks: &[IVec3], alongside: impl FnOnce()) -> Ve
                 })
             })
             .collect();
-        alongside();
         for worker in workers {
             for (i, mesh) in worker.join().expect("chunk meshing thread panicked") {
                 out[i] = mesh;
@@ -633,7 +814,13 @@ fn redraw_shadow_rects(
     (clear, shadow, globals): (&wgpu::RenderPipeline, &wgpu::RenderPipeline, &wgpu::BindGroup),
     stats: &mut DrawStats,
 ) {
+    if rects.is_empty() {
+        return;
+    }
     let mut ranges = Vec::new();
+    // Where each cluster can land, worked out once for all the rectangles.
+    let reach: Vec<(TexelRect, &Cluster)> =
+        clusters.values().filter_map(|c| light_rect(light, c.min, c.max).map(|r| (r, c))).collect();
     for rect in rects {
         pass.set_scissor_rect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
         pass.set_pipeline(clear);
@@ -641,10 +828,7 @@ fn redraw_shadow_rects(
         pass.set_pipeline(shadow);
         pass.set_bind_group(0, globals, &[]);
         stats.draw_calls += 1;
-        for c in clusters.values() {
-            if !light_rect(light, c.min, c.max).is_some_and(|r| rects_overlap(&r, rect)) {
-                continue;
-            }
+        for &(_, c) in reach.iter().filter(|(r, _)| rects_overlap(r, rect)) {
             // Chunk layers along each axis holding a chunk that can reach the rectangle.
             let mut layers = [[false; CLUSTER as usize]; 3];
             for m in &c.members {
@@ -691,20 +875,36 @@ fn rects_overlap(a: &TexelRect, b: &TexelRect) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
-/// Joins overlapping rectangles until none overlap, so no texel is redrawn twice.
+fn rect_area(r: &TexelRect) -> u64 {
+    (r[2] - r[0]) as u64 * (r[3] - r[1]) as u64
+}
+
+/// Joins overlapping rectangles wherever their union is no larger than the two of them
+/// apart, so few texels are redrawn twice without a ring of streamed-in chunks turning
+/// into one box around the whole ring. Rectangles left overlapping are still right: each
+/// is cleared and gets everything that can land in it redrawn.
 fn merge_rects(mut rects: Vec<TexelRect>) -> Vec<TexelRect> {
-    'again: loop {
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                if rects_overlap(&rects[i], &rects[j]) {
-                    let b = rects.swap_remove(j);
-                    let a = &mut rects[i];
-                    *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                    continue 'again;
+    loop {
+        let mut changed = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let union = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                if rects_overlap(&a, &b) && rect_area(&union) <= rect_area(&a) + rect_area(&b) {
+                    rects[i] = union;
+                    rects.swap_remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
                 }
             }
+            i += 1;
         }
-        return rects;
+        if !changed {
+            return rects;
+        }
     }
 }
 
@@ -820,6 +1020,14 @@ pub(crate) struct Renderer {
     last_draw: DrawStats,
     /// Time the last `remesh` spent on uploads and cluster merging, after meshing.
     last_merge_ms: f64,
+    /// Chunks the last terrain update built.
+    last_built: usize,
+    /// Cluster columns (x, z in clusters) whose chunks' meshes and bricks are resident.
+    /// Terrain comes and goes a whole cluster column at a time, so a cluster is merged
+    /// once when it streams in and simply dropped when it is evicted.
+    columns: HashSet<(i32, i32)>,
+    /// Camera column and load radius around which every column is resident.
+    settled: Option<(i32, i32, i32)>,
 }
 
 /// Names of the timed passes, in the order of [`FrameProfile::passes`].
@@ -837,6 +1045,8 @@ struct DrawStats {
     visible_triangles: u64,
     shadow_triangles: u64,
     draw_calls: u32,
+    /// The whole world shadow map was redrawn at once (a new world or a light that jumped).
+    full_shadow: bool,
 }
 
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
@@ -850,6 +1060,34 @@ fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::Bi
         },
         count: None,
     }
+}
+
+/// The cluster column (x, z in clusters) a chunk belongs to.
+fn column_of(chunk: IVec3) -> (i32, i32) {
+    (chunk.x >> CLUSTER_SHIFT, chunk.z >> CLUSTER_SHIFT)
+}
+
+/// True when the centre of any chunk column of cluster column `column` is within
+/// `radius_chunks` of `eye` on the ground plane.
+fn cluster_column_within(column: (i32, i32), eye: Vec3, radius_chunks: i32) -> bool {
+    if radius_chunks < 0 {
+        return false;
+    }
+    // The chunk column nearest the eye, clamped into the cluster column.
+    let near = |c: i32, e: f32| ((e / CHUNK as f32).floor() as i32).clamp(c << CLUSTER_SHIFT, (c << CLUSTER_SHIFT) + CLUSTER - 1);
+    chunk_xz_within(IVec3::new(near(column.0, eye.x), 0, near(column.1, eye.z)), eye, radius_chunks)
+}
+
+/// True when `chunk`'s centre is within `radius_chunks` of `eye` on the ground plane.
+fn chunk_xz_within(chunk: IVec3, eye: Vec3, radius_chunks: i32) -> bool {
+    if radius_chunks < 0 {
+        return false;
+    }
+    let reach = radius_chunks as f32 * CHUNK as f32;
+    let centre = (chunk * CHUNK).as_vec3() + Vec3::splat(CHUNK as f32 * 0.5);
+    let dx = centre.x - eye.x;
+    let dz = centre.z - eye.z;
+    dx * dx + dz * dz <= reach * reach
 }
 
 impl Renderer {
@@ -1316,6 +1554,9 @@ impl Renderer {
             timing: None,
             last_draw: DrawStats::default(),
             last_merge_ms: 0.0,
+            last_built: 0,
+            columns: HashSet::new(),
+            settled: None,
         }
     }
 
@@ -1407,17 +1648,14 @@ impl Renderer {
         self.targets = Some(Targets { color, depth, haze_inputs, width, height });
     }
 
-    /// Rebuilds the meshes of up to `max` chunks whose voxels changed.
+    /// Rebuilds the meshes of up to `max` chunks whose voxels changed, among the chunks
+    /// that are resident (all of them after [`remesh_all`](Self::remesh_all)).
     /// Spreading this over frames is what keeps a big blast from stalling the game.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn remesh(&mut self, world: &mut World, _palette: &Palette, max: usize) {
-        let chunks = world.take_dirty(max);
-        let meshes = build_chunks(world, &chunks, || {});
-        let start = std::time::Instant::now();
-        for (chunk, mesh) in chunks.into_iter().zip(meshes) {
-            self.apply_chunk(world, chunk, mesh);
-        }
-        self.flush_clusters();
-        self.last_merge_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let chunks: Vec<IVec3> =
+            world.take_dirty(max).into_iter().filter(|&c| self.columns.contains(&column_of(c))).collect();
+        self.build(world, &chunks);
     }
 
     pub fn rendered_chunk_voxels(&self) -> usize {
@@ -1426,56 +1664,232 @@ impl Renderer {
 
     /// Throws away all chunk meshes and builds every one from scratch,
     /// leaving the world's change tracking alone.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn remesh_all(&mut self, world: &World, _palette: &Palette) {
+        self.discard_chunk_meshes(world);
+        let size = world.size_chunks();
+        let mut chunks = Vec::new();
+        for z in 0..size.z {
+            for x in 0..size.x {
+                self.columns.insert(column_of(IVec3::new(x, 0, z)));
+                chunks.extend((0..size.y).map(|y| IVec3::new(x, y, z)).filter(|&c| !world.chunk_is_empty(c)));
+            }
+        }
+        self.build(world, &chunks);
+        // A new world's shadow map is drawn whole; no rectangles needed.
+        self.shadow_chunks.clear();
+    }
+
+    /// The window's per-frame terrain step, shared with [`profile`]: a replaced world
+    /// (`engine.full_remesh`) builds the neighbourhood of the camera at once; otherwise a
+    /// few edited chunks are rebuilt and the chunks the camera has come near stream in.
+    pub(crate) fn prepare(&mut self, engine: &mut Engine) {
+        use crate::app::{MESH_EVICT_CHUNKS, MESH_LOAD_CHUNKS, REMESH_PER_FRAME, STREAM_PER_FRAME};
+        let reset = std::mem::take(&mut engine.full_remesh);
+        self.retain_near(
+            &mut engine.world,
+            &engine.palette,
+            engine.camera.pos,
+            MESH_LOAD_CHUNKS,
+            MESH_EVICT_CHUNKS,
+            if reset { 0 } else { REMESH_PER_FRAME },
+            if reset { usize::MAX } else { STREAM_PER_FRAME },
+            reset,
+        );
+        engine.set_rendered_chunk_voxels(self.rendered_chunk_voxels());
+    }
+
+    /// Keeps meshes, GPU cluster buffers and voxel bricks only for chunks near `eye`.
+    ///
+    /// `load_chunks` is how far (in chunks, measured on x/z) missing terrain is
+    /// built. `evict_chunks` is farther, so a chunk is not dropped the instant
+    /// it crosses the load radius. On `reset` every mesh is thrown away first
+    /// — the world was replaced — and the whole neighbourhood is built.
+    /// Otherwise at most `dirty_budget` edited chunks and `stream_budget` newly
+    /// entered chunks are built (a column of chunks is never split, so the
+    /// stream budget can be passed by part of one column). Edited chunks outside
+    /// the resident neighbourhood leave the dirty queue without a mesh; they are
+    /// built from the current voxels when the camera comes back.
+    ///
+    /// Chunks that stream in or are evicted change what casts shadows; they go
+    /// to the shadow map through the same partial update as edits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retain_near(
+        &mut self,
+        world: &mut World,
+        _palette: &Palette,
+        eye: Vec3,
+        load_chunks: i32,
+        evict_chunks: i32,
+        dirty_budget: usize,
+        stream_budget: usize,
+        reset: bool,
+    ) {
+        if reset {
+            self.load_around(world, eye, load_chunks);
+            // The neighbourhood is built from the voxels as they are now. Drop the
+            // launch backlog so later frames do not mesh the rest of the map.
+            world.take_dirty(usize::MAX);
+            // Moving keeps chunks out to the evict radius, and the camera may move away
+            // from the world's edge: make room for a whole evict disc of terrain like this
+            // now rather than grow the atlas (a copy of all of it) while the camera moves.
+            // Whole cluster columns stay while any of their chunk columns is in reach: half
+            // a cluster more on average.
+            let size = world.size_chunks();
+            let reach = (evict_chunks.max(load_chunks).max(0) + CLUSTER / 2) as f64;
+            let disc = (std::f64::consts::PI * reach * reach).min((size.x * size.z) as f64);
+            let columns = self.columns.len().max(1) * (CLUSTER * CLUSTER) as usize;
+            let per_column = self.voxels.slots.len() as f64 / columns as f64;
+            let more = ((disc * per_column).ceil() as usize).saturating_sub(self.voxels.slots.len());
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            self.voxels.reserve(&device, &queue, more, false);
+            return;
+        }
+        self.evict_beyond(world, eye, evict_chunks);
+        let mut chunks: Vec<IVec3> =
+            world.take_dirty(dirty_budget).into_iter().filter(|&c| self.columns.contains(&column_of(c))).collect();
+        self.stream_missing(world, eye, load_chunks, stream_budget, &mut chunks);
+        self.build(world, &chunks);
+    }
+
+    /// Throws everything away and builds the terrain within `load_chunks` of `eye` from
+    /// the voxels as they are, leaving the world's change tracking alone.
+    fn load_around(&mut self, world: &World, eye: Vec3, load_chunks: i32) {
+        self.discard_chunk_meshes(world);
+        let mut chunks = Vec::new();
+        self.stream_missing(world, eye, load_chunks, usize::MAX, &mut chunks);
+        self.build(world, &chunks);
+        // A new world's shadow map is drawn whole; no rectangles needed.
+        self.shadow_chunks.clear();
+    }
+
+    /// Forgets every chunk, ready for `world` (which may have a different size).
+    fn discard_chunk_meshes(&mut self, world: &World) {
         self.chunk_meshes.clear();
         self.clusters.clear();
         self.dirty_clusters.clear();
         self.shadow_chunks.clear();
+        self.columns.clear();
+        self.settled = None;
         self.chunk_rendered_voxels = 0;
         self.shadow_dirty = true;
+        self.rebuild = None;
         let device = self.device.clone();
         let queue = self.queue.clone();
         self.voxels.reset(&device, &queue, world.size_chunks());
-        let size = world.size_chunks();
-        let mut chunks = Vec::new();
-        for y in 0..size.y {
-            for z in 0..size.z {
-                for x in 0..size.x {
-                    let chunk = IVec3::new(x, y, z);
-                    if world.chunk_voxels(chunk).is_some() {
-                        chunks.push(chunk);
+    }
+
+    /// Drops the meshes and bricks of cluster columns that have no chunk column whose
+    /// centre is within `evict_chunks` of `eye`.
+    fn evict_beyond(&mut self, world: &World, eye: Vec3, evict_chunks: i32) {
+        let stale: Vec<(i32, i32)> =
+            self.columns.iter().copied().filter(|&c| !cluster_column_within(c, eye, evict_chunks)).collect();
+        for (x, z) in stale {
+            self.columns.remove(&(x, z));
+            for y in 0..(world.size_chunks().y + CLUSTER - 1) >> CLUSTER_SHIFT {
+                let cc = IVec3::new(x, y, z);
+                self.clusters.remove(&cc);
+                self.dirty_clusters.remove(&cc);
+                let base = cc << CLUSTER_SHIFT;
+                for i in 0..CLUSTER * CLUSTER * CLUSTER {
+                    let chunk = base + IVec3::new(i % CLUSTER, i / (CLUSTER * CLUSTER), (i / CLUSTER) % CLUSTER);
+                    self.voxels.free_chunk(&self.queue, chunk);
+                    if let Some(old) = self.chunk_meshes.remove(&chunk) {
+                        self.chunk_rendered_voxels -= old.rendered_voxels;
+                        self.shadow_chunks.push(chunk);
                     }
                 }
             }
         }
-        // The voxel volume goes up while the other cores mesh.
-        let voxel_pool = &mut self.voxels;
-        let meshes = build_chunks(world, &chunks, || {
-            for &chunk in &chunks {
-                if let Some(voxels) = world.chunk_voxels(chunk) {
-                    voxel_pool.upload(&queue, chunk, voxels.as_slice());
-                }
-            }
-        });
-        for (chunk, mesh) in chunks.into_iter().zip(meshes) {
-            if let Some(mesh) = mesh {
-                self.chunk_rendered_voxels += mesh.rendered_voxels;
-                self.chunk_meshes.insert(chunk, mesh);
-                self.dirty_clusters.insert(chunk >> CLUSTER_SHIFT);
-            }
-        }
-        self.flush_clusters();
-        self.shadow_chunks.clear();
     }
 
-    /// Takes a chunk's fresh mesh (built by [`build_chunk`]) and its voxels.
-    fn apply_chunk(&mut self, world: &World, chunk: IVec3, mesh: Option<ChunkMesh>) {
-        match world.chunk_voxels(chunk) {
-            Some(voxels) => self.voxels.upload(&self.queue, chunk, voxels.as_slice()),
+    /// Queues the non-empty chunks of cluster columns that reach inside `load_chunks` and
+    /// are not resident yet, a whole cluster column at a time, until `budget` chunks are
+    /// queued (one cluster column may go past it). Nearer rings come first so the ground
+    /// under the camera appears before the horizon.
+    fn stream_missing(&mut self, world: &World, eye: Vec3, load_chunks: i32, budget: usize, out: &mut Vec<IVec3>) {
+        if budget == 0 || load_chunks < 0 {
+            return;
+        }
+        let size = world.size_chunks();
+        let cx = (eye.x / CHUNK as f32).floor() as i32;
+        let cz = (eye.z / CHUNK as f32).floor() as i32;
+        // Columns inside the load radius are never evicted (they are well inside the evict
+        // radius), so once everything around this column is in, nothing is missing until
+        // the camera moves to another column.
+        if self.settled == Some((cx, cz, load_chunks)) {
+            return;
+        }
+        let mut queued = 0;
+        for ring in 0..=load_chunks {
+            let outer = ring * ring;
+            let inner = if ring == 0 { -1 } else { (ring - 1) * (ring - 1) };
+            for dz in -ring..=ring {
+                for dx in -ring..=ring {
+                    let d2 = dx * dx + dz * dz;
+                    if d2 > outer || d2 <= inner {
+                        continue;
+                    }
+                    let (x, z) = (cx + dx, cz + dz);
+                    if x < 0 || z < 0 || x >= size.x || z >= size.z {
+                        continue;
+                    }
+                    let column = column_of(IVec3::new(x, 0, z));
+                    if self.columns.contains(&column) {
+                        continue;
+                    }
+                    if queued >= budget {
+                        return;
+                    }
+                    self.columns.insert(column);
+                    let base = IVec3::new(column.0, 0, column.1) << CLUSTER_SHIFT;
+                    for y in 0..size.y {
+                        for i in 0..CLUSTER * CLUSTER {
+                            let chunk = base + IVec3::new(i % CLUSTER, y, i / CLUSTER);
+                            if !world.chunk_is_empty(chunk) {
+                                out.push(chunk);
+                                queued += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.settled = Some((cx, cz, load_chunks));
+    }
+
+    /// Meshes `chunks` on all cores and takes the results: new and changed surfaces go
+    /// into their clusters and the shadow map, bricks into the voxel atlas.
+    fn build(&mut self, world: &World, chunks: &[IVec3]) {
+        self.last_built = chunks.len();
+        if chunks.is_empty() {
+            self.last_merge_ms = 0.0;
+            return;
+        }
+        let built = build_chunks(world, chunks);
+        let start = std::time::Instant::now();
+        let new_bricks =
+            chunks.iter().zip(&built).filter(|(c, b)| b.brick.is_some() && !self.voxels.slots.contains_key(c)).count();
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        self.voxels.reserve(&device, &queue, new_bricks, true);
+        for (&chunk, b) in chunks.iter().zip(built) {
+            self.apply_chunk(chunk, b);
+        }
+        self.flush_clusters();
+        self.last_merge_ms = start.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    /// Takes a chunk's fresh mesh and brick (built by [`build_chunk`]).
+    fn apply_chunk(&mut self, chunk: IVec3, built: BuiltChunk) {
+        match &built.brick {
+            Some(brick) => self.voxels.upload(&self.queue, chunk, brick),
             None => self.voxels.free_chunk(&self.queue, chunk),
         }
-        let old = match mesh {
-            // Neighbours of an edit are often queued without their own faces changing.
+        let old = match built.mesh {
+            // Neighbours of an edit are often queued without their own faces changing
+            // (their brick border may still have, and went up above).
             Some(mesh) if self.chunk_meshes.get(&chunk) == Some(&mesh) => return,
             Some(mesh) => {
                 self.chunk_rendered_voxels += mesh.rendered_voxels;
@@ -1829,13 +2243,20 @@ impl Renderer {
         let lit = faces_lit(if rebuild_world { lighting.shadow_dir } else { self.baked_dir.unwrap_or(lighting.shadow_dir) });
         let edits = std::mem::take(&mut self.shadow_chunks);
         let chunk_rects = |light: &Mat4, chunks: &[IVec3]| -> Vec<TexelRect> {
-            let size = Vec3::splat(CHUNK as f32);
+            // The chunks of one column first become one box: they stack, so its
+            // rectangle is hardly bigger than theirs put together.
+            let mut columns: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+            for c in chunks {
+                let span = columns.entry((c.x, c.z)).or_insert((c.y, c.y));
+                *span = (span.0.min(c.y), span.1.max(c.y));
+            }
             merge_rects(
-                chunks
-                    .iter()
-                    .filter_map(|c| {
-                        let min = (*c * CHUNK).as_vec3();
-                        light_rect(light, min, min + size)
+                columns
+                    .into_iter()
+                    .filter_map(|((x, z), (y0, y1))| {
+                        let min = (IVec3::new(x, y0, z) * CHUNK).as_vec3();
+                        let max = (IVec3::new(x + 1, y1 + 1, z + 1) * CHUNK).as_vec3();
+                        light_rect(light, min, max)
                     })
                     .collect(),
             )
@@ -1851,6 +2272,7 @@ impl Renderer {
             None => Vec::new(),
         };
         let baked_pass = rebuild_world || !shadow_rects.is_empty();
+        stats.full_shadow = rebuild_world;
         let rebuild_pass = self.rebuild.is_some();
         let world_shadow_changed = baked_pass || rebuild_done;
         // One timer around both passes when both run.
@@ -2102,7 +2524,8 @@ impl Renderer {
 pub struct FrameProfile {
     /// The caller's `tick` (game update and effects).
     pub update: f64,
-    /// Re-meshing changed chunks and uploading them.
+    /// The window's terrain step: re-meshing edited chunks, streaming chunks in and out
+    /// around the camera, and uploading them.
     pub remesh: f64,
     /// The part of `remesh` after meshing: voxel uploads and cluster re-merging.
     pub merge: f64,
@@ -2115,15 +2538,26 @@ pub struct FrameProfile {
     pub visible_triangles: u64,
     pub shadow_triangles: u64,
     pub draw_calls: u32,
+    /// Chunks built by the terrain step (edited and streamed in).
+    pub built_chunks: usize,
+    /// Chunks with a mesh after the frame.
+    pub resident_chunks: usize,
+    /// The whole world shadow map was redrawn this frame rather than patched.
+    pub full_shadow: bool,
 }
 
 /// What [`profile`] measured.
 #[derive(Clone, Debug, Default)]
 pub struct ProfileReport {
-    /// Meshing and uploading the whole world before the first frame, in milliseconds.
+    /// Meshing and uploading the terrain around the camera before the first frame, in
+    /// milliseconds (the whole world when it is smaller than the load radius).
     pub remesh_all: f64,
+    /// Triangles, clusters and chunks resident after that first build.
     pub world_triangles: u64,
     pub clusters: usize,
+    pub resident_chunks: usize,
+    /// GPU memory of the voxel atlas and its chunk table after that first build, in bytes.
+    pub voxel_bytes: u64,
     /// False when the GPU cannot time passes; `FrameProfile::passes` is then all zero.
     pub gpu_pass_times: bool,
     pub frames: Vec<FrameProfile>,
@@ -2137,9 +2571,11 @@ impl ProfileReport {
         let n = self.frames.len().max(1) as f64;
         let _ = writeln!(
             out,
-            "world: {} triangles in {} clusters, meshed in {:.0} ms; {} frames",
+            "terrain: {} triangles in {} clusters, {} chunks, voxel atlas {:.1} MB, meshed in {:.0} ms; {} frames",
             self.world_triangles,
             self.clusters,
+            self.resident_chunks,
+            self.voxel_bytes as f64 / (1 << 20) as f64,
             self.remesh_all,
             self.frames.len()
         );
@@ -2168,6 +2604,10 @@ impl ProfileReport {
         row("visible Mtris", &|f| f.visible_triangles as f64 / 1e6);
         row("shadow Mtris", &|f| f.shadow_triangles as f64 / 1e6);
         row("draw calls", &|f| f.draw_calls as f64);
+        row("chunks built", &|f| f.built_chunks as f64);
+        row("chunks resident", &|f| f.resident_chunks as f64);
+        let full = self.frames.iter().filter(|f| f.full_shadow).count();
+        let _ = writeln!(out, "whole shadow map redrawn in {full} of {} frames", self.frames.len());
         let mean_total = self.frames.iter().map(|f| f.total).sum::<f64>() / n;
         let _ = writeln!(out, "mean {:.1} fps", 1000.0 / mean_total.max(1e-9));
         out
@@ -2175,7 +2615,8 @@ impl ProfileReport {
 }
 
 /// Runs `frames` frames offscreen at the given size the way the window loop does
-/// (`tick`, re-mesh a few chunks, draw) and times each part, waiting for the GPU after
+/// (`tick`, the window's terrain step — edits and streaming around the camera — then
+/// draw) and times each part, waiting for the GPU after
 /// every frame. `tick` gets the frame number and should run the game update and
 /// `step_effects`. `None` if no GPU is available.
 pub fn profile(
@@ -2231,14 +2672,15 @@ pub fn profile(
     let view = target.create_view(&Default::default());
 
     let start = Instant::now();
-    renderer.remesh_all(&engine.world, &engine.palette);
-    engine.world.take_dirty(usize::MAX);
-    engine.full_remesh = false;
+    engine.full_remesh = true;
+    renderer.prepare(engine);
     let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
     let mut report = ProfileReport {
         remesh_all: ms(start),
         world_triangles: renderer.clusters.values().map(Cluster::triangles).sum(),
         clusters: renderer.clusters.len(),
+        resident_chunks: renderer.chunk_meshes.len(),
+        voxel_bytes: renderer.voxels.gpu_bytes(),
         gpu_pass_times: renderer.timing.is_some(),
         frames: Vec::with_capacity(frames),
     };
@@ -2248,11 +2690,7 @@ pub fn profile(
         tick(engine, i);
         let update = ms(start);
         let mark = Instant::now();
-        if std::mem::take(&mut engine.full_remesh) {
-            renderer.remesh_all(&engine.world, &engine.palette);
-            engine.world.take_dirty(usize::MAX);
-        }
-        renderer.remesh(&mut engine.world, &engine.palette, crate::app::REMESH_PER_FRAME);
+        renderer.prepare(engine);
         let remesh = ms(mark);
         let mark = Instant::now();
         renderer.draw(engine, &view);
@@ -2284,6 +2722,9 @@ pub fn profile(
                 visible_triangles: renderer.last_draw.visible_triangles,
                 shadow_triangles: renderer.last_draw.shadow_triangles,
                 draw_calls: renderer.last_draw.draw_calls,
+                built_chunks: renderer.last_built,
+                resident_chunks: renderer.chunk_meshes.len(),
+                full_shadow: renderer.last_draw.full_shadow,
             });
         }
     }
@@ -2291,13 +2732,16 @@ pub fn profile(
 }
 
 /// Draws the engine's current state without a window and returns the picture as
-/// RGBA pixels, top row first. For tests and screenshots; `None` if no GPU is available.
+/// RGBA pixels, top row first. Like the window, it builds the terrain within the load
+/// radius of the camera (all of it for a world smaller than that). For tests and
+/// screenshots; `None` if no GPU is available.
 pub fn snapshot(engine: &Engine, width: u32, height: u32) -> Option<Vec<[u8; 4]>> {
     if width == 0 || height == 0 {
         return None;
     }
     let mut renderer = offscreen_renderer()?;
-    renderer.remesh_all(&engine.world, &engine.palette);
+    // The terrain the window would have around the camera: all of a small world.
+    renderer.load_around(&engine.world, engine.camera.pos, crate::app::MESH_LOAD_CHUNKS);
     capture(&mut renderer, engine, width, height)
 }
 
@@ -2678,6 +3122,222 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
         save_bmp(&dir.join("drifted-sun.bmp"), w, h, &done).unwrap();
         assert_same(2, "after the sun drifted", w, &done, &fresh);
+    }
+
+    /// How many pixels differ by more than 2 in a channel.
+    fn pixels_off(got: &[[u8; 4]], want: &[[u8; 4]]) -> usize {
+        (0..want.len()).filter(|&p| (0..3).any(|c| want[p][c].abs_diff(got[p][c]) > 2)).count()
+    }
+
+    /// A random lump of four colours in the box `[min, min + 16)`, under a roof that keeps
+    /// the whole scene in shade: the picture then depends on colours and corner darkening
+    /// only, not on where the shadow map's texels happen to fall.
+    fn lump_world(min: IVec3) -> Engine {
+        let mut e = Engine::new(&Config { world_chunks: IVec3::new(4, 3, 4), ..Config::default() });
+        e.crosshair = false;
+        e.show_fps = false;
+        e.haze = 0.0;
+        e.palette.set(1, [90, 150, 70], 1);
+        e.palette.set(2, [200, 70, 60], 1);
+        e.palette.set(3, [80, 90, 200], 1);
+        e.palette.set(4, [220, 200, 90], 1);
+        fill(&mut e, min + IVec3::new(-24, 50, -24), min + IVec3::new(40, 51, 40), 1);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    if seed % 100 < 45 {
+                        e.world.set(min + IVec3::new(x, y, z), 1 + (seed >> 32) as u8 % 4);
+                    }
+                }
+            }
+        }
+        e.sun_dir = Vec3::new(0.2, 1.0, 0.1);
+        e
+    }
+
+    /// The lump straddling the corner where eight chunks meet must look exactly like the
+    /// same lump inside one chunk: colours come from the right brick and the corner
+    /// darkening reads the borders, edges and corners copied from the neighbours.
+    #[test]
+    fn chunk_borders_shade_like_chunk_interiors() {
+        let (w, h) = (480u32, 270u32);
+        // Not on whole voxels, so no fragment lands exactly on a voxel edge, where the
+        // voxel it is coloured by is a toss-up.
+        let views = [
+            (Vec3::new(32.37, 62.21, 47.13), 0.0, -1.1),
+            (Vec3::new(10.29, 48.43, 12.17), -2.3, -0.6),
+            (Vec3::new(50.11, 20.33, 50.41), 0.8, 0.3),
+        ];
+        let straddling = IVec3::splat(24);
+        let shift = IVec3::splat(16);
+        let mut across = lump_world(straddling);
+        let mut inside = lump_world(straddling + shift);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
+        for (i, &(pos, yaw, pitch)) in views.iter().enumerate() {
+            (across.camera.pos, across.camera.yaw, across.camera.pitch) = (pos, yaw, pitch);
+            (inside.camera.pos, inside.camera.yaw, inside.camera.pitch) = (pos + shift.as_vec3(), yaw, pitch);
+            let Some(a) = snapshot(&across, w, h) else { return };
+            let b = snapshot(&inside, w, h).unwrap();
+            save_bmp(&dir.join(format!("brick-across-{i}.bmp")), w, h, &a).unwrap();
+            save_bmp(&dir.join(format!("brick-inside-{i}.bmp")), w, h, &b).unwrap();
+            // Both lumps fill a good part of the picture, in all four colours, with corner
+            // darkening making many shades of each.
+            let shades: HashSet<[u8; 4]> = a.iter().copied().collect();
+            assert!(shades.len() > 200, "view {i}: only {} colours", shades.len());
+            let off = pixels_off(&a, &b);
+            assert!(off <= 4, "view {i}: {off} pixels differ between the lump across chunks and inside one");
+        }
+    }
+
+    /// A voxel set beside a chunk border changes the corner darkening of faces in the
+    /// neighbouring chunks (across a face, an edge and a corner) whose own mesh stays the
+    /// same; their bricks' borders must follow.
+    #[test]
+    fn a_border_edit_reshades_the_neighbouring_chunks() {
+        let (w, h) = (320u32, 180u32);
+        let mut e = Engine::new(&Config { world_chunks: IVec3::new(2, 2, 2), ..Config::default() });
+        e.crosshair = false;
+        e.show_fps = false;
+        e.palette.set(1, [90, 150, 70], 1);
+        e.palette.set(2, [200, 70, 60], 1);
+        fill(&mut e, IVec3::ZERO, IVec3::new(64, 32, 64), 1);
+        e.sun_dir = Vec3::new(-0.3, 1.0, 0.4);
+        (e.camera.pos, e.camera.yaw, e.camera.pitch) = (Vec3::new(32.3, 44.0, 38.0), 0.0, -1.2);
+        let Some(mut renderer) = offscreen_renderer() else { return };
+        renderer.remesh_all(&e.world, &e.palette);
+        e.world.take_dirty(usize::MAX);
+        let mut last = capture(&mut renderer, &e, w, h).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
+        let edits = [
+            (IVec3::new(31, 32, 31), 2), // corner of four chunks below, on the layer above
+            (IVec3::new(32, 32, 31), 2),
+            (IVec3::new(31, 32, 31), 0),
+            (IVec3::new(32, 31, 32), 0), // a dent at the corner of the chunk below
+            (IVec3::new(31, 31, 32), 0),
+            (IVec3::new(31, 32, 32), 2),
+        ];
+        for (i, &(p, voxel)) in edits.iter().enumerate() {
+            e.world.set(p, voxel);
+            renderer.remesh(&mut e.world, &e.palette, usize::MAX);
+            let edited = capture(&mut renderer, &e, w, h).unwrap();
+            let fresh = snapshot(&e, w, h).unwrap();
+            save_bmp(&dir.join(format!("border-edit-{i}.bmp")), w, h, &edited).unwrap();
+            assert_ne!(edited, last, "edit {i} is not in the picture");
+            assert_same(i, "after a border edit", w, &edited, &fresh);
+            last = edited;
+        }
+    }
+
+    /// Ground with posts of different heights: long shadows across chunk and cluster
+    /// borders, and something different to see in every chunk.
+    fn streaming_world() -> Engine {
+        let mut e = Engine::new(&Config { world_chunks: IVec3::new(32, 2, 32), ..Config::default() });
+        e.crosshair = false;
+        e.show_fps = false;
+        e.palette.set(1, [90, 150, 70], 1);
+        e.palette.set(2, [200, 70, 60], 1);
+        e.palette.set(3, [80, 90, 200], 1);
+        fill(&mut e, IVec3::ZERO, IVec3::new(1024, 4, 1024), 1);
+        for z in (10..1024).step_by(37) {
+            for x in (6..1024).step_by(29) {
+                let top = 8 + (x * 7 + z * 13) % 40;
+                let voxel = 2 + ((x + z) % 2) as u8;
+                fill(&mut e, IVec3::new(x, 4, z), IVec3::new(x + 3, top, z + 3), voxel);
+            }
+        }
+        e.sun_dir = Vec3::new(-1.0, 0.7, 0.45);
+        e.world.take_dirty(usize::MAX);
+        e
+    }
+
+    /// Streams the terrain out and back in on a long round trip (with an edit made far
+    /// from the camera meanwhile), many times: once back, the picture and its shadows are
+    /// those of a renderer that built the same chunks from scratch, the shadow map was only
+    /// ever patched, and the voxel atlas stopped growing after the first trip.
+    #[test]
+    fn streaming_out_and_back_matches_a_fresh_render() {
+        let (w, h) = (320u32, 180u32);
+        let (load, evict) = (5, 7);
+        let mut e = streaming_world();
+        // At the centre of a chunk column, so the load and evict tests agree there.
+        let home = Vec3::new(16.5 * CHUNK as f32, 60.0, 16.5 * CHUNK as f32);
+        (e.camera.pos, e.camera.yaw, e.camera.pitch) = (home, 0.6, -0.5);
+        let Some(mut renderer) = offscreen_renderer() else { return };
+        renderer.retain_near(&mut e.world, &Palette::new(), home, load, evict, 0, 0, true);
+        let fresh_start = capture(&mut renderer, &e, w, h).unwrap();
+        let resident_start = renderer.chunk_meshes.len();
+        let away = home + Vec3::new(430.0, 0.0, 250.0);
+        let mut atlas_after_first = None;
+        let mut streamed = 0;
+        // Shadow triangles drawn while streaming, and what redrawing all of it would draw.
+        let (mut patched, mut whole) = (0u64, 0u64);
+        for trip in 0..6 {
+            for (from, to) in [(home, away), (away, home)] {
+                for step in 1..=24 {
+                    let eye = from.lerp(to, step as f32 / 24.0);
+                    e.camera.pos = eye;
+                    let full_before = renderer.shadow_dirty;
+                    renderer.retain_near(&mut e.world, &Palette::new(), eye, load, evict, 8, 24, false);
+                    streamed += renderer.last_built;
+                    capture(&mut renderer, &e, 32, 18).unwrap();
+                    assert!(!full_before && !renderer.shadow_dirty, "streaming redrew the whole shadow map");
+                    let stats = renderer.last_draw;
+                    if stats.ran[0] {
+                        let lit = faces_lit(renderer.baked_dir.unwrap());
+                        let full: u64 = renderer
+                            .clusters
+                            .values()
+                            .flat_map(|c| (0..6).filter(move |f| lit & (1 << f) != 0).map(move |f| c.face(f).len() as u64 / 3))
+                            .sum();
+                        patched += stats.shadow_triangles;
+                        whole += full;
+                    }
+                    // Every chunk with a mesh has a brick, and nothing else has one.
+                    assert_eq!(renderer.voxels.slots.len(), renderer.chunk_meshes.len());
+                    assert!(renderer.chunk_meshes.keys().all(|c| renderer.voxels.slots.contains_key(c)));
+                    let capacity = renderer.voxels.grid.x * renderer.voxels.grid.y * renderer.voxels.grid.z;
+                    assert_eq!(renderer.voxels.slots.len() + renderer.voxels.free.len(), capacity as usize);
+                }
+                if trip == 0 && from == home {
+                    // Far behind the camera now: this edit leaves the dirty queue unbuilt and
+                    // must be there when the camera comes back.
+                    fill(&mut e, IVec3::new(480, 4, 470), IVec3::new(490, 50, 480), 3);
+                    fill(&mut e, IVec3::new(470, 2, 500), IVec3::new(482, 4, 512), 0);
+                }
+            }
+            match atlas_after_first {
+                None => atlas_after_first = Some(renderer.voxels.gpu_bytes()),
+                Some(bytes) => assert_eq!(renderer.voxels.gpu_bytes(), bytes, "trip {trip}: the atlas keeps growing"),
+            }
+        }
+        assert!(streamed > 1000, "only {streamed} chunks streamed");
+        assert!(patched > 0 && patched < whole * 3 / 4, "patching shadows drew {patched} triangles, full redraws {whole}");
+        // Back home: settle, and drop what is past the load radius, so the resident chunks
+        // are exactly those a renderer starting here has.
+        e.camera.pos = home;
+        renderer.retain_near(&mut e.world, &Palette::new(), home, load, load, 8, usize::MAX, false);
+        let back = capture(&mut renderer, &e, w, h).unwrap();
+        let mut fresh = offscreen_renderer().unwrap();
+        let mut world = std::mem::replace(&mut e.world, World::new(IVec3::ONE));
+        fresh.retain_near(&mut world, &Palette::new(), home, load, load, 0, 0, true);
+        e.world = world;
+        let mut keys: Vec<_> = renderer.chunk_meshes.keys().map(|c| c.to_array()).collect();
+        let mut fresh_keys: Vec<_> = fresh.chunk_meshes.keys().map(|c| c.to_array()).collect();
+        keys.sort_unstable();
+        fresh_keys.sort_unstable();
+        assert_eq!(keys, fresh_keys, "different chunks are resident");
+        assert!(keys.len() >= resident_start / 2);
+        let want = capture(&mut fresh, &e, w, h).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/render-tests");
+        save_bmp(&dir.join("streamed-start.bmp"), w, h, &fresh_start).unwrap();
+        save_bmp(&dir.join("streamed-back.bmp"), w, h, &back).unwrap();
+        save_bmp(&dir.join("streamed-fresh.bmp"), w, h, &want).unwrap();
+        assert_ne!(fresh_start, back, "the edit made while away is not in the picture");
+        assert_same(0, "after streaming out and back", w, &back, &want);
     }
 }
 
@@ -3100,5 +3760,52 @@ mod snapshot_tests {
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
         eprintln!("2560x1440 steady-state frame time (with sky LUT + HDR beams): {ms:.2} ms ({:.1} fps)", 1000.0 / ms);
         assert!(ms < 16.6, "frame time {ms:.2} ms exceeds 60 Hz budget");
+    }
+
+    /// A wide world must not keep a mesh for every chunk. Only the neighbourhood
+    /// around the camera stays resident, and edits past that neighbourhood do not
+    /// grow the mesh back.
+    #[test]
+    fn retain_near_bounds_mesh_residency_to_the_camera() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU available: skipping residency test");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default())) else {
+            eprintln!("no GPU available: skipping residency test");
+            return;
+        };
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+
+        let chunks = IVec3::new(96, 2, 96);
+        let mut world = World::new(chunks);
+        for z in 0..chunks.z * CHUNK {
+            for x in 0..chunks.x * CHUNK {
+                world.set(IVec3::new(x, 0, z), 1);
+            }
+        }
+        let columns = (chunks.x * chunks.z) as usize;
+        let centre = Vec3::new(48.0 * CHUNK as f32 + 16.0, 20.0, 48.0 * CHUNK as f32 + 16.0);
+        renderer.retain_near(&mut world, &Palette::new(), centre, 6, 8, 0, 0, true);
+        let near = renderer.chunk_meshes.len();
+        assert!(near > 40 && near < 400, "resident {near}, world columns {columns}");
+        assert!(near < columns / 4, "resident {near} is too close to the whole map ({columns})");
+        assert!(renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
+        assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
+        assert_eq!(world.dirty_count(), 0, "the launch backlog must not keep meshing the rest of the map");
+
+        let corner = Vec3::new(16.0, 20.0, 16.0);
+        renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 0, usize::MAX, false);
+        assert!(renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
+        assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
+        assert!(renderer.chunk_meshes.len() < 400);
+
+        // An edit beside the camera is rebuilt. An edit far away is not given a mesh.
+        world.set(IVec3::new(4, 0, 4), 1);
+        world.set(IVec3::new(48 * CHUNK + 4, 0, 48 * CHUNK + 4), 1);
+        renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 32, 0, false);
+        assert!(renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
+        assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
     }
 }
