@@ -926,7 +926,8 @@ fn place_expanded_trees(world: &mut World) {
     }
 }
 
-/// A stand of trees on the new ground. Coordinates are world voxels.
+/// A stand of trees on the authored hills. Coordinates are on that map,
+/// before the generated band shifts it in from the world origin.
 struct Grove {
     x: i32,
     z: i32,
@@ -1017,6 +1018,9 @@ fn place_forest_tree(world: &mut World, x: i32, z: i32, pine: bool) {
 }
 
 fn place_forests(world: &mut World) {
+    // The generated band shifts the authored map, and the hills with it.
+    // The jitter stays on the old coordinates, so each stand keeps its shape.
+    let shift = country::BAND;
     for g in GROVES {
         let mut x = g.x - g.radius;
         while x <= g.x + g.radius {
@@ -1028,7 +1032,7 @@ fn place_forests(world: &mut World) {
                     let jx = ((hsh(x, 0, z, 401) - 0.5) * 40.0) as i32;
                     let jz = ((hsh(x, 1, z, 402) - 0.5) * 40.0) as i32;
                     let pine = hsh(x, 2, z, 403) < g.pine;
-                    place_forest_tree(world, x + jx, z + jz, pine);
+                    place_forest_tree(world, x + jx + shift, z + jz + shift, pine);
                 }
                 z += g.step;
             }
