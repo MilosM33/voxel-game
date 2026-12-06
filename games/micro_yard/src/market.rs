@@ -1,9 +1,10 @@
-//! What the harvest is for: orders that pay coins, and things to spend the coins on.
+//! What the harvest is for: selling the barn for coins, and things to spend them on.
 //!
-//! Three orders are open at a time. An order is delivered by itself the moment the barn
-//! holds enough, and a new one takes its place. Coins buy seeds of the crops that do
-//! not grow wild, and upgrades that make the farm faster. A short guide walks a new
-//! player through the first harvest.
+//! Wheat in the barn is not money until it is sold. Eggs and milk sell the same way,
+//! one whole stack at a time. Coins buy seeds, upgrades, chickens, cows, and at the
+//! end the Farm of the Year trophy. `deliver` still fills an order by itself so older
+//! callers keep working; those coins are not the loop the guide teaches.
+//! A short guide walks a new player from the first wheat to the trophy.
 
 use crate::farm::{Crop, FarmEvent};
 
@@ -11,12 +12,28 @@ use crate::farm::{Crop, FarmEvent};
 pub const SEED_BAG: u32 = 5;
 /// The price of the trophy that ends the game's long goal.
 pub const TROPHY_COST: u32 = 1500;
+/// Coins for one egg.
+pub const EGG_PRICE: u32 = 6;
+/// Coins for one unit of milk.
+pub const MILK_PRICE: u32 = 18;
+const CHICKEN_COST: u32 = 25;
+const COW_COST: u32 = 80;
+/// Bought chickens. The pen holds 6 and already has one, so 5 can be bought.
+const CHICKEN_CAP: u32 = 5;
+const COW_CAP: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Order {
     pub crop: Crop,
     pub amount: u32,
     pub reward: u32,
+}
+
+/// One completed sale: how many units left the barn, and the coins they paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sale {
+    pub amount: u32,
+    pub coins: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +45,12 @@ pub enum Upgrade {
 }
 
 impl Upgrade {
-    pub const ALL: [Upgrade; 4] = [Upgrade::Fertiliser, Upgrade::WideScythe, Upgrade::SeedDrill, Upgrade::RichHarvest];
+    pub const ALL: [Upgrade; 4] = [
+        Upgrade::Fertiliser,
+        Upgrade::WideScythe,
+        Upgrade::SeedDrill,
+        Upgrade::RichHarvest,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -68,6 +90,23 @@ pub struct ShopItem {
     pub cost: Option<u32>,
 }
 
+/// One line of the sell page: a whole stack and what it pays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SellLine {
+    pub key: u32,
+    pub name: String,
+    pub held: u32,
+    pub each: u32,
+    pub payout: u32,
+}
+
+/// The market opens on Sell. `X` switches the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketPage {
+    Sell,
+    Buy,
+}
+
 /// The crops whose seeds the market sells, in the order of its first lines. Wheat is
 /// not one of them: its seeds come from the fields.
 pub const SEEDS_SOLD: [Crop; 4] = [Crop::Tomato, Crop::Potato, Crop::Cabbage, Crop::Pumpkin];
@@ -81,10 +120,10 @@ fn bag_cost(crop: Crop) -> u32 {
     }
 }
 
-/// Coins one unit of food brings in an order.
+/// Coins one unit sells for. Wheat orders keep their own reward and do not use this.
 fn unit_price(crop: Crop) -> u32 {
     match crop {
-        Crop::Wheat => 1,
+        Crop::Wheat => 2,
         Crop::Tomato => 6,
         Crop::Potato => 8,
         Crop::Cabbage => 16,
@@ -96,9 +135,9 @@ fn unit_price(crop: Crop) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     CutWheat,
+    Sell,
+    Feed,
     Plant,
-    Harvest,
-    Deliver,
     Buy,
     Trophy,
     Done,
@@ -107,11 +146,11 @@ pub enum Step {
 impl Step {
     pub fn text(self) -> &'static str {
         match self {
-            Step::CutWheat => "CUT WILD WHEAT: HOLD THE LEFT MOUSE BUTTON",
+            Step::CutWheat => "CUT WILD WHEAT. IT STAYS IN THE BARN",
+            Step::Sell => "PRESS TAB AND SELL WHEAT FOR COINS",
+            Step::Feed => "LOOK AT THE CHICKEN AND PRESS F TO FEED IT",
             Step::Plant => "LOOK AT THE GROUND AND PRESS F TO PLANT A SEED",
-            Step::Harvest => "WAIT FOR A PLANT TO RIPEN, THEN CUT IT",
-            Step::Deliver => "FILL AN ORDER: HARVEST WHAT IT ASKS FOR",
-            Step::Buy => "PRESS TAB AND SPEND YOUR COINS AT THE MARKET",
+            Step::Buy => "PRESS TAB, THEN X, AND SPEND COINS",
             Step::Trophy => "EARN 1500 COINS FOR THE FARM OF THE YEAR TROPHY",
             Step::Done => "FARM OF THE YEAR! KEEP GROWING",
         }
@@ -128,14 +167,30 @@ pub struct Market {
     wheat_orders: u32,
     crop_orders: u32,
     rng: u32,
+    /// [wild wheat, planted, harvest, delivered, bought]. Harvest and delivery no
+    /// longer move the guide; `step` reads wild wheat, planted, and the purchase.
     did: [bool; 5],
+    /// Wheat sold through [`sell_crop`](Self::sell_crop), in units.
+    pub wheat_sold: u32,
+    /// Successful sales. The guide leaves the sell step once this is above zero.
+    pub sales: u32,
+    /// Chickens bought. The yard's first chicken is not one of these.
+    pub chickens_owned: u32,
+    /// Cows bought.
+    pub cows_owned: u32,
+    fed: bool,
+    page: MarketPage,
 }
 
 impl Market {
     pub fn new() -> Self {
         let mut market = Self {
             coins: 0,
-            orders: [Order { crop: Crop::Wheat, amount: 0, reward: 0 }; 3],
+            orders: [Order {
+                crop: Crop::Wheat,
+                amount: 0,
+                reward: 0,
+            }; 3],
             delivered: 0,
             levels: [0; 4],
             trophy: false,
@@ -143,6 +198,12 @@ impl Market {
             crop_orders: 0,
             rng: 0x9e37_79b9,
             did: [false; 5],
+            wheat_sold: 0,
+            sales: 0,
+            chickens_owned: 0,
+            cows_owned: 0,
+            fed: false,
+            page: MarketPage::Sell,
         };
         for slot in 0..3 {
             market.orders[slot] = market.next_order(slot);
@@ -179,7 +240,11 @@ impl Market {
             let k = self.wheat_orders;
             self.wheat_orders += 1;
             let amount = (12.0 * 1.45f32.powi(k as i32)).min(3000.0) as u32;
-            return Order { crop: Crop::Wheat, amount, reward: 10 + 6 * k };
+            return Order {
+                crop: Crop::Wheat,
+                amount,
+                reward: 10 + 6 * k,
+            };
         }
         let other = self.orders[3 - slot].crop;
         let crop = loop {
@@ -190,11 +255,17 @@ impl Market {
         };
         let amount = (2 + self.crop_orders / 2 + self.roll(2)).min(14);
         self.crop_orders += 1;
-        Order { crop, amount, reward: amount * unit_price(crop) }
+        Order {
+            crop,
+            amount,
+            reward: amount * unit_price(crop),
+        }
     }
 
     /// Delivers every order the barn can fill, takes the food out of `produce` and
-    /// pays for it. Returns the orders delivered.
+    /// pays for it. Returns the orders delivered. The game no longer calls this:
+    /// coins come from [`sell_crop`](Self::sell_crop) and [`sell_stack`](Self::sell_stack).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn deliver(&mut self, produce: &mut [u32; 5]) -> Vec<Order> {
         let mut done = Vec::new();
         for slot in 0..3 {
@@ -212,7 +283,8 @@ impl Market {
         done
     }
 
-    /// The lines of the market, in the order of the number keys 1 to 9.
+    /// Buy-page lines. Seeds and upgrades keep their old indices. A chicken and a
+    /// cow follow them, and the trophy stays last.
     pub fn items(&self) -> Vec<ShopItem> {
         let mut items: Vec<ShopItem> = SEEDS_SOLD
             .iter()
@@ -231,6 +303,16 @@ impl Market {
                 cost: costs.get(level).copied(),
             });
         }
+        items.push(ShopItem {
+            name: "CHICKEN".into(),
+            detail: "EATS 1 WHEAT, LAYS EGGS".into(),
+            cost: (self.chickens_owned < CHICKEN_CAP).then_some(CHICKEN_COST),
+        });
+        items.push(ShopItem {
+            name: "COW".into(),
+            detail: "EATS 4 WHEAT, GIVES MILK".into(),
+            cost: (self.cows_owned < COW_CAP).then_some(COW_COST),
+        });
         items.push(ShopItem {
             name: "FARM OF THE YEAR TROPHY".into(),
             detail: "THE BEST FARM IN THE VALLEY".into(),
@@ -262,8 +344,90 @@ impl Market {
             self.levels[upgrade as usize] += 1;
             return Ok(format!("{}: {}", upgrade.name(), upgrade.effect()));
         }
+        if index == SEEDS_SOLD.len() + Upgrade::ALL.len() {
+            self.chickens_owned += 1;
+            return Ok("BOUGHT A CHICKEN".into());
+        }
+        if index == SEEDS_SOLD.len() + Upgrade::ALL.len() + 1 {
+            self.cows_owned += 1;
+            return Ok("BOUGHT A COW".into());
+        }
         self.trophy = true;
         Ok("FARM OF THE YEAR!".into())
+    }
+
+    /// Sells every unit of `crop` in the barn at the spot price.
+    pub fn sell_crop(&mut self, crop: Crop, produce: &mut [u32; 5]) -> Result<Sale, String> {
+        let amount = produce[crop as usize];
+        if amount == 0 {
+            return Err(format!("NO {} TO SELL", crop.name().to_uppercase()));
+        }
+        let coins = amount * unit_price(crop);
+        self.coins += coins;
+        produce[crop as usize] = 0;
+        if crop == Crop::Wheat {
+            self.wheat_sold += amount;
+        }
+        self.sales += 1;
+        Ok(Sale { amount, coins })
+    }
+
+    /// Sells a whole stack of eggs, milk, or anything else priced per unit.
+    pub fn sell_stack(&mut self, have: &mut u32, price: u32) -> Result<Sale, String> {
+        let amount = *have;
+        if amount == 0 {
+            return Err("NOTHING TO SELL".into());
+        }
+        let coins = amount * price;
+        self.coins += coins;
+        *have = 0;
+        self.sales += 1;
+        Ok(Sale { amount, coins })
+    }
+
+    /// Sell page, keys 1 to 7: wheat, pumpkin, tomato, potato, cabbage, eggs, milk.
+    pub fn sell_lines(&self, produce: &[u32; 5], eggs: u32, milk: u32) -> Vec<SellLine> {
+        let mut lines: Vec<SellLine> = Crop::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &crop)| {
+                let held = produce[crop as usize];
+                let each = unit_price(crop);
+                SellLine {
+                    key: i as u32 + 1,
+                    name: crop.name().to_uppercase(),
+                    held,
+                    each,
+                    payout: held * each,
+                }
+            })
+            .collect();
+        lines.push(SellLine {
+            key: 6,
+            name: "EGGS".into(),
+            held: eggs,
+            each: EGG_PRICE,
+            payout: eggs * EGG_PRICE,
+        });
+        lines.push(SellLine {
+            key: 7,
+            name: "MILK".into(),
+            held: milk,
+            each: MILK_PRICE,
+            payout: milk * MILK_PRICE,
+        });
+        lines
+    }
+
+    pub fn page(&self) -> MarketPage {
+        self.page
+    }
+
+    pub fn toggle_page(&mut self) {
+        self.page = match self.page {
+            MarketPage::Sell => MarketPage::Buy,
+            MarketPage::Buy => MarketPage::Sell,
+        };
     }
 
     /// Lets the guide see what the player has done on the farm.
@@ -276,13 +440,27 @@ impl Market {
         }
     }
 
+    /// Records a successful feed so the guide can leave that step.
+    pub fn note_fed(&mut self) {
+        self.fed = true;
+    }
+
     /// What the player should try next.
     pub fn step(&self) -> Step {
-        const STEPS: [Step; 5] = [Step::CutWheat, Step::Plant, Step::Harvest, Step::Deliver, Step::Buy];
-        match self.did.iter().position(|done| !done) {
-            Some(i) => STEPS[i],
-            None if self.trophy => Step::Done,
-            None => Step::Trophy,
+        if !self.did[0] {
+            Step::CutWheat
+        } else if self.sales == 0 {
+            Step::Sell
+        } else if !self.fed {
+            Step::Feed
+        } else if !self.did[1] {
+            Step::Plant
+        } else if !self.did[4] {
+            Step::Buy
+        } else if self.trophy {
+            Step::Done
+        } else {
+            Step::Trophy
         }
     }
 }
@@ -300,7 +478,14 @@ mod tests {
     #[test]
     fn the_first_orders_are_wheat_and_two_different_crops() {
         let m = Market::new();
-        assert_eq!(m.orders[0], Order { crop: Crop::Wheat, amount: 12, reward: 10 });
+        assert_eq!(
+            m.orders[0],
+            Order {
+                crop: Crop::Wheat,
+                amount: 12,
+                reward: 10
+            }
+        );
         assert_ne!(m.orders[1].crop, Crop::Wheat);
         assert_ne!(m.orders[2].crop, Crop::Wheat);
         assert_ne!(m.orders[1].crop, m.orders[2].crop);
@@ -316,7 +501,11 @@ mod tests {
         produce[Crop::Wheat as usize] = 15;
         let done = m.deliver(&mut produce);
         assert_eq!(done.len(), 1);
-        assert_eq!(produce[Crop::Wheat as usize], 3, "the order takes what it asked for");
+        assert_eq!(
+            produce[Crop::Wheat as usize],
+            3,
+            "the order takes what it asked for"
+        );
         assert_eq!((m.coins, m.delivered), (10, 1));
         assert_eq!(m.orders[0].crop, Crop::Wheat);
         assert!(m.orders[0].amount > 12 && m.orders[0].reward > 10);
@@ -357,22 +546,217 @@ mod tests {
 
     #[test]
     fn the_guide_moves_on_as_each_thing_is_done() {
+        assert_eq!(
+            Step::CutWheat.text(),
+            "CUT WILD WHEAT. IT STAYS IN THE BARN"
+        );
+        assert_eq!(Step::Sell.text(), "PRESS TAB AND SELL WHEAT FOR COINS");
+        assert_eq!(
+            Step::Feed.text(),
+            "LOOK AT THE CHICKEN AND PRESS F TO FEED IT"
+        );
+        assert_eq!(
+            Step::Plant.text(),
+            "LOOK AT THE GROUND AND PRESS F TO PLANT A SEED"
+        );
+        assert_eq!(Step::Buy.text(), "PRESS TAB, THEN X, AND SPEND COINS");
+        assert_eq!(
+            Step::Trophy.text(),
+            "EARN 1500 COINS FOR THE FARM OF THE YEAR TROPHY"
+        );
+        assert_eq!(Step::Done.text(), "FARM OF THE YEAR! KEEP GROWING");
+
+        let mut early = Market::new();
+        assert_eq!(early.step(), Step::CutWheat);
+        // Planting first does not skip the wheat step.
+        early.note(&FarmEvent::Planted {
+            crop: Crop::Tomato,
+            count: 1,
+        });
+        assert_eq!(early.step(), Step::CutWheat);
+
         let mut m = Market::new();
         assert_eq!(m.step(), Step::CutWheat);
-        // Planting first does not skip the wheat step.
-        m.note(&FarmEvent::Planted { crop: Crop::Tomato, count: 1 });
-        assert_eq!(m.step(), Step::CutWheat);
         m.note(&FarmEvent::WildWheat(3));
-        assert_eq!(m.step(), Step::Harvest);
-        m.note(&FarmEvent::Harvest { crop: Crop::Tomato, seeds: 2, food: 3 });
-        assert_eq!(m.step(), Step::Deliver);
-        let mut produce = [100u32; 5];
+        assert_eq!(m.step(), Step::Sell);
+        // A harvest is not a step, and filling an order does not move the guide.
+        m.note(&FarmEvent::Harvest {
+            crop: Crop::Wheat,
+            seeds: 1,
+            food: 2,
+        });
+        let mut produce = [0u32; 5];
+        produce[Crop::Wheat as usize] = 12;
         assert!(!m.deliver(&mut produce).is_empty());
+        assert_eq!(m.step(), Step::Sell);
+        produce[Crop::Wheat as usize] = 12;
+        m.sell_crop(Crop::Wheat, &mut produce).unwrap();
+        assert_eq!(m.step(), Step::Feed);
+        m.note_fed();
+        assert_eq!(m.step(), Step::Plant);
+        m.note(&FarmEvent::Planted {
+            crop: Crop::Tomato,
+            count: 1,
+        });
         assert_eq!(m.step(), Step::Buy);
         let mut seeds = [0u32; 5];
-        m.coins += 100;
         m.buy(0, &mut seeds).unwrap();
         assert_eq!(m.step(), Step::Trophy);
+        m.coins = TROPHY_COST;
+        let trophy = m.items().len() - 1;
+        m.buy(trophy, &mut seeds).unwrap();
+        assert_eq!(m.step(), Step::Done);
+    }
+
+    #[test]
+    fn selling_wheat_pays_two_each_and_empties_that_crop() {
+        let mut m = Market::new();
+        let mut produce = [0u32; 5];
+        produce[Crop::Wheat as usize] = 12;
+        assert_eq!(
+            m.sell_crop(Crop::Wheat, &mut produce).unwrap(),
+            Sale {
+                amount: 12,
+                coins: 24
+            }
+        );
+        assert_eq!(m.coins, 24);
+        assert_eq!(produce[Crop::Wheat as usize], 0);
+        assert_eq!(m.wheat_sold, 12);
+        assert_eq!(m.sales, 1);
+        assert_eq!(
+            m.sell_crop(Crop::Wheat, &mut produce).unwrap_err(),
+            "NO WHEAT TO SELL"
+        );
+        assert_eq!(m.coins, 24);
+        assert_eq!(m.wheat_sold, 12);
+        assert_eq!(m.sales, 1);
+    }
+
+    #[test]
+    fn selling_an_empty_crop_errors() {
+        let mut m = Market::new();
+        let mut produce = [0u32; 5];
+        assert_eq!(
+            m.sell_crop(Crop::Tomato, &mut produce).unwrap_err(),
+            "NO TOMATO TO SELL"
+        );
+        assert_eq!(m.coins, 0);
+        assert_eq!(m.sales, 0);
+        assert_eq!(m.wheat_sold, 0);
+    }
+
+    #[test]
+    fn sell_stack_sells_eggs_at_the_egg_price() {
+        let mut m = Market::new();
+        let mut eggs = 3u32;
+        assert_eq!(
+            m.sell_stack(&mut eggs, EGG_PRICE).unwrap(),
+            Sale {
+                amount: 3,
+                coins: 18
+            }
+        );
+        assert_eq!(m.coins, 18);
+        assert_eq!(eggs, 0);
+        assert_eq!(m.wheat_sold, 0);
+        assert_eq!(m.sales, 1);
+        assert_eq!(
+            m.sell_stack(&mut eggs, EGG_PRICE).unwrap_err(),
+            "NOTHING TO SELL"
+        );
+        assert_eq!(m.coins, 18);
+    }
+
+    #[test]
+    fn chicken_and_cow_lines_come_before_the_trophy() {
+        let mut m = Market::new();
+        let chicken = SEEDS_SOLD.len() + 4;
+        let cow = chicken + 1;
+        let items = m.items();
+        let trophy = items.len() - 1;
+        assert!(cow < trophy);
+        assert!(items[0].name.starts_with("TOMATO"));
+        assert!(items[SEEDS_SOLD.len()].name.starts_with("FERTILISER"));
+        assert_eq!(items[chicken].name, "CHICKEN");
+        assert_eq!(items[chicken].detail, "EATS 1 WHEAT, LAYS EGGS");
+        assert_eq!(items[chicken].cost, Some(25));
+        assert_eq!(items[cow].name, "COW");
+        assert_eq!(items[cow].detail, "EATS 4 WHEAT, GIVES MILK");
+        assert_eq!(items[cow].cost, Some(80));
+        assert_eq!(items[trophy].cost, Some(TROPHY_COST));
+
+        m.coins = 25;
+        let mut seeds = [0u32; 5];
+        assert_eq!(m.buy(chicken, &mut seeds).unwrap(), "BOUGHT A CHICKEN");
+        assert_eq!(m.chickens_owned, 1);
+        assert_eq!(m.coins, 0);
+        assert_eq!(m.cows_owned, 0);
+        assert_eq!(seeds, [0u32; 5]);
+
+        m.coins = 25 * 4 + 80;
+        for _ in 0..4 {
+            m.buy(chicken, &mut seeds).unwrap();
+        }
+        assert_eq!(m.chickens_owned, 5);
+        assert_eq!(m.items()[chicken].cost, None);
+        assert!(m.buy(chicken, &mut seeds).is_err());
+        assert_eq!(m.chickens_owned, 5);
+
+        assert_eq!(m.buy(cow, &mut seeds).unwrap(), "BOUGHT A COW");
+        assert_eq!(m.cows_owned, 1);
+        assert_eq!(m.coins, 0);
+        m.coins = 80 * 2;
+        m.buy(cow, &mut seeds).unwrap();
+        m.buy(cow, &mut seeds).unwrap();
+        assert_eq!(m.cows_owned, 3);
+        assert_eq!(m.items()[cow].cost, None);
+        assert!(m.buy(cow, &mut seeds).is_err());
+        assert_eq!(m.cows_owned, 3);
+        assert!(!m.trophy);
+        assert_eq!(m.items().len() - 1, trophy);
+    }
+
+    #[test]
+    fn the_sell_page_lists_crops_then_eggs_then_milk() {
+        let m = Market::new();
+        let mut produce = [0u32; 5];
+        produce[Crop::Wheat as usize] = 12;
+        produce[Crop::Pumpkin as usize] = 2;
+        produce[Crop::Tomato as usize] = 1;
+        produce[Crop::Potato as usize] = 1;
+        produce[Crop::Cabbage as usize] = 1;
+        let lines = m.sell_lines(&produce, 3, 1);
+        let names: Vec<&str> = lines.iter().map(|line| line.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["WHEAT", "PUMPKIN", "TOMATO", "POTATO", "CABBAGE", "EGGS", "MILK"]
+        );
+        assert_eq!(
+            lines.iter().map(|line| line.key).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!((lines[0].held, lines[0].each, lines[0].payout), (12, 2, 24));
+        assert_eq!((lines[1].held, lines[1].each, lines[1].payout), (2, 20, 40));
+        assert_eq!((lines[2].each, lines[3].each, lines[4].each), (6, 8, 16));
+        assert_eq!(
+            (lines[5].held, lines[5].each, lines[5].payout),
+            (3, EGG_PRICE, 18)
+        );
+        assert_eq!(
+            (lines[6].held, lines[6].each, lines[6].payout),
+            (1, MILK_PRICE, 18)
+        );
+    }
+
+    #[test]
+    fn the_market_opens_on_the_sell_page() {
+        let mut m = Market::new();
+        assert_eq!(m.page(), MarketPage::Sell);
+        m.toggle_page();
+        assert_eq!(m.page(), MarketPage::Buy);
+        m.toggle_page();
+        assert_eq!(m.page(), MarketPage::Sell);
     }
 
     #[test]

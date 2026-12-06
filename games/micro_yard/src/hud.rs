@@ -4,7 +4,6 @@
 use voxel_engine::{raycast, Align, Engine, Ui, UiPos, Vec3};
 
 use crate::farm::{Crop, FarmEvent, PlantBlock};
-use crate::market::Order;
 use crate::{MicroYard, Tool, ENTER_REACH, PLANT_REACH};
 
 const WHITE: [f32; 3] = [0.96, 0.95, 0.90];
@@ -101,20 +100,6 @@ impl MicroYard {
         }
     }
 
-    pub(crate) fn report_orders(&mut self, done: &[Order]) {
-        for order in done {
-            self.say(
-                format!(
-                    "ORDER DELIVERED: {} {}  +{} COINS",
-                    order.amount,
-                    order.crop.name().to_uppercase(),
-                    order.reward
-                ),
-                GOLD,
-            );
-        }
-    }
-
     pub(crate) fn age_toasts(&mut self, dt: f32) {
         for t in &mut self.toasts {
             t.left -= dt;
@@ -126,6 +111,17 @@ impl MicroYard {
     pub(crate) fn prompt(&self, engine: &Engine) -> Option<Prompt> {
         if self.driving {
             return None;
+        }
+        if let Some(kind) = self.animal_aimed(engine) {
+            let cost = crate::animals::feed_cost(kind);
+            let name = match kind {
+                crate::animals::AnimalKind::Chicken => "CHICKEN",
+                crate::animals::AnimalKind::Cow => "COW",
+            };
+            let have = self.farm.produce[Crop::Wheat as usize];
+            let text = format!("F: FEED THIS {name} ({cost} WHEAT, {have} IN BARN)");
+            let color = if have >= cost { GREEN } else { RED };
+            return Some(Prompt { text, color });
         }
         let cam = engine.camera;
         let slack = (cam.pos - self.player.pos).length();
@@ -180,7 +176,7 @@ impl MicroYard {
             let keys = "W A S D: DRIVE AND MOW   SPACE: BRAKE   E: GET OUT";
             ui.text_shadowed(UiPos::new(0.5, 1.0, 0.0, -96.0), 2.0, WHITE, Align::Center, keys);
         }
-        ui.text_shadowed(UiPos::new(1.0, 1.0, -16.0, -24.0), 1.5, DIM, Align::Right, "TAB: MARKET   H: HELP");
+        ui.text_shadowed(UiPos::new(1.0, 1.0, -16.0, -24.0), 1.5, DIM, Align::Right, "TAB: SELL WHEAT   H: HELP");
         if self.show_market {
             self.draw_market(ui);
         } else if self.show_help {
@@ -196,30 +192,39 @@ impl MicroYard {
         ui.text(UiPos::new(0.5, 0.0, 0.0, 30.0), 2.0, GREEN, Align::Center, &text);
     }
 
-    /// Coins, the three orders and the state of the field, top left.
+    /// Coins, the barn, the pen and the field, top left. Nothing here is money until it is sold.
     fn draw_ledger(&self, ui: &mut Ui) {
-        let at = UiPos::new(0.0, 0.0, 16.0, 64.0);
-        // Small text is a whole number of pixels per cell, so on a 720-pixel screen it
-        // runs a third wider than its units say; the panel leaves room for that.
-        ui.rect(at, 320.0, 168.0, PANEL, PANEL_ALPHA);
-        ui.text(at.moved(12.0, 10.0), 3.0, GOLD, Align::Left, &format!("{} COINS", self.market.coins));
-        ui.text(at.moved(12.0, 42.0), 1.5, DIM, Align::Left, "ORDERS");
-        ui.text(at.moved(228.0, 42.0), 1.5, DIM, Align::Right, "IN BARN");
-        ui.text(at.moved(308.0, 42.0), 1.5, DIM, Align::Right, "PAYS");
-        for (i, order) in self.market.orders.iter().enumerate() {
-            let y = 60.0 + i as f32 * 24.0;
-            let have = self.farm.produce[order.crop as usize];
-            ui.rect(at.moved(12.0, y + 1.0), 12.0, 12.0, crop_color(order.crop), 1.0);
-            let name = order.crop.name().to_uppercase();
-            ui.text(at.moved(32.0, y), 2.0, WHITE, Align::Left, &name);
-            let progress = format!("{}/{}", have.min(order.amount), order.amount);
-            let near = have * 2 >= order.amount;
-            ui.text(at.moved(228.0, y), 2.0, if near { GREEN } else { WHITE }, Align::Right, &progress);
-            ui.text(at.moved(308.0, y), 2.0, GOLD, Align::Right, &format!("+{}", order.reward));
-        }
+        let at = UiPos::new(0.0, 0.0, 16.0, 58.0);
+        ui.rect(at, 430.0, 214.0, PANEL, PANEL_ALPHA);
+        ui.text(at.moved(12.0, 8.0), 3.0, GOLD, Align::Left, &format!("{} COINS", self.market.coins));
+        let wheat = self.farm.produce[Crop::Wheat as usize];
+        let pumpkin = self.farm.produce[Crop::Pumpkin as usize];
+        let tomato = self.farm.produce[Crop::Tomato as usize];
+        let potato = self.farm.produce[Crop::Potato as usize];
+        let cabbage = self.farm.produce[Crop::Cabbage as usize];
+        // Two short columns. The right one starts past the longest left label.
+        ui.text(at.moved(12.0, 42.0), 2.0, crop_color(Crop::Wheat), Align::Left, &format!("WHEAT {wheat}"));
+        ui.text(at.moved(230.0, 42.0), 2.0, WHITE, Align::Left, &format!("EGGS {}", self.herd.eggs));
+        ui.text(at.moved(12.0, 66.0), 2.0, crop_color(Crop::Pumpkin), Align::Left, &format!("PUMPKIN {pumpkin}"));
+        ui.text(at.moved(230.0, 66.0), 2.0, WHITE, Align::Left, &format!("MILK {}", self.herd.milk));
+        ui.text(at.moved(12.0, 90.0), 2.0, crop_color(Crop::Tomato), Align::Left, &format!("TOMATO {tomato}"));
+        ui.text(at.moved(230.0, 90.0), 2.0, crop_color(Crop::Potato), Align::Left, &format!("POTATO {potato}"));
+        ui.text(at.moved(12.0, 114.0), 2.0, crop_color(Crop::Cabbage), Align::Left, &format!("CABBAGE {cabbage}"));
+        let chicks = self.herd.chickens();
+        let hungry_chicks = self.herd.hungry_chickens();
+        ui.text(
+            at.moved(12.0, 142.0),
+            2.0,
+            WHITE,
+            Align::Left,
+            &format!("CHICKENS {chicks}   HUNGRY {hungry_chicks}"),
+        );
+        let cows = self.herd.cows();
+        let hungry_cows = self.herd.hungry_cows();
+        ui.text(at.moved(12.0, 166.0), 2.0, WHITE, Align::Left, &format!("COWS {cows}   HUNGRY {hungry_cows}"));
         let (growing, ripe) = self.farm.counts();
         let field = format!("FIELD: {growing} GROWING  {ripe} RIPE");
-        ui.text(at.moved(12.0, 142.0), 2.0, if ripe > 0 { GOLD } else { DIM }, Align::Left, &field);
+        ui.text(at.moved(12.0, 190.0), 2.0, if ripe > 0 { GOLD } else { DIM }, Align::Left, &field);
     }
 
     /// The two tools and the five seeds with their number keys, along the bottom.
@@ -253,8 +258,44 @@ impl MicroYard {
         ui.text_shadowed(UiPos::new(0.5, 1.0, 0.0, -SLOT.1 - 36.0), 1.5, DIM, Align::Center, hint);
     }
 
-    /// The market: what is in the barn and what the number keys buy.
+    /// The market: sell what the barn holds, or spend coins. `X` switches the page.
     fn draw_market(&self, ui: &mut Ui) {
+        match self.market.page() {
+            crate::market::MarketPage::Sell => self.draw_sell(ui),
+            crate::market::MarketPage::Buy => self.draw_buy(ui),
+        }
+    }
+
+    fn draw_sell(&self, ui: &mut Ui) {
+        let lines = self.market.sell_lines(&self.farm.produce, self.herd.eggs, self.herd.milk);
+        let (w, h) = (700.0, 118.0 + lines.len() as f32 * 40.0);
+        let at = UiPos::new(0.5, 0.5, -w * 0.5, -h * 0.5);
+        ui.rect(at.moved(-3.0, -3.0), w + 6.0, h + 6.0, GOLD, 1.0);
+        ui.rect(at, w, h, PANEL, 0.96);
+        ui.text(at.moved(20.0, 16.0), 3.0, GOLD, Align::Left, "SELL");
+        ui.text(at.moved(w - 20.0, 16.0), 3.0, GOLD, Align::Right, &format!("{} COINS", self.market.coins));
+        ui.text(at.moved(20.0, 50.0), 1.5, DIM, Align::Left, "WHEAT IS NOT MONEY UNTIL YOU SELL IT");
+        for line in &lines {
+            let y = 76.0 + (line.key - 1) as f32 * 40.0;
+            let have = line.held > 0;
+            ui.text(at.moved(20.0, y), 2.0, GOLD, Align::Left, &line.key.to_string());
+            ui.text(at.moved(48.0, y), 2.0, if have { WHITE } else { DIM }, Align::Left, &line.name);
+            let detail = format!("{} HELD, {} EACH", line.held, line.each);
+            ui.text(at.moved(48.0, y + 18.0), 1.5, DIM, Align::Left, &detail);
+            let pay = if have { format!("+{} COINS", line.payout) } else { "NOTHING".into() };
+            ui.text(at.moved(w - 20.0, y), 2.0, if have { GOLD } else { DIM }, Align::Right, &pay);
+        }
+        ui.text(
+            at.moved(w * 0.5, h - 26.0),
+            2.0,
+            WHITE,
+            Align::Center,
+            "PRESS 1-7 TO SELL THE STACK     X: BUY     TAB TO CLOSE",
+        );
+    }
+
+    /// What the number keys buy.
+    fn draw_buy(&self, ui: &mut Ui) {
         let items = self.market.items();
         let (w, h) = (700.0, 118.0 + items.len() as f32 * 40.0);
         let at = UiPos::new(0.5, 0.5, -w * 0.5, -h * 0.5);
@@ -267,11 +308,12 @@ impl MicroYard {
             .map(|&c| format!("{} {}", c.name().to_uppercase(), self.farm.produce[c as usize]))
             .collect();
         ui.text(at.moved(20.0, 50.0), 1.5, DIM, Align::Left, &format!("BARN: {}", barn.join("  ")));
+        const KEYS: [&str; 11] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
         for (i, item) in items.iter().enumerate() {
             let y = 76.0 + i as f32 * 40.0;
             let can = item.cost.is_some_and(|c| c <= self.market.coins);
             let color = if can { WHITE } else { DIM };
-            ui.text(at.moved(20.0, y), 2.0, GOLD, Align::Left, &(i + 1).to_string());
+            ui.text(at.moved(20.0, y), 2.0, GOLD, Align::Left, KEYS[i]);
             ui.text(at.moved(48.0, y), 2.0, color, Align::Left, &item.name);
             ui.text(at.moved(48.0, y + 18.0), 1.5, DIM, Align::Left, &item.detail);
             match item.cost {
@@ -282,7 +324,7 @@ impl MicroYard {
                 None => ui.text(at.moved(w - 20.0, y), 2.0, GREEN, Align::Right, "DONE"),
             }
         }
-        let foot = "PRESS 1-9 TO BUY     TAB TO CLOSE";
+        let foot = "1-9, 0 AND - BUY     X: SELL     TAB TO CLOSE";
         ui.text(at.moved(w * 0.5, h - 26.0), 2.0, WHITE, Align::Center, foot);
     }
 }
@@ -294,9 +336,9 @@ fn draw_help(ui: &mut Ui) {
         ("LEFT MOUSE", "SWING THE SCYTHE / FIRE THE RIFLE"),
         ("1, 2 OR Q", "SCYTHE, RIFLE"),
         ("3 4 5 6 7", "PICK A SEED"),
-        ("F", "PLANT THE SEED WHERE YOU LOOK"),
+        ("F", "PLANT A SEED, OR FEED AN ANIMAL"),
         ("E", "CLIMB INTO OR OUT OF THE TRACTOR"),
-        ("TAB", "MARKET: BUY SEEDS AND UPGRADES"),
+        ("TAB, X", "MARKET: SELL, THEN BUY"),
         ("J", "ACHIEVEMENTS"),
         ("RIGHT MOUSE OR G", "THROW A GRENADE"),
         ("V", "FIRST / THIRD PERSON"),
@@ -308,9 +350,9 @@ fn draw_help(ui: &mut Ui) {
     ui.rect(at, w, h, PANEL, 0.94);
     ui.text(at.moved(20.0, 16.0), 3.0, GOLD, Align::Left, "HOW TO FARM");
     let how = [
-        "CUT WILD WHEAT FOR SEEDS. PLANT SEEDS ON OPEN GROUND.",
-        "PLANTS RIPEN ON THEIR OWN: THEY SPARKLE WHEN READY.",
-        "CUT RIPE PLANTS FOR FOOD. ORDERS PAY COINS FOR FOOD.",
+        "CUT WILD WHEAT. IT STAYS IN THE BARN UNTIL YOU SELL IT.",
+        "FEED WHEAT TO A CHICKEN FOR EGGS, OR A COW FOR MILK.",
+        "EGGS AND MILK SELL FOR MORE THAN THE WHEAT THEY COST.",
     ];
     for (i, line) in how.iter().enumerate() {
         ui.text(at.moved(20.0, 50.0 + i as f32 * 18.0), 1.5, WHITE, Align::Left, line);
