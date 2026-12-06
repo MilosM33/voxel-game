@@ -14,6 +14,9 @@ use crate::palette::*;
 /// Spacing between plant centres, wide enough that a mature pumpkin does not touch the next one.
 pub const CELL: i32 = 20;
 const ERASE_R: i32 = 9;
+/// How far a wild wheat ear or leaf sticks out past its stem. The bed clears this
+/// fringe too, or the tip stays in the air when the stem is taken.
+const OVERHANG: i32 = 4;
 const MAX_ABOVE: i32 = 96;
 /// How many plants may change shape in one tick, so a whole field ripening at once
 /// does not rebuild the world in a single frame.
@@ -92,6 +95,8 @@ pub struct Farm {
     pub selected: Crop,
     /// Bumps whenever the pouch or a plant changes, so the window title can refresh.
     pub revision: u32,
+    /// Voxels cleared to make the last bed. The game settles these so a cut stalk falls.
+    cleared: Vec<(IVec3, Voxel)>,
 }
 
 impl Farm {
@@ -104,6 +109,7 @@ impl Farm {
             produce: [0; 5],
             selected: Crop::Wheat,
             revision: 0,
+            cleared: Vec::new(),
         }
     }
 
@@ -142,6 +148,7 @@ impl Farm {
     /// Plants the selected seed on the soil voxel the player is looking at.
     /// The sprout is centred on that soil's farm square.
     pub fn try_plant(&mut self, world: &mut World, soil: IVec3) -> bool {
+        self.cleared.clear();
         if self.seeds[self.selected as usize] == 0 {
             return false;
         }
@@ -159,7 +166,8 @@ impl Farm {
         if !column_is_open(world, x, z, soil_y) {
             return false;
         }
-        let wheat = clear_soft(world, x, z, soil_y);
+        let (wheat, cleared) = clear_soft(world, x, z, soil_y);
+        self.cleared = cleared;
         self.note_wild_wheat(wheat);
         till(world, x, z, soil_y);
         self.seeds[self.selected as usize] -= 1;
@@ -206,9 +214,15 @@ impl Farm {
         }
     }
 
-    /// Drops a square whose plant a bullet or a blast erased. A nick that leaves part
-    /// of the plant standing keeps the plot, so it can still be harvested. Nothing is
-    /// added to the pouch: this is not a harvest.
+    /// Voxels removed to open the last bed. Settling them drops anything the cut left unsupported.
+    pub fn take_cleared(&mut self) -> Vec<(IVec3, Voxel)> {
+        std::mem::take(&mut self.cleared)
+    }
+
+    /// Drops a square whose plant a bullet or a blast erased. Call this after `settle`:
+    /// a stem cut leaves the top in place until physics takes it, and a ripe plot with
+    /// nothing left to cut would block the square forever. A nick that leaves part of
+    /// the plant standing keeps the plot. Nothing is added to the pouch.
     pub fn release(&mut self, world: &World, removed: &[(IVec3, Voxel)]) {
         if removed.is_empty() {
             return;
@@ -309,6 +323,10 @@ fn is_wild_wheat(v: Voxel) -> bool {
     matches!(v, WHEAT_STEM1 | WHEAT_STEM2 | WHEAT_GOLD1 | WHEAT_GOLD2 | WHEAT_GOLD3 | WHEAT_DARK)
 }
 
+fn is_flower(v: Voxel) -> bool {
+    matches!(v, POPPY1 | POPPY2 | CORNFLOWER1 | CORNFLOWER2 | DANDELION | DAISY)
+}
+
 fn is_crop_voxel(v: Voxel) -> bool {
     (CROP_VOXEL_FIRST..=CROP_VOXEL_LAST).contains(&v)
 }
@@ -363,23 +381,37 @@ fn column_is_open(world: &World, x: i32, z: i32, soil_y: i32) -> bool {
     true
 }
 
-fn clear_soft(world: &mut World, x: i32, z: i32, soil_y: i32) -> u32 {
+fn clear_soft(world: &mut World, x: i32, z: i32, soil_y: i32) -> (u32, Vec<(IVec3, Voxel)>) {
     let mut wheat = 0u32;
-    for dz in -ERASE_R..=ERASE_R {
-        for dx in -ERASE_R..=ERASE_R {
-            for y in (soil_y + 1)..(soil_y + 1 + MAX_ABOVE) {
+    let mut removed = Vec::new();
+    let reach = ERASE_R + OVERHANG;
+    let y0 = soil_y + 1;
+    let y1 = soil_y + 1 + MAX_ABOVE;
+    for dz in -reach..=reach {
+        for dx in -reach..=reach {
+            let inner = dx.abs() <= ERASE_R && dz.abs() <= ERASE_R;
+            // Bottom to top, so a tuft whose support was just cleared is seen as airborne.
+            for y in y0..y1 {
                 let p = IVec3::new(x + dx, y, z + dz);
                 let v = world.get(p);
+                let drop = if inner {
+                    is_soft_plant(v)
+                } else {
+                    // The fringe only takes wheat, flowers, and leaves that are not the ground.
+                    is_wild_wheat(v) || is_flower(v) || (is_cover(v) && !is_soil(world.get(p - IVec3::Y)))
+                };
+                if !drop {
+                    continue;
+                }
                 if is_wild_wheat(v) {
                     wheat += 1;
                 }
-                if is_soft_plant(v) {
-                    world.set(p, EMPTY);
-                }
+                removed.push((p, v));
+                world.set(p, EMPTY);
             }
         }
     }
-    wheat
+    (wheat, removed)
 }
 
 fn clear_crop(world: &mut World, x: i32, z: i32, soil_y: i32) {
@@ -407,7 +439,14 @@ fn till(world: &mut World, x: i32, z: i32, soil_y: i32) {
 }
 
 fn put(world: &mut World, x: i32, y: i32, z: i32, v: Voxel) {
-    world.set(IVec3::new(x, y, z), v);
+    let p = IVec3::new(x, y, z);
+    let here = world.get(p);
+    // Leaves and fruit stay out of the hillside. Overwriting dirt and then harvesting
+    // it would leave a hole; grass is soil too, so the slope's surface is kept.
+    if here != EMPTY && (is_soil(here) || !is_soft_plant(here)) {
+        return;
+    }
+    world.set(p, v);
 }
 
 fn stem(world: &mut World, x: i32, z: i32, y0: i32, y1: i32, v: Voxel) {
@@ -746,6 +785,51 @@ mod tests {
         assert_eq!(farm.seeds[Crop::Pumpkin as usize], seeds - 1, "a blast does not refund the seed");
         assert_eq!(farm.produce[Crop::Pumpkin as usize], 0);
         assert!(farm.try_plant(&mut world, soil), "the square can be planted again");
+    }
+
+    #[test]
+    fn a_plant_does_not_dig_a_hole_in_a_slope() {
+        let (mut world, soil) = bed();
+        let (x, z) = plot_at(soil);
+        let step = IVec3::new(x + 3, soil.y + 1, z);
+        world.set(step, DIRT1);
+        world.set(step + IVec3::Y, GRASS1);
+        let mut farm = Farm::new();
+        farm.select(Crop::Pumpkin);
+        assert!(farm.try_plant(&mut world, soil));
+        farm.grow(&mut world, 12.0);
+        assert_eq!(world.get(step), DIRT1, "the leaf disc must not replace the hillside");
+        let leaf = (soil.y + 1..soil.y + 20)
+            .flat_map(|y| {
+                (-ERASE_R..=ERASE_R).flat_map(move |dz| {
+                    (-ERASE_R..=ERASE_R).map(move |dx| IVec3::new(x + dx, y, z + dz))
+                })
+            })
+            .find(|&p| is_crop_voxel(world.get(p)))
+            .expect("the pumpkin grew a leaf");
+        let leaf_v = world.get(leaf);
+        farm.collect(&mut world, &[(leaf, leaf_v)]);
+        assert_eq!(world.get(step), DIRT1, "harvesting must not leave a hole");
+    }
+
+    #[test]
+    fn planting_takes_the_wheat_ear_that_sticks_out_of_the_bed() {
+        let (mut world, soil) = bed();
+        let (x, z) = plot_at(soil);
+        for dy in 0..24 {
+            world.set(IVec3::new(x + 8, soil.y + 1 + dy, z), WHEAT_STEM1);
+        }
+        let ear = IVec3::new(x + 11, soil.y + 20, z);
+        world.set(ear - IVec3::X, WHEAT_GOLD1);
+        world.set(ear, WHEAT_GOLD1);
+        let leaf = IVec3::new(x + 11, soil.y + 12, z);
+        world.set(leaf, GRASS4);
+        let ground = IVec3::new(x + 11, soil.y, z);
+        let mut farm = Farm::new();
+        assert!(farm.try_plant(&mut world, soil));
+        assert_eq!(world.get(ear), EMPTY, "the ear past the bed is cleared");
+        assert_eq!(world.get(leaf), EMPTY, "a leaf with nothing under it is cleared");
+        assert_eq!(world.get(ground), GRASS1, "the fringe does not peel the ground");
     }
 
     #[test]

@@ -377,7 +377,14 @@ impl MicroYard {
         if apart.x * apart.x + apart.z * apart.z > PLANT_REACH * PLANT_REACH {
             return false;
         }
-        self.farm.try_plant(&mut engine.world, hit.voxel)
+        if !self.farm.try_plant(&mut engine.world, hit.voxel) {
+            return false;
+        }
+        let cleared = self.farm.take_cleared();
+        if !cleared.is_empty() {
+            engine.settle(&cleared);
+        }
+        true
     }
 
     fn break_world(&mut self, engine: &mut Engine, at: Vec3, radius: f32, power: u8, speed: f32) -> usize {
@@ -388,9 +395,10 @@ impl MicroYard {
         let n = removed.len();
         let sample: Vec<_> = removed.iter().step_by((n / 64).max(1)).copied().collect();
         engine.debris.burst(&sample, at, speed, &engine.palette);
-        // A bullet or a blast that erases a plant frees the square. It is not a harvest.
-        self.farm.release(&engine.world, &removed);
+        // Settle first. A stem cut leaves the top standing until it is detached, and
+        // release has to see that the plant is actually gone.
         engine.settle(&removed);
+        self.farm.release(&engine.world, &removed);
         self.wrecked += n;
         n
     }
@@ -856,6 +864,43 @@ mod tests {
         );
         assert_eq!(game.farm.plot_count(), 1);
         assert_eq!(game.farm.seeds[farm::Crop::Wheat as usize], seeds - 1);
+    }
+
+    /// Cutting the stem lets the top fall. The plot has to go with it, or the square
+    /// stays taken with nothing left to harvest.
+    #[test]
+    fn cutting_a_stem_frees_the_square_after_the_top_falls() {
+        use voxel_engine::IVec3;
+        let mut engine = Engine::new(&Config {
+            title: "stem".into(),
+            world_chunks: IVec3::new(4, 2, 4),
+            debris_cap: 64,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 10..120 {
+            for x in 10..120 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        let mut game = MicroYard::new();
+        assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
+        game.farm.grow(&mut engine.world, 6.1);
+        let seeds = game.farm.seeds[farm::Crop::Wheat as usize];
+        let base = (5..40)
+            .find_map(|y| {
+                (30..80).find_map(|z| {
+                    (30..80).find_map(|x| {
+                        let p = IVec3::new(x, y, z);
+                        (engine.world.get(p) == palette::CROP_STEM).then_some(p)
+                    })
+                })
+            })
+            .expect("the young wheat has a stem");
+        game.break_world(&mut engine, base.as_vec3() + Vec3::splat(0.5), 1.2, 2, 20.0);
+        assert_eq!(game.farm.plot_count(), 0, "the fallen top should free the square");
+        assert_eq!(game.farm.seeds[farm::Crop::Wheat as usize], seeds, "the fall is not a harvest");
+        assert!(game.farm.try_plant(&mut engine.world, IVec3::new(40, 4, 40)));
     }
 
     #[test]
