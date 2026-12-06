@@ -25,10 +25,12 @@ whether the animals are hungry. Wheat in the barn is not money.
    wheat for the barn and one wheat seed. Coins stay at zero.
 2. **Sell** (`Tab`): the market opens on the sell page. Keys `1`–`7` sell the whole
    stack of wheat, pumpkin, tomato, potato, cabbage, eggs or milk. That is the only
-   way to earn coins.
+   way to earn coins. Key `8` fills the buyer's order: half again the spot price, but
+   only for the amount they asked for.
 3. **Feed** the chicken instead of selling the wheat. Look at it and press `F`. One
-   wheat makes it lay an egg about eight seconds later. An egg sells for more than the
-   wheat. A cow eats four wheat and gives milk, which pays better still and takes longer.
+   wheat makes it lay an egg about eight seconds later. The egg stays in the nest until
+   you look at the chicken and press `F` again. A full nest waits. An egg sells for more
+   than the wheat. A cow eats four wheat and gives milk, which pays better still.
 4. **Plant**: pick a seed with `3`–`7`, look at open ground and press `F`. The line under
    the crosshair says what `F` will do, or why it cannot. Looking at an animal feeds it
    instead of planting.
@@ -48,9 +50,9 @@ whether the animals are hungry. Wheat in the barn is not money.
 | Hold left button | Swing the scythe, or fire the rifle |
 | `1` `2` or Q | Scythe, rifle |
 | `3`–`7` | Pick a seed: wheat, pumpkin, tomato, potato, cabbage |
-| F | Plant the seed where you look, or feed the animal you look at |
+| F | Plant where you look, or feed an animal, or take its eggs or milk |
 | E | Climb into the tractor when next to it, or out |
-| Tab | Open or close the market. It opens on Sell: `1`–`7` sell a stack |
+| Tab | Open or close the market. It opens on Sell: `1`–`7` sell a stack, `8` fills the order |
 | X | While the market is open, switch between Sell and Buy |
 | 1–9, 0, - | On the buy page: seeds, upgrades, a chicken, a cow, the trophy |
 | J | Open or close the achievements |

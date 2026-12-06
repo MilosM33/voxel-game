@@ -137,6 +137,7 @@ pub enum Step {
     CutWheat,
     Sell,
     Feed,
+    Gather,
     Plant,
     Buy,
     Trophy,
@@ -149,6 +150,7 @@ impl Step {
             Step::CutWheat => "CUT WILD WHEAT. IT STAYS IN THE BARN",
             Step::Sell => "PRESS TAB AND SELL WHEAT FOR COINS",
             Step::Feed => "LOOK AT THE CHICKEN AND PRESS F TO FEED IT",
+            Step::Gather => "PRESS F ON THE CHICKEN TO TAKE THE EGG",
             Step::Plant => "LOOK AT THE GROUND AND PRESS F TO PLANT A SEED",
             Step::Buy => "PRESS TAB, THEN X, AND SPEND COINS",
             Step::Trophy => "EARN 1500 COINS FOR THE FARM OF THE YEAR TROPHY",
@@ -179,7 +181,17 @@ pub struct Market {
     /// Cows bought.
     pub cows_owned: u32,
     fed: bool,
+    gathered: bool,
     page: MarketPage,
+}
+
+/// The buyer on the sell page. `reward` is more than selling that pile at the spot price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub crop: Crop,
+    pub amount: u32,
+    pub reward: u32,
+    pub spot: u32,
 }
 
 impl Market {
@@ -203,6 +215,7 @@ impl Market {
             chickens_owned: 0,
             cows_owned: 0,
             fed: false,
+            gathered: false,
             page: MarketPage::Sell,
         };
         for slot in 0..3 {
@@ -356,6 +369,36 @@ impl Market {
         Ok("FARM OF THE YEAR!".into())
     }
 
+    /// What the buyer will pay for a set amount. Half again the spot price.
+    pub fn offer(&self) -> Offer {
+        let order = self.orders[0];
+        let spot = order.amount * unit_price(order.crop);
+        Offer {
+            crop: order.crop,
+            amount: order.amount,
+            reward: spot * 3 / 2,
+            spot,
+        }
+    }
+
+    /// Sells exactly the buyer's amount, at the premium, and asks for a bigger order.
+    pub fn fill_offer(&mut self, produce: &mut [u32; 5]) -> Result<Sale, String> {
+        let offer = self.offer();
+        let have = produce[offer.crop as usize];
+        if have < offer.amount {
+            let name = offer.crop.name().to_uppercase();
+            return Err(format!("NEED {} MORE {name}", offer.amount - have));
+        }
+        produce[offer.crop as usize] -= offer.amount;
+        self.coins += offer.reward;
+        if offer.crop == Crop::Wheat {
+            self.wheat_sold += offer.amount;
+        }
+        self.sales += 1;
+        self.orders[0] = self.next_order(0);
+        Ok(Sale { amount: offer.amount, coins: offer.reward })
+    }
+
     /// Sells every unit of `crop` in the barn at the spot price.
     pub fn sell_crop(&mut self, crop: Crop, produce: &mut [u32; 5]) -> Result<Sale, String> {
         let amount = produce[crop as usize];
@@ -445,6 +488,11 @@ impl Market {
         self.fed = true;
     }
 
+    /// Records taking eggs or milk off an animal.
+    pub fn note_gathered(&mut self) {
+        self.gathered = true;
+    }
+
     /// What the player should try next.
     pub fn step(&self) -> Step {
         if !self.did[0] {
@@ -453,6 +501,8 @@ impl Market {
             Step::Sell
         } else if !self.fed {
             Step::Feed
+        } else if !self.gathered {
+            Step::Gather
         } else if !self.did[1] {
             Step::Plant
         } else if !self.did[4] {
@@ -556,6 +606,10 @@ mod tests {
             "LOOK AT THE CHICKEN AND PRESS F TO FEED IT"
         );
         assert_eq!(
+            Step::Gather.text(),
+            "PRESS F ON THE CHICKEN TO TAKE THE EGG"
+        );
+        assert_eq!(
             Step::Plant.text(),
             "LOOK AT THE GROUND AND PRESS F TO PLANT A SEED"
         );
@@ -593,6 +647,8 @@ mod tests {
         m.sell_crop(Crop::Wheat, &mut produce).unwrap();
         assert_eq!(m.step(), Step::Feed);
         m.note_fed();
+        assert_eq!(m.step(), Step::Gather);
+        m.note_gathered();
         assert_eq!(m.step(), Step::Plant);
         m.note(&FarmEvent::Planted {
             crop: Crop::Tomato,
@@ -768,5 +824,29 @@ mod tests {
         }
         assert!(m.orders[0].amount <= 3000);
         assert!(m.orders[1].amount <= 14 && m.orders[2].amount <= 14);
+    }
+
+    #[test]
+    fn the_buyer_pays_half_again_the_spot_price_for_a_set_amount() {
+        let mut m = Market::new();
+        let mut produce = [0u32; 5];
+        let offer = m.offer();
+        assert_eq!(offer.crop, Crop::Wheat);
+        assert_eq!(offer.amount, 12);
+        assert_eq!(offer.spot, 24);
+        assert_eq!(offer.reward, 36);
+        produce[Crop::Wheat as usize] = 11;
+        assert_eq!(m.fill_offer(&mut produce).unwrap_err(), "NEED 1 MORE WHEAT");
+        assert_eq!(m.coins, 0);
+        produce[Crop::Wheat as usize] = 20;
+        assert_eq!(
+            m.fill_offer(&mut produce).unwrap(),
+            Sale { amount: 12, coins: 36 }
+        );
+        assert_eq!(produce[Crop::Wheat as usize], 8);
+        assert_eq!(m.coins, 36);
+        assert_eq!(m.wheat_sold, 12);
+        assert!(m.offer().amount > 12);
+        assert!(m.offer().reward > m.offer().spot);
     }
 }

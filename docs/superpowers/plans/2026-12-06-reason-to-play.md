@@ -173,6 +173,14 @@ The integrator then wires `main.rs` and `hud.rs`: stop auto-delivery, key handli
 animal models, prompts, the ledger, achievements, and the tests in `main.rs` that
 still expect an order to pay itself (`the_screen_follows_planting_harvest_and_orders`).
 
+## Follow-up, after the first loop landed
+
+Eggs and milk stay on the animal until the player takes them with `F`. A chicken nest
+holds 3 and a cow's pail holds 2. A full nest pauses the queue, so a feed is not lost.
+The sell page's `8` key fills the wheat buyer for half again the spot price, and only
+for the amount asked. The guide adds a gather step. Full Nest replaces Sower, because
+the panel still holds 16 rows. Three wood posts mark the first chicken's spot.
+
 ## Tests that must end green
 
 - `cargo test -p micro_yard --lib` is not a lib; tests live in the binary:
