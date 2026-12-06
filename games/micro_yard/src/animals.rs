@@ -4,7 +4,7 @@
 //! live with the market. A feed spends wheat only, and buying an animal is someone else's
 //! coins: [`Herd::add`] just makes room for one more.
 //!
-use voxel_engine::{IVec3, Voxel, VoxelGrid};
+use voxel_engine::{IVec3, Voxel, VoxelGrid, World};
 
 use crate::palette::*;
 
@@ -28,10 +28,12 @@ pub enum AnimalKind {
 }
 
 /// One animal. `queued` is seconds of production still waiting to finish.
+/// `held` is eggs or milk sitting on the animal until the player takes them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Animal {
     pub kind: AnimalKind,
     pub queued: f32,
+    pub held: u32,
 }
 
 /// What a tick finished. The count is how many of that product landed this tick.
@@ -51,6 +53,8 @@ pub struct Herd {
     pub fed_total: u32,
     /// Animals added with [`Herd::add`]. The starting chicken is not counted.
     pub bought: u32,
+    /// Times a nest filled to its cap. Gathering does not take this back.
+    pub nests_filled: u32,
 }
 
 impl Herd {
@@ -60,11 +64,13 @@ impl Herd {
             animals: vec![Animal {
                 kind: AnimalKind::Chicken,
                 queued: 0.0,
+                held: 0,
             }],
             eggs: 0,
             milk: 0,
             fed_total: 0,
             bought: 0,
+            nests_filled: 0,
         }
     }
 
@@ -127,22 +133,28 @@ impl Herd {
         Ok(())
     }
 
-    /// Advances every queue by `dt` seconds. Each finished cycle adds one egg or one milk.
-    /// An empty queue produces nothing, and time past the end of a queue is dropped.
+    /// Advances every queue by `dt` seconds. A finished cycle sits on the animal
+    /// until [`gather`](Self::gather). A full nest pauses the queue, so wheat already
+    /// fed is not lost. An empty queue produces nothing.
     pub fn tick(&mut self, dt: f32) -> Vec<HerdEvent> {
         let mut laid = 0u32;
         let mut milked = 0u32;
         if dt > 0.0 {
             for animal in &mut self.animals {
-                let n = take_products(&mut animal.queued, dt, cycle_seconds(animal.kind));
+                let cap = nest_cap(animal.kind);
+                let room = cap.saturating_sub(animal.held);
+                let before = animal.held;
+                let n = take_products(&mut animal.queued, dt, cycle_seconds(animal.kind), room);
+                animal.held += n;
+                if animal.kind == AnimalKind::Chicken && before < cap && animal.held >= cap {
+                    self.nests_filled += 1;
+                }
                 match animal.kind {
                     AnimalKind::Chicken => laid += n,
                     AnimalKind::Cow => milked += n,
                 }
             }
         }
-        self.eggs += laid;
-        self.milk += milked;
         let mut events = Vec::new();
         if laid > 0 {
             events.push(HerdEvent::Laid(laid));
@@ -151,6 +163,34 @@ impl Herd {
             events.push(HerdEvent::Milked(milked));
         }
         events
+    }
+
+    /// The animal index of the `nth` animal of `kind`, in pen order.
+    pub fn index_of(&self, kind: AnimalKind, nth: usize) -> Option<usize> {
+        self.animals.iter().enumerate().filter(|(_, a)| a.kind == kind).nth(nth).map(|(i, _)| i)
+    }
+
+    /// Eggs or milk waiting on that animal. Zero when the index is missing.
+    pub fn held_at(&self, index: usize) -> u32 {
+        self.animals.get(index).map(|a| a.held).unwrap_or(0)
+    }
+
+    /// Moves everything that animal is holding into the barn piles (`eggs` / `milk`).
+    pub fn gather(&mut self, index: usize) -> Result<u32, String> {
+        let Some(animal) = self.animals.get_mut(index) else {
+            return Err("NOTHING TO GATHER".into());
+        };
+        if animal.held == 0 {
+            return Err("NOTHING TO GATHER".into());
+        }
+        let n = animal.held;
+        let kind = animal.kind;
+        animal.held = 0;
+        match kind {
+            AnimalKind::Chicken => self.eggs += n,
+            AnimalKind::Cow => self.milk += n,
+        }
+        Ok(n)
     }
 
     /// Appends one animal under the slot cap. Does not spend coins.
@@ -162,7 +202,7 @@ impl Herd {
             }
             .into());
         }
-        self.animals.push(Animal { kind, queued: 0.0 });
+        self.animals.push(Animal { kind, queued: 0.0, held: 0 });
         self.bought += 1;
         Ok(())
     }
@@ -223,6 +263,14 @@ fn queue_limit(kind: AnimalKind) -> f32 {
     cycle_seconds(kind) * queue_cycles(kind) as f32
 }
 
+/// Eggs or pails one animal will hold before it stops producing.
+fn nest_cap(kind: AnimalKind) -> u32 {
+    match kind {
+        AnimalKind::Chicken => 3,
+        AnimalKind::Cow => 2,
+    }
+}
+
 fn has_queue_room(queued: f32, kind: AnimalKind) -> bool {
     queued + cycle_seconds(kind) <= queue_limit(kind) + 1e-3
 }
@@ -230,17 +278,18 @@ fn has_queue_room(queued: f32, kind: AnimalKind) -> bool {
 /// Seconds of queued work small enough to treat as empty.
 const TIME_EPS: f32 = 1e-4;
 
-/// Finishes a product whenever a cycle's remaining time runs out.
-/// Queued time is packed in whole cycles, so a partial cycle is the front of the queue.
-fn take_products(queued: &mut f32, dt: f32, cycle: f32) -> u32 {
-    if *queued <= TIME_EPS || dt <= TIME_EPS || cycle <= TIME_EPS {
+/// Finishes a product whenever a cycle's remaining time runs out, up to `room` products.
+/// `room` of 0 pauses the queue: queued time stays put. Queued time is packed in whole
+/// cycles, so a partial cycle is the front of the queue.
+fn take_products(queued: &mut f32, dt: f32, cycle: f32, room: u32) -> u32 {
+    if room == 0 || *queued <= TIME_EPS || dt <= TIME_EPS || cycle <= TIME_EPS {
         return 0;
     }
     let mut left = dt;
     let mut n = 0u32;
-    let guard = ((*queued / cycle).ceil() as u32).saturating_add(1);
+    let guard = ((*queued / cycle).ceil() as u32).saturating_add(1).min(room);
     for _ in 0..guard {
-        if *queued <= TIME_EPS || left <= TIME_EPS {
+        if *queued <= TIME_EPS || left <= TIME_EPS || n >= room {
             break;
         }
         let rem = *queued % cycle;
@@ -262,6 +311,22 @@ fn take_products(queued: &mut f32, dt: f32, cycle: f32) -> u32 {
         }
     }
     n
+}
+
+/// Three wood posts around the first chicken, clear of the tractor and the wheat.
+pub fn stamp_pen(world: &mut World) {
+    let posts = [(430, 780), (430, 830), (510, 830)];
+    for (x, z) in posts {
+        let y = crate::courtyard::terrain_y(x, z);
+        for dy in 1..24 {
+            world.set(IVec3::new(x, y + dy, z), WOOD1);
+            world.set(IVec3::new(x + 1, y + dy, z), WOOD3);
+            world.set(IVec3::new(x, y + dy, z + 1), WOOD2);
+        }
+        world.set(IVec3::new(x, y + 24, z), WOOD4);
+        world.set(IVec3::new(x + 1, y + 24, z), WOOD4);
+        world.set(IVec3::new(x, y + 24, z + 1), WOOD4);
+    }
 }
 
 fn fill_grid(g: &mut VoxelGrid, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, v: Voxel) {
@@ -384,7 +449,11 @@ mod tests {
         assert_eq!(herd.animals[0].queued, cycle_seconds(AnimalKind::Chicken));
         let events = herd.tick(8.0);
         assert_eq!(events, vec![HerdEvent::Laid(1)]);
+        assert_eq!(herd.animals[0].held, 1);
+        assert_eq!(herd.eggs, 0, "the egg stays in the nest until it is taken");
+        assert_eq!(herd.gather(0).unwrap(), 1);
         assert_eq!(herd.eggs, 1);
+        assert_eq!(herd.animals[0].held, 0);
         assert_eq!(herd.milk, 0);
         assert_eq!(herd.animals[0].queued, 0.0);
         assert_eq!(herd.hungry_chickens(), 1);
@@ -402,11 +471,14 @@ mod tests {
         assert_eq!(herd.animals[0].queued, 5.0);
         assert_eq!(herd.tick(5.0), vec![HerdEvent::Laid(1)]);
         assert_eq!(herd.animals[0].queued, 0.0);
+        assert_eq!(herd.animals[0].held, 1);
+        assert_eq!(herd.eggs, 0);
 
         let mut wheat = 1u32;
         herd.feed(AnimalKind::Chicken, &mut wheat).unwrap();
         assert_eq!(herd.tick(100.0), vec![HerdEvent::Laid(1)]);
-        assert_eq!(herd.eggs, 2);
+        assert_eq!(herd.animals[0].held, 2);
+        assert_eq!(herd.eggs, 0);
         assert_eq!(herd.animals[0].queued, 0.0);
     }
 
@@ -440,9 +512,31 @@ mod tests {
         assert_eq!(herd.tick(8.0), vec![HerdEvent::Laid(1)]);
         assert_eq!(herd.tick(8.0), vec![HerdEvent::Laid(1)]);
         assert_eq!(herd.tick(8.0), vec![HerdEvent::Laid(1)]);
-        assert_eq!(herd.eggs, 3);
+        assert_eq!(herd.animals[0].held, 3);
+        assert_eq!(herd.eggs, 0);
+        assert_eq!(herd.nests_filled, 1);
         assert_eq!(herd.animals[0].queued, 0.0);
         assert!(herd.tick(8.0).is_empty());
+    }
+
+    #[test]
+    fn a_full_nest_pauses_the_next_egg_until_it_is_taken() {
+        let mut herd = Herd::new();
+        let mut wheat = 10u32;
+        for _ in 0..3 {
+            herd.feed(AnimalKind::Chicken, &mut wheat).unwrap();
+        }
+        herd.tick(24.0);
+        assert_eq!(herd.animals[0].held, 3);
+        assert_eq!(herd.nests_filled, 1);
+        herd.feed(AnimalKind::Chicken, &mut wheat).unwrap();
+        assert!(herd.tick(8.0).is_empty(), "a full nest does not take the next egg");
+        assert!(herd.animals[0].queued > 7.0, "the feed is still queued");
+        assert_eq!(herd.gather(0).unwrap(), 3);
+        assert_eq!(herd.eggs, 3);
+        assert_eq!(herd.tick(8.0), vec![HerdEvent::Laid(1)]);
+        assert_eq!(herd.animals[0].held, 1);
+        assert_eq!(herd.nests_filled, 1, "gathering does not fill the nest again");
     }
 
     #[test]
@@ -489,6 +583,10 @@ mod tests {
         assert_eq!(wheat, 0);
         assert_eq!(feed_cost(AnimalKind::Cow), 4);
         assert_eq!(herd.tick(14.0), vec![HerdEvent::Milked(1)]);
+        let cow = herd.index_of(AnimalKind::Cow, 0).unwrap();
+        assert_eq!(herd.held_at(cow), 1);
+        assert_eq!(herd.milk, 0);
+        assert_eq!(herd.gather(cow).unwrap(), 1);
         assert_eq!(herd.milk, 1);
         assert_eq!(herd.eggs, 0);
         assert_eq!(herd.hungry_cows(), 1);
@@ -510,7 +608,9 @@ mod tests {
         assert_eq!(wheat, 12);
         assert_eq!(herd.tick(14.0), vec![HerdEvent::Milked(1)]);
         assert_eq!(herd.tick(14.0), vec![HerdEvent::Milked(1)]);
-        assert_eq!(herd.milk, 2);
+        assert_eq!(herd.held_at(herd.index_of(AnimalKind::Cow, 0).unwrap()), 2);
+        assert_eq!(herd.milk, 0);
+        assert_eq!(herd.nests_filled, 0, "a cow's pail is not the chicken nest");
         for _ in 0..2 {
             herd.add(AnimalKind::Cow).unwrap();
         }

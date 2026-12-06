@@ -112,7 +112,15 @@ impl MicroYard {
         if self.driving {
             return None;
         }
-        if let Some(kind) = self.animal_aimed(engine) {
+        if let Some((kind, index)) = self.animal_aimed(engine) {
+            let held = self.herd.held_at(index);
+            if held > 0 {
+                let name = match kind {
+                    crate::animals::AnimalKind::Chicken => "EGGS",
+                    crate::animals::AnimalKind::Cow => "MILK",
+                };
+                return Some(Prompt { text: format!("F: TAKE {held} {name}"), color: GOLD });
+            }
             let cost = crate::animals::feed_cost(kind);
             let name = match kind {
                 crate::animals::AnimalKind::Chicken => "CHICKEN",
@@ -268,7 +276,8 @@ impl MicroYard {
 
     fn draw_sell(&self, ui: &mut Ui) {
         let lines = self.market.sell_lines(&self.farm.produce, self.herd.eggs, self.herd.milk);
-        let (w, h) = (700.0, 118.0 + lines.len() as f32 * 40.0);
+        let offer = self.market.offer();
+        let (w, h) = (700.0, 118.0 + (lines.len() as f32 + 1.0) * 40.0);
         let at = UiPos::new(0.5, 0.5, -w * 0.5, -h * 0.5);
         ui.rect(at.moved(-3.0, -3.0), w + 6.0, h + 6.0, GOLD, 1.0);
         ui.rect(at, w, h, PANEL, 0.96);
@@ -285,12 +294,24 @@ impl MicroYard {
             let pay = if have { format!("+{} COINS", line.payout) } else { "NOTHING".into() };
             ui.text(at.moved(w - 20.0, y), 2.0, if have { GOLD } else { DIM }, Align::Right, &pay);
         }
+        let y = 76.0 + lines.len() as f32 * 40.0;
+        let name = offer.crop.name().to_uppercase();
+        ui.text(at.moved(20.0, y), 2.0, GOLD, Align::Left, "8");
+        ui.text(at.moved(48.0, y), 2.0, WHITE, Align::Left, &format!("{name} ORDER"));
+        ui.text(
+            at.moved(48.0, y + 18.0),
+            1.5,
+            DIM,
+            Align::Left,
+            &format!("{} FOR THE BUYER, SPOT PAYS {}", offer.amount, offer.spot),
+        );
+        ui.text(at.moved(w - 20.0, y), 2.0, GOLD, Align::Right, &format!("+{} COINS", offer.reward));
         ui.text(
             at.moved(w * 0.5, h - 26.0),
             2.0,
             WHITE,
             Align::Center,
-            "PRESS 1-7 TO SELL THE STACK     X: BUY     TAB TO CLOSE",
+            "1-7 SELL THE STACK    8 FILLS THE ORDER    X: BUY",
         );
     }
 
@@ -351,8 +372,8 @@ fn draw_help(ui: &mut Ui) {
     ui.text(at.moved(20.0, 16.0), 3.0, GOLD, Align::Left, "HOW TO FARM");
     let how = [
         "CUT WILD WHEAT. IT STAYS IN THE BARN UNTIL YOU SELL IT.",
-        "FEED WHEAT TO A CHICKEN FOR EGGS, OR A COW FOR MILK.",
-        "EGGS AND MILK SELL FOR MORE THAN THE WHEAT THEY COST.",
+        "FEED WHEAT TO A CHICKEN. PRESS F AGAIN TO TAKE THE EGG.",
+        "KEY 8 SELLS A SET AMOUNT TO THE BUYER FOR MORE.",
     ];
     for (i, line) in how.iter().enumerate() {
         ui.text(at.moved(20.0, 50.0 + i as f32 * 18.0), 1.5, WHITE, Align::Left, line);

@@ -188,6 +188,7 @@ struct MicroYard {
     fed_seen: u32,
     eggs_seen: u32,
     milk_seen: u32,
+    nests_seen: u32,
     /// Short messages on the screen, oldest first.
     toasts: Vec<hud::Toast>,
     show_market: bool,
@@ -226,6 +227,7 @@ impl MicroYard {
             fed_seen: 0,
             eggs_seen: 0,
             milk_seen: 0,
+            nests_seen: 0,
             toasts: Vec::new(),
             show_market: false,
             show_help: false,
@@ -265,6 +267,8 @@ impl MicroYard {
         self.eggs_seen = self.eggs_laid;
         a.add("milk_got", self.milk_got.saturating_sub(self.milk_seen) as f64);
         self.milk_seen = self.milk_got;
+        a.add("nests_filled", self.herd.nests_filled.saturating_sub(self.nests_seen) as f64);
+        self.nests_seen = self.herd.nests_filled;
     }
 
     fn parts(&self) -> Parts {
@@ -278,6 +282,7 @@ impl MicroYard {
     fn reset(&mut self, engine: &mut Engine) {
         let mut world = World::new(courtyard::WORLD_CHUNKS);
         courtyard::build(&mut world);
+        animals::stamp_pen(&mut world);
         engine.replace_world(world);
         for g in self.grenades.drain(..) {
             engine.remove_model(g.model);
@@ -334,6 +339,7 @@ impl MicroYard {
         self.fed_seen = 0;
         self.eggs_seen = 0;
         self.milk_seen = 0;
+        self.nests_seen = 0;
         self.ensure_animal_models(engine);
         self.toasts.clear();
         self.show_market = false;
@@ -362,12 +368,10 @@ impl MicroYard {
         for event in self.herd.tick(dt) {
             match event {
                 animals::HerdEvent::Laid(n) => {
-                    self.eggs_laid += n;
-                    self.say(format!("+{n} EGGS"), [0.96, 0.95, 0.90]);
+                    self.say(format!("+{n} EGGS IN THE NEST"), [0.96, 0.95, 0.90]);
                 }
                 animals::HerdEvent::Milked(n) => {
-                    self.milk_got += n;
-                    self.say(format!("+{n} MILK"), [0.96, 0.95, 0.90]);
+                    self.say(format!("+{n} MILK IN THE PAIL"), [0.96, 0.95, 0.90]);
                 }
             }
         }
@@ -396,6 +400,21 @@ impl MicroYard {
             KeyCode::Digit6,
             KeyCode::Digit7,
         ];
+        if engine.input.key_pressed(KeyCode::Digit8) {
+            let offer = self.market.offer();
+            match self.market.fill_offer(&mut self.farm.produce) {
+                Ok(sale) => self.say(
+                    format!(
+                        "SOLD {} {} TO THE BUYER  +{} COINS",
+                        sale.amount,
+                        offer.crop.name().to_uppercase(),
+                        sale.coins
+                    ),
+                    [1.0, 0.82, 0.30],
+                ),
+                Err(text) => self.say(text, [1.0, 0.48, 0.42]),
+            }
+        }
         for (i, key) in KEYS.into_iter().enumerate() {
             if !engine.input.key_pressed(key) {
                 continue;
@@ -1054,8 +1073,8 @@ impl MicroYard {
         }
     }
 
-    /// The animal under the crosshair, close enough to feed.
-    fn animal_aimed(&self, engine: &Engine) -> Option<animals::AnimalKind> {
+    /// The animal under the crosshair, close enough to feed or gather, and its herd index.
+    fn animal_aimed(&self, engine: &Engine) -> Option<(animals::AnimalKind, usize)> {
         let parts = self.parts.as_ref()?;
         if self.driving || (self.chicken_models.is_empty() && self.cow_models.is_empty()) {
             return None;
@@ -1072,10 +1091,12 @@ impl MicroYard {
         if apart.length() > 160.0 {
             return None;
         }
-        if self.chicken_models.contains(&hit.id) {
-            Some(animals::AnimalKind::Chicken)
-        } else if self.cow_models.contains(&hit.id) {
-            Some(animals::AnimalKind::Cow)
+        if let Some(slot) = self.chicken_models.iter().position(|id| *id == hit.id) {
+            let index = self.herd.index_of(animals::AnimalKind::Chicken, slot)?;
+            Some((animals::AnimalKind::Chicken, index))
+        } else if let Some(slot) = self.cow_models.iter().position(|id| *id == hit.id) {
+            let index = self.herd.index_of(animals::AnimalKind::Cow, slot)?;
+            Some((animals::AnimalKind::Cow, index))
         } else {
             None
         }
@@ -1084,9 +1105,29 @@ impl MicroYard {
     /// Feeds the animal under the crosshair. Returns whether F was used up, so a miss
     /// still falls through to planting.
     fn feed_aimed(&mut self, engine: &Engine) -> bool {
-        let Some(kind) = self.animal_aimed(engine) else {
+        let Some((kind, index)) = self.animal_aimed(engine) else {
             return false;
         };
+        let held = self.herd.held_at(index);
+        if held > 0 {
+            match self.herd.gather(index) {
+                Ok(n) => {
+                    self.market.note_gathered();
+                    match kind {
+                        animals::AnimalKind::Chicken => {
+                            self.eggs_laid += n;
+                            self.say(format!("TOOK {n} EGGS"), [1.0, 0.82, 0.30]);
+                        }
+                        animals::AnimalKind::Cow => {
+                            self.milk_got += n;
+                            self.say(format!("TOOK {n} MILK"), [1.0, 0.82, 0.30]);
+                        }
+                    }
+                }
+                Err(text) => self.say(text, [1.0, 0.48, 0.42]),
+            }
+            return true;
+        }
         let wheat = &mut self.farm.produce[farm::Crop::Wheat as usize];
         let name = match kind {
             animals::AnimalKind::Chicken => "CHICKEN",
@@ -1248,7 +1289,7 @@ fn achievements() -> Vec<Achievement> {
             .shown_per(WHEAT),
         Achievement::new("reaper", "Reaper", "Cut 1000 wheat", "wheat_cubes_cut", 1000.0 * WHEAT)
             .shown_per(WHEAT),
-        Achievement::new("sower", "Sower", "Plant 50 seeds", "seeds_planted", 50.0),
+        Achievement::new("full_nest", "Full Nest", "Fill a chicken nest", "nests_filled", 1.0),
         Achievement::new("one_of_each", "One of Each", "Harvest all five crops", "crop_kinds_harvested", 5.0),
         Achievement::new("first_sale", "First Sale", "Sell wheat for coins", "wheat_sold", 1.0),
         Achievement::new("grain_merchant", "Grain Merchant", "Sell 100 wheat", "wheat_sold", 100.0),
@@ -2292,8 +2333,13 @@ mod tests {
         game.market.note_fed();
         assert_eq!(game.farm.produce[farm::Crop::Wheat as usize], 0);
         game.run_farm(&mut engine, 8.0);
+        assert_eq!(game.herd.held_at(0), 1);
+        assert_eq!(game.herd.eggs, 0, "the egg stays in the nest");
+        assert_eq!(game.eggs_laid, 0);
+        assert_eq!(game.herd.gather(0).unwrap(), 1);
+        game.market.note_gathered();
+        game.eggs_laid += 1;
         assert_eq!(game.herd.eggs, 1);
-        assert_eq!(game.eggs_laid, 1);
         game.report_achievements(&mut engine);
         assert!(engine.achievements.is_unlocked("first_sale"));
         assert!(engine.achievements.is_unlocked("fed"));
