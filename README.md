@@ -3,17 +3,26 @@
 A small voxel engine in Rust for simple games where everything is built from small
 cubes and everything breaks: shoot a wall and a hole appears, drive through it and it
 comes apart, cut the legs off a tower and it falls over. Physically-based sky, day/night
-cycle, sun and moon shadows, and HDR volumetric light shafts. Two demo games. Draws with
+cycle, sun and moon shadows, and HDR volumetric light shafts. Three demo games. Draws with
 `wgpu` (Metal on macOS, Vulkan or DirectX elsewhere).
 
 ## Run
 
 ```sh
+cargo run --release -p micro_yard           # harvest wheat, plant crops, drive the tractor
 cargo run --release -p wreck_yard           # farm yard to shoot, blow up and drive through
 cargo run --release -p crystal_dig          # dig for crystals in a floating island
 cargo run --release -p voxel_engine --example flat   # a flat field to fly over and blast
 cargo test --workspace
 ```
+
+## Micro Yard
+
+A farm you can work. The scythe cuts wild wheat into grain and seeds. Press `F` to plant
+the selected seed on soil (`3` wheat, `4` pumpkin, `5` tomato, `6` potato, `7` cabbage).
+Sprouts grow through three stages until they are ripe, and cutting a ripe plant returns
+seeds plus food. The tractor mows and harvests as it drives. Land outside the view is
+not drawn, and the far plane sits past the whole farm so the treeline stays sharp.
 
 ## Wreck Yard
 

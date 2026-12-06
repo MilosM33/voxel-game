@@ -1,13 +1,17 @@
-//! Micro Yard: high-detail rural voxel farm with full Wreck Yard gameplay —
-//! drivable rigid-body sculpted tractor with sprung, spinning, steering wheels,
-//! ramming destruction, precision shooting (world & tractor), grenades, collapse & day/night cycle.
+//! Micro Yard: a voxel farm you can harvest and replant.
+//! Drivable tractor, scythe, rifle, grenades, collapse and a day/night cycle.
 //!
 //! Controls:
-//! - On foot: W A S D walk, Space jump, Mouse aim, LMB shoot, RMB/G grenade, E climb into tractor, V toggle 1st/3rd person
+//! - On foot: W A S D walk, Space jump, Mouse aim
+//! - LMB scythe (harvests wheat and ripe crops) or rifle, RMB/G grenade
+//! - F plant the selected seed on the soil you are looking at; 3 wheat, 4 pumpkin,
+//!   5 tomato, 6 potato, 7 cabbage. Seeds sprout and grow until they can be cut.
+//! - E climb into the tractor (it mows and harvests), V toggle 1st/3rd person
 //! - In tractor: W S drive, A D steer, Space brake, E get out
 //! - R: rebuild world & tractor, `[` / `]`: rewind / fast-forward time of day, T: pause/resume clock
 
 mod courtyard;
+mod farm;
 mod models;
 mod palette;
 
@@ -35,6 +39,8 @@ const SHOT_GAP: f32 = 0.09;
 const SCYTHE_SWING_TIME: f32 = 0.30;
 const SCYTHE_REACH: f32 = 88.0;
 const SCYTHE_RADIUS: f32 = 16.0;
+/// How far in front of the player a seed can be planted.
+const PLANT_REACH: f32 = 150.0;
 
 const GRENADE_POWER: u8 = 3;
 const GRENADE_RADIUS: f32 = 30.0;
@@ -139,9 +145,9 @@ struct MicroYard {
     grenade_wait: f32,
     wrecked: usize,
     paused_clock: bool,
-    /// Last (driving, tool, wrecked) shown in the window title. Formatting it every tick
-    /// is pure overhead while the player is just looking around.
-    caption_key: Option<(bool, Tool, usize)>,
+    farm: farm::Farm,
+    /// Last (driving, tool, wrecked, farm revision) shown in the window title.
+    caption_key: Option<(bool, Tool, usize, u32)>,
 }
 
 impl MicroYard {
@@ -159,12 +165,13 @@ impl MicroYard {
             grenade_wait: 0.0,
             wrecked: 0,
             paused_clock: false,
+            farm: farm::Farm::new(),
             caption_key: None,
         }
     }
 
     fn refresh_title(&mut self, engine: &mut Engine) {
-        let key = (self.driving, self.tool, self.wrecked);
+        let key = (self.driving, self.tool, self.wrecked, self.farm.revision);
         if self.caption_key == Some(key) {
             return;
         }
@@ -177,17 +184,15 @@ impl MicroYard {
     }
 
     fn title(&self) -> String {
+        let hud = self.farm.hud();
         if self.driving {
-            format!("Micro Yard — {} cut | W A S D: drive & mow  Space: brake  E: get out  R: rebuild", self.wrecked)
+            format!("Micro Yard — {hud} | driving: W A S D mow  Space brake  E get out")
         } else {
             let tool_name = match self.tool {
-                Tool::Scythe => "Scythe (LMB slash)",
-                Tool::Rifle => "Rifle (LMB shoot)",
+                Tool::Scythe => "scythe harvests",
+                Tool::Rifle => "rifle",
             };
-            format!(
-                "Micro Yard — {} cut | {} | 1/2/Q: tool  RMB/G: grenade  E: drive tractor  V: view",
-                self.wrecked, tool_name
-            )
+            format!("Micro Yard — {tool_name} | {hud} | 1/2/Q tool  E tractor  V view")
         }
     }
 
@@ -233,10 +238,14 @@ impl MicroYard {
         self.wrecked = 0;
         self.shot_wait = 0.0;
         self.grenade_wait = 0.0;
+        self.farm = farm::Farm::new();
         engine.camera.yaw = -0.22;
         engine.camera.pitch = -0.02;
         engine.camera.near = 2.0;
-        engine.camera.far = 3600.0;
+        // Far enough that standing in any corner still reaches the opposite treeline
+        // before the clip plane. Off-screen land is frustum-culled, so this does not
+        // draw the part of the farm behind the camera.
+        engine.camera.far = 5200.0;
         self.place_models(engine);
         self.place_camera(engine);
         self.refresh_title(engine);
@@ -344,9 +353,27 @@ impl MicroYard {
         let n = all_removed.len();
         let burst_origin = from + fwd * (SCYTHE_REACH * 0.65) - Vec3::Y * 14.0;
         self.scatter_cut_particles(engine, &all_removed, burst_origin, -right + Vec3::Y * 0.45);
+        // Take the harvest before loose tops are turned into falling chunks.
+        self.farm.collect(&mut engine.world, &all_removed);
         engine.settle(&all_removed);
         self.wrecked += n;
         n
+    }
+
+    /// Plants the selected seed on the soil square under the crosshair.
+    fn plant_seed(&mut self, engine: &mut Engine) -> bool {
+        let cam = engine.camera;
+        let Some(hit) = raycast(&engine.world, cam.pos, cam.forward(), PLANT_REACH) else {
+            return false;
+        };
+        if hit.normal.y <= 0 {
+            return false;
+        }
+        let apart = hit.voxel.as_vec3() - self.player.pos;
+        if apart.x * apart.x + apart.z * apart.z > PLANT_REACH * PLANT_REACH {
+            return false;
+        }
+        self.farm.try_plant(&mut engine.world, hit.voxel)
     }
 
     fn break_world(&mut self, engine: &mut Engine, at: Vec3, radius: f32, power: u8, speed: f32) -> usize {
@@ -459,10 +486,12 @@ impl MicroYard {
         let from = self.tractor.pos - Vec3::Y * 32.0 + fwd * 55.0;
 
         if !mowed_soft.is_empty() {
+            self.farm.collect(&mut engine.world, &mowed_soft);
             self.scatter_cut_particles(engine, &mowed_soft, from, fwd + Vec3::Y * 0.45);
             self.wrecked += mowed_soft.len();
         }
         if !ram_removed.is_empty() {
+            self.farm.collect(&mut engine.world, &ram_removed);
             self.scatter_cut_particles(engine, &ram_removed, from, fwd + Vec3::Y * 0.4);
             engine.settle(&ram_removed);
             self.wrecked += ram_removed.len();
@@ -574,6 +603,9 @@ impl MicroYard {
             self.grenade_wait = GRENADE_GAP;
             self.throw_grenade(engine);
         }
+        if engine.input.key_pressed(KeyCode::KeyF) {
+            self.plant_seed(engine);
+        }
     }
 
     fn update_driving(&mut self, engine: &mut Engine, dt: f32) {
@@ -645,6 +677,8 @@ impl Game for MicroYard {
         engine.ambient = 0.44;
         engine.haze = 0.00022;
         engine.haze_range = 600.0;
+        // Distance fog stays beyond the farm, so the far treeline stays sharp.
+        engine.fog_start = 3200.0;
         engine.clouds = 0.55;
         engine.debris.size = 2.0;
         self.reset(engine);
@@ -666,11 +700,25 @@ impl Game for MicroYard {
             self.tool = Tool::Scythe;
         } else if engine.input.key_pressed(KeyCode::Digit2) {
             self.tool = Tool::Rifle;
-        } else if engine.input.key_pressed(KeyCode::KeyQ) {
+        } else         if engine.input.key_pressed(KeyCode::KeyQ) {
             self.tool = match self.tool {
                 Tool::Scythe => Tool::Rifle,
                 Tool::Rifle => Tool::Scythe,
             };
+        }
+        for (i, key) in [
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if engine.input.key_pressed(key) {
+                self.farm.select(farm::Crop::from_index(i));
+            }
         }
         let scrub = engine.input.key_down(KeyCode::BracketRight) as i32 as f32
             - engine.input.key_down(KeyCode::BracketLeft) as i32 as f32;
@@ -690,6 +738,7 @@ impl Game for MicroYard {
         } else {
             self.update_on_foot(engine, dt);
         }
+        self.farm.grow(&mut engine.world, dt);
         self.update_grenades(engine, dt);
         self.place_models(engine);
         self.place_camera(engine);
@@ -712,6 +761,53 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A short row of ripe crops, so the five plants can be told apart in one picture.
+    #[test]
+    fn a_row_of_ripe_crops_can_be_rendered() {
+        use voxel_engine::{save_bmp, snapshot, IVec3};
+        let mut engine = Engine::new(&Config {
+            title: "crops".into(),
+            world_chunks: IVec3::new(8, 3, 4),
+            debris_cap: 8,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 0..128 {
+            for x in 0..256 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        let mut game = MicroYard::new();
+        for (i, crop) in farm::Crop::ALL.into_iter().enumerate() {
+            game.farm.select(crop);
+            let soil = IVec3::new(30 + i as i32 * farm::CELL, 4, 40);
+            assert!(game.farm.try_plant(&mut engine.world, soil), "{}", crop.name());
+            let step = crop.stage_seconds() + 0.05;
+            game.farm.grow(&mut engine.world, step);
+            game.farm.grow(&mut engine.world, step);
+            game.farm.grow(&mut engine.world, step);
+        }
+        engine.camera.pos = Vec3::new(70.0, 78.0, 210.0);
+        engine.camera.yaw = 0.0;
+        engine.camera.pitch = -0.22;
+        engine.camera.far = 800.0;
+        engine.fog_start = 600.0;
+        engine.set_time_of_day(11.0);
+        engine.crosshair = false;
+        engine.show_fps = false;
+        let Some(img) = snapshot(&engine, 960, 540) else {
+            eprintln!("no GPU available: skipping the crop picture");
+            return;
+        };
+        let path = std::path::Path::new("/opt/cursor/artifacts/ripe-crops.bmp");
+        std::fs::create_dir_all("/opt/cursor/artifacts").ok();
+        save_bmp(path, 960, 540, &img).unwrap();
+        assert_eq!(img.len(), 960 * 540);
+        // Not a blank sky: the row has to land some coloured pixels.
+        let coloured = img.iter().filter(|p| p[0] > 40 || p[1] > 40).count();
+        assert!(coloured > 1000, "the crop row did not show up ({coloured} coloured pixels)");
+    }
 
     #[test]
     fn tractor_is_drivable_shootable_and_renders_cleanly() {
@@ -747,6 +843,11 @@ mod tests {
         let wheat_cut = game.swing_scythe(&mut engine);
         assert!(wheat_cut > 10, "expected scythe to cut wheat strands, got {wheat_cut}");
         assert!(!engine.debris.is_empty(), "expected golden wheat scatter particles");
+        assert!(
+            game.farm.seeds[farm::Crop::Wheat as usize] > 4,
+            "cutting wheat should put seeds in the pouch, got {}",
+            game.farm.seeds[farm::Crop::Wheat as usize]
+        );
 
         // Climb into the tractor and drive into the wheat field — verify tractor mows wheat!
         game.player.pos = game.tractor.pos + Vec3::new(-90.0, 0.0, 0.0);
@@ -762,6 +863,10 @@ mod tests {
         assert!(moved > 120.0, "tractor got stuck in wheat: moved={moved}");
         assert!(mowed_total > 500, "tractor should mow wheat cleanly as it drives through the field, got {mowed_total}");
         assert!(game.tractor.speed() > 80.0, "tractor should keep full driving speed through wheat, got {}", game.tractor.speed());
+        assert!(
+            game.farm.produce[farm::Crop::Wheat as usize] > 1,
+            "mowing the field should harvest grain"
+        );
 
         // Climb back out
         assert!(game.toggle_tractor(&engine), "should climb out of tractor");
