@@ -29,7 +29,7 @@ use voxel_engine::TICK;
 
 use voxel_engine::{
     overlaps_solid, raycast, step_body, Body, Config, Controls, Engine, Game, KeyCode, Mat4,
-    ModelId, MouseButton, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
+    ModelId, MouseButton, Quat, Transform, Vec3, Vehicle, VehicleSpec, WheelSpec, World,
 };
 
 const GRAVITY: f32 = -680.0;
@@ -95,9 +95,315 @@ struct Parts {
     person: ModelId,
     gun: ModelId,
     scythe: ModelId,
+    /// Fists on the tool. The right hand is the rear one, the left is further along.
+    right_hand: ModelId,
+    left_hand: ModelId,
+    /// Sleeves posed from the shoulders onto those fists. Third person only.
+    right_upper: ModelId,
+    right_fore: ModelId,
+    left_upper: ModelId,
+    left_fore: ModelId,
     tractor: ModelId,
     wheels: [ModelId; 4],
     wheel_half_grids: [Vec3; 4],
+}
+
+/// Point on the snath the scythe turns about: between the two hands, nearer the rear one.
+const SCYTHE_GRIP: Vec3 = Vec3::new(13.5, 3.5, 20.0);
+/// Wood of the rifle grip, where the rear hand closes.
+const RIFLE_GRIP: Vec3 = Vec3::new(1.5, 1.0, 8.0);
+/// One body voxel, and the sleeve bones posed from the shoulders onto the fists.
+const PERSON_SCALE: f32 = 5.8;
+const UPPER_ARM_VOXELS: i32 = 4;
+const FOREARM_VOXELS: i32 = 5;
+/// A 2×2 sleeve at this scale is narrower than the fist, so the cuff wraps it.
+const SLEEVE_SCALE: f32 = 5.0;
+
+/// Slow motion of a held tool. It is applied at the hand, so the blade or the
+/// muzzle travels further than the fingers.
+#[derive(Clone, Copy)]
+struct HoldSway {
+    shift: Vec3,
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+}
+
+impl HoldSway {
+    fn still() -> Self {
+        Self { shift: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0 }
+    }
+
+    fn scaled(self, k: f32) -> Self {
+        Self {
+            shift: self.shift * k,
+            yaw: self.yaw * k,
+            pitch: self.pitch * k,
+            roll: self.roll * k,
+        }
+    }
+}
+
+/// Breathing, a small twist of the wrists, and a step bob when `speed` is a walk.
+fn hold_sway(tick: u32, speed: f32) -> HoldSway {
+    let t = tick as f32 / 60.0;
+    let walk = (speed / WALK_SPEED).clamp(0.0, 1.0);
+    let breathe = (t * 1.6).sin();
+    let grip = (t * 2.3 + 0.4).sin();
+    let step = (t * 9.2).sin() * walk;
+    let step_side = (t * 9.2).cos() * walk;
+    HoldSway {
+        shift: Vec3::new(0.4 * grip + 0.8 * step_side, 0.65 * breathe + 1.6 * step, 0.2 * breathe),
+        yaw: 0.05 * grip + 0.04 * step_side,
+        pitch: 0.11 * breathe + 0.07 * step,
+        roll: 0.16 * grip + 0.05 * step_side,
+    }
+}
+
+fn sway_matrix(sway: HoldSway) -> Mat4 {
+    Mat4::from_translation(sway.shift)
+        * Mat4::from_rotation_y(sway.yaw)
+        * Mat4::from_rotation_x(sway.pitch)
+        * Mat4::from_rotation_z(sway.roll)
+}
+
+/// 0 at rest, 1 at the middle of a scythe swing.
+fn swing_slash(swing_timer: f32) -> f32 {
+    if swing_timer <= 0.0 {
+        0.0
+    } else {
+        let t = 1.0 - (swing_timer / SCYTHE_SWING_TIME).clamp(0.0, 1.0);
+        (t * PI).sin()
+    }
+}
+
+fn view_basis(head: Vec3, yaw: f32, pitch: f32) -> Mat4 {
+    Mat4::from_translation(head) * Mat4::from_rotation_y(yaw) * Mat4::from_rotation_x(pitch)
+}
+
+/// First-person scythe. The rear hand is the pivot: the snath runs forward and
+/// down from it, and the blade sweeps left with the tip below the root.
+fn scythe_hold_matrix(sway: HoldSway, slash: f32) -> Mat4 {
+    let sway = sway.scaled(1.0 - slash);
+    let rest = Vec3::new(9.5, -7.2, -26.8);
+    let slash_shift = Vec3::new(-10.0 * slash, 1.2 * slash, -3.0 * slash);
+    Mat4::from_translation(rest + slash_shift)
+        * sway_matrix(sway)
+        * Mat4::from_rotation_y(0.28 + slash * 0.55)
+        * Mat4::from_rotation_x(-0.17 + slash * 0.04)
+        * Mat4::from_rotation_z(0.31 + slash * 0.12)
+        * Mat4::from_scale(Vec3::splat(1.45))
+        * Mat4::from_translation(-SCYTHE_GRIP)
+}
+
+/// First-person rifle, shouldered in the lower right with the muzzle toward the crosshair.
+fn rifle_hold_matrix(sway: HoldSway) -> Mat4 {
+    Mat4::from_translation(Vec3::new(6.0, -6.0, -26.0))
+        * sway_matrix(sway)
+        * Mat4::from_rotation_y(0.35)
+        * Mat4::from_rotation_x(0.05)
+        * Mat4::from_rotation_z(-0.35)
+        * Mat4::from_scale(Vec3::splat(1.7))
+        * Mat4::from_translation(-RIFLE_GRIP)
+}
+
+/// Third-person scythe: low, in front of the chest, only nodding a little with the view.
+/// Far enough forward that both cuffs clear the torso and the sleeves can reach them.
+fn third_person_scythe(feet: Vec3, yaw: f32, look_pitch: f32, sway: HoldSway) -> Mat4 {
+    Mat4::from_translation(feet)
+        * Mat4::from_rotation_y(yaw)
+        * Mat4::from_translation(Vec3::new(4.0, 50.0, -34.0))
+        * Mat4::from_rotation_x(look_pitch * 0.22)
+        * sway_matrix(sway)
+        * Mat4::from_rotation_y(0.40)
+        * Mat4::from_rotation_x(-0.80)
+        * Mat4::from_rotation_z(0.50)
+        * Mat4::from_scale(Vec3::splat(1.75))
+        * Mat4::from_translation(-SCYTHE_GRIP)
+}
+
+/// Third-person rifle held out in front of the chest, following the aim.
+/// Scaled up from the viewmodel so the fists match the body and the sleeves.
+fn third_person_rifle(feet: Vec3, yaw: f32, look_pitch: f32, sway: HoldSway) -> Mat4 {
+    Mat4::from_translation(feet)
+        * Mat4::from_rotation_y(yaw)
+        * Mat4::from_translation(Vec3::new(6.0, 62.0, -32.0))
+        * Mat4::from_rotation_x(look_pitch)
+        * sway_matrix(sway)
+        * Mat4::from_rotation_y(0.05)
+        * Mat4::from_rotation_z(0.15)
+        * Mat4::from_scale(Vec3::splat(4.8))
+        * Mat4::from_translation(-RIFLE_GRIP)
+}
+
+/// Puts a fist on `tool`. `anchor` is a point in the tool's voxel grid; the hand's
+/// hole lands there. `fit` scales the fist in that grid (1 matches the scythe snath).
+fn fist_on_tool(tool: Mat4, anchor: Vec3, orient: Mat4, fit: f32) -> Mat4 {
+    let hole = Vec3::new(3.5, 3.5, 3.0);
+    tool * Mat4::from_translation(anchor)
+        * orient
+        * Mat4::from_scale(Vec3::splat(fit))
+        * Mat4::from_translation(-hole)
+}
+
+/// How tightly the fingers are closed this tick, as a scale on the fist.
+fn grip_fit(tick: u32) -> f32 {
+    let clench = 0.5 + 0.5 * (tick as f32 / 60.0 * 2.2).sin();
+    0.90 + 0.10 * clench
+}
+
+/// Two fists on the tool. The rear hand is the right, the further one the left.
+/// While the scythe is swinging the extra wrist twist eases off so the slash stays clean.
+fn fist_matrices(tool: Mat4, kind: Tool, tick: u32, slash: f32) -> (Mat4, Mat4) {
+    let fit = grip_fit(tick);
+    let twist = (tick as f32 / 60.0 * 2.1).sin() * 0.10 * (1.0 - slash);
+    match kind {
+        Tool::Scythe => (
+            // Both wrists point back along the snath, toward the player.
+            fist_on_tool(tool, Vec3::new(13.5, 3.5, 21.5), Mat4::from_rotation_z(0.15 + twist), fit),
+            fist_on_tool(tool, Vec3::new(13.5, 3.5, 12.0), Mat4::from_rotation_z(-0.20 - twist), fit),
+        ),
+        Tool::Rifle => {
+            // Wrists come up from below the rifle: one on the grip, one under the barrel.
+            let wrist = Mat4::from_rotation_x(PI * 0.5);
+            (
+                fist_on_tool(
+                    tool,
+                    Vec3::new(1.5, 0.6, 8.0),
+                    Mat4::from_rotation_y(0.15 + twist) * wrist,
+                    0.36 * fit,
+                ),
+                fist_on_tool(
+                    tool,
+                    Vec3::new(1.5, 1.3, 3.2),
+                    Mat4::from_rotation_y(-0.25 - twist) * wrist,
+                    0.34 * fit,
+                ),
+            )
+        }
+    }
+}
+
+fn place_fists(engine: &mut Engine, parts: Parts, tool: Mat4, kind: Tool, tick: u32, slash: f32) -> (Mat4, Mat4) {
+    let (right, left) = fist_matrices(tool, kind, tick, slash);
+    engine.set_model_matrix(parts.right_hand, right);
+    engine.set_model_matrix(parts.left_hand, left);
+    (right, left)
+}
+
+/// Shoulder-cap centre, in the same space as [`models::person`] at [`PERSON_SCALE`].
+fn shoulder_world(feet: Vec3, yaw: f32, right: bool) -> Vec3 {
+    let x = if right { 9.0 } else { 1.0 };
+    let local = (Vec3::new(x, 11.5, 2.5) - Vec3::new(5.0, 0.0, 3.0)) * PERSON_SCALE;
+    feet + Mat4::from_rotation_y(yaw).transform_point3(local)
+}
+
+/// Forward and down, with a little outward bias, so the elbow bows in front of the chest.
+fn elbow_pole(yaw: f32, right: bool) -> Vec3 {
+    let side = if right { 0.35 } else { -0.35 };
+    Mat4::from_rotation_y(yaw).transform_vector3(Vec3::new(side, -0.85, -1.25))
+}
+
+/// Cuff of a grip fist: the sleeve meets the hand here.
+fn fist_cuff(hand: Mat4) -> Vec3 {
+    hand.transform_point3(Vec3::new(3.5, 3.5, 5.0))
+}
+
+/// World lengths of the two bones. A far fist stretches them so the forearm still
+/// ends on the cuff. Inside the natural reach the bones are a little longer than
+/// the span, and that extra length eases to zero as the fist arrives, so the elbow
+/// settles onto the straight line instead of popping.
+fn bone_lengths(dist: f32) -> (f32, f32) {
+    let upper = UPPER_ARM_VOXELS as f32 * PERSON_SCALE;
+    let fore = FOREARM_VOXELS as f32 * PERSON_SCALE;
+    let reach = upper + fore;
+    let dist = dist.max(1.0);
+    let wanted = if dist >= reach {
+        dist
+    } else {
+        let bent = (dist / 0.86).max(dist + 0.5);
+        // Full bend through most of the reach, then a smoothstep onto a straight arm.
+        let t = (dist / reach).clamp(0.0, 1.0);
+        let u = ((t - 0.70) / 0.30).clamp(0.0, 1.0);
+        let s = u * u * (3.0 - 2.0 * u);
+        bent * (1.0 - s) + dist * s
+    };
+    let scale = wanted / reach;
+    (upper * scale, fore * scale)
+}
+
+fn solve_elbow(shoulder: Vec3, wrist: Vec3, pole: Vec3, upper: f32, fore: f32) -> Vec3 {
+    let delta = wrist - shoulder;
+    let dist = delta.length().max(0.001);
+    let dir = delta / dist;
+    let along = (upper * upper + dist * dist - fore * fore) / (2.0 * dist);
+    let along = along.clamp(-upper, upper);
+    let height = (upper * upper - along * along).max(0.0).sqrt();
+    let mut bend = pole - dir * pole.dot(dir);
+    if bend.length_squared() < 1e-8 {
+        let axis = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        bend = axis.cross(dir);
+    }
+    let bend = bend.normalize();
+    shoulder + dir * along + bend * height
+}
+
+/// Sleeve from `from` to `to`. Thickness stays with the body; length reaches the joint.
+fn limb_matrix(from: Vec3, to: Vec3, voxels_z: i32) -> Mat4 {
+    let delta = to - from;
+    let dist = delta.length().max(0.001);
+    let dir = delta / dist;
+    let rot = Quat::from_rotation_arc(Vec3::Z, dir);
+    let cross = Vec3::new(1.0, 1.0, 0.0);
+    let len = voxels_z.max(1) as f32;
+    Mat4::from_translation(from)
+        * Mat4::from_quat(rot)
+        * Mat4::from_scale(Vec3::new(SLEEVE_SCALE, SLEEVE_SCALE, dist / len))
+        * Mat4::from_translation(-cross)
+}
+
+/// Pulls the bone a little past each joint so the voxels overlap instead of leaving a crack.
+fn sink_joint(from: Vec3, to: Vec3, into_start: f32, past_end: f32) -> (Vec3, Vec3) {
+    let delta = to - from;
+    let dist = delta.length().max(0.001);
+    let dir = delta / dist;
+    let cap = dist * 0.28;
+    (from - dir * into_start.min(cap), to + dir * past_end.min(cap))
+}
+
+fn place_arm(
+    engine: &mut Engine,
+    upper_id: ModelId,
+    fore_id: ModelId,
+    shoulder: Vec3,
+    wrist: Vec3,
+    pole: Vec3,
+) {
+    let (u_len, f_len) = bone_lengths(shoulder.distance(wrist));
+    let elbow = solve_elbow(shoulder, wrist, pole, u_len, f_len);
+    let (u0, u1) = sink_joint(shoulder, elbow, 2.0, 3.6);
+    let (f0, f1) = sink_joint(elbow, wrist, 3.6, 5.5);
+    engine.set_model_matrix(upper_id, limb_matrix(u0, u1, UPPER_ARM_VOXELS));
+    engine.set_model_matrix(fore_id, limb_matrix(f0, f1, FOREARM_VOXELS));
+}
+
+fn place_arms(engine: &mut Engine, parts: Parts, feet: Vec3, yaw: f32, right_hand: Mat4, left_hand: Mat4) {
+    place_arm(
+        engine,
+        parts.right_upper,
+        parts.right_fore,
+        shoulder_world(feet, yaw, true),
+        fist_cuff(right_hand),
+        elbow_pole(yaw, true),
+    );
+    place_arm(
+        engine,
+        parts.left_upper,
+        parts.left_fore,
+        shoulder_world(feet, yaw, false),
+        fist_cuff(left_hand),
+        elbow_pole(yaw, false),
+    );
 }
 
 struct Grenade {
@@ -291,6 +597,12 @@ impl MicroYard {
             engine.remove_model(parts.person);
             engine.remove_model(parts.gun);
             engine.remove_model(parts.scythe);
+            engine.remove_model(parts.right_hand);
+            engine.remove_model(parts.left_hand);
+            engine.remove_model(parts.right_upper);
+            engine.remove_model(parts.right_fore);
+            engine.remove_model(parts.left_upper);
+            engine.remove_model(parts.left_fore);
             engine.remove_model(parts.tractor);
             for w in parts.wheels {
                 engine.remove_model(w);
@@ -299,6 +611,12 @@ impl MicroYard {
         let person = engine.add_model(&models::person());
         let gun = engine.add_model(&models::gun());
         let scythe = engine.add_model(&models::scythe());
+        let right_hand = engine.add_model(&models::grip_hand(false));
+        let left_hand = engine.add_model(&models::grip_hand(true));
+        let right_upper = engine.add_model(&models::arm_bone(UPPER_ARM_VOXELS));
+        let right_fore = engine.add_model(&models::arm_bone(FOREARM_VOXELS));
+        let left_upper = engine.add_model(&models::arm_bone(UPPER_ARM_VOXELS));
+        let left_fore = engine.add_model(&models::arm_bone(FOREARM_VOXELS));
         let tractor = engine.add_model(&models::tractor());
         let rear_w = models::wheel(true);
         let front_w = models::wheel(false);
@@ -313,6 +631,12 @@ impl MicroYard {
             person,
             gun,
             scythe,
+            right_hand,
+            left_hand,
+            right_upper,
+            right_fore,
+            left_upper,
+            left_fore,
             tractor,
             wheels,
             wheel_half_grids,
@@ -487,12 +811,7 @@ impl MicroYard {
         let parts = self.parts();
         let in_world = raycast(&engine.world, from, dir, BULLET_REACH);
         let world_dist = in_world.map_or(BULLET_REACH, |h| h.distance);
-        let on_model = engine.raycast_models(
-            from,
-            dir,
-            world_dist,
-            &[parts.person, parts.gun, parts.scythe],
-        );
+        let on_model = engine.raycast_models(from, dir, world_dist, &self.held_models());
         let mut knocked = 0;
         let reach = match on_model {
             Some(hit) => {
@@ -965,64 +1284,75 @@ impl MicroYard {
                 self.tractor.wheel_matrix(i) * Mat4::from_translation(-parts.wheel_half_grids[i]);
             engine.set_model_matrix(parts.wheels[i], wm);
         }
-        let show_body = !self.driving && !self.first_person;
-        let show_fp_scythe = !self.driving && self.first_person && self.tool == Tool::Scythe;
-        engine.set_model_visible(parts.person, show_body);
-        engine.set_model_visible(parts.gun, show_body && self.tool == Tool::Rifle);
-        engine.set_model_visible(
-            parts.scythe,
-            show_fp_scythe || (show_body && self.tool == Tool::Scythe),
-        );
+        let on_foot = !self.driving;
+        let third = on_foot && !self.first_person;
+        let scythe_out = on_foot && self.tool == Tool::Scythe;
+        let rifle_out = on_foot && self.tool == Tool::Rifle;
+        engine.set_model_visible(parts.person, third);
+        engine.set_model_visible(parts.gun, rifle_out);
+        engine.set_model_visible(parts.scythe, scythe_out);
+        engine.set_model_visible(parts.right_hand, on_foot);
+        engine.set_model_visible(parts.left_hand, on_foot);
+        engine.set_model_visible(parts.right_upper, third);
+        engine.set_model_visible(parts.right_fore, third);
+        engine.set_model_visible(parts.left_upper, third);
+        engine.set_model_visible(parts.left_fore, third);
 
-        if show_fp_scythe {
-            // Held first-person scythe in bottom-right view with smooth horizontal slash animation
-            let t = 1.0 - (self.swing_timer / SCYTHE_SWING_TIME).clamp(0.0, 1.0);
-            let slash = if self.swing_timer > 0.0 {
-                (t * PI).sin()
-            } else {
-                0.0
-            };
-            let cam_m = Mat4::from_translation(self.head())
-                * Mat4::from_rotation_y(engine.camera.yaw)
-                * Mat4::from_rotation_x(engine.camera.pitch);
-            let local = Mat4::from_translation(Vec3::new(
-                14.0 - slash * 22.0,
-                -14.0 + slash * 3.0,
-                -24.0 - slash * 8.0,
-            )) * Mat4::from_rotation_y(0.35 + slash * 1.35)
-                * Mat4::from_rotation_x(-0.22)
-                * Mat4::from_rotation_z(-0.28 - slash * 0.35)
-                * Mat4::from_scale(Vec3::splat(1.25))
-                * Mat4::from_translation(-Vec3::new(13.0, 3.0, 18.0));
-            engine.set_model_matrix(parts.scythe, cam_m * local);
-        } else if show_body {
+        if third {
             let feet = self.player.pos - Vec3::Y * PLAYER_HALF.y;
-            let yaw = engine.camera.yaw;
             engine.set_model_transform(
                 parts.person,
                 Transform {
                     pos: feet,
-                    yaw,
-                    scale: 5.8,
+                    yaw: engine.camera.yaw,
+                    scale: PERSON_SCALE,
                 },
             );
-            let hand = Mat4::from_translation(feet)
-                * Mat4::from_rotation_y(yaw)
-                * Mat4::from_translation(Vec3::new(20.0, 58.0, -8.0))
-                * Mat4::from_rotation_x(engine.camera.pitch);
-            if self.tool == Tool::Rifle {
-                let gun = hand
-                    * Mat4::from_scale(Vec3::splat(5.2))
-                    * Mat4::from_translation(-Vec3::new(1.0, 1.5, 9.0));
-                engine.set_model_matrix(parts.gun, gun);
+        }
+        if on_foot {
+            let speed = self.player.vel.x.hypot(self.player.vel.z);
+            let sway = hold_sway(self.tick, speed);
+            let feet = self.player.pos - Vec3::Y * PLAYER_HALF.y;
+            let held = if self.first_person {
+                let cam = view_basis(self.head(), engine.camera.yaw, engine.camera.pitch);
+                if scythe_out {
+                    cam * scythe_hold_matrix(sway, swing_slash(self.swing_timer))
+                } else {
+                    cam * rifle_hold_matrix(sway)
+                }
+            } else if scythe_out {
+                third_person_scythe(feet, engine.camera.yaw, engine.camera.pitch, sway)
             } else {
-                let sc = hand
-                    * Mat4::from_scale(Vec3::splat(1.8))
-                    * Mat4::from_translation(-Vec3::new(13.0, 3.0, 22.0));
-                engine.set_model_matrix(parts.scythe, sc);
+                third_person_rifle(feet, engine.camera.yaw, engine.camera.pitch, sway)
+            };
+            if scythe_out {
+                engine.set_model_matrix(parts.scythe, held);
+            } else {
+                engine.set_model_matrix(parts.gun, held);
+            }
+            let slash = swing_slash(self.swing_timer);
+            let (right_hand, left_hand) = place_fists(engine, parts, held, self.tool, self.tick, slash);
+            if third {
+                place_arms(engine, parts, feet, engine.camera.yaw, right_hand, left_hand);
             }
         }
         self.place_animals(engine);
+    }
+
+    /// The body and whatever it is holding. Shots and the gather ray pass through them.
+    fn held_models(&self) -> [ModelId; 9] {
+        let parts = self.parts();
+        [
+            parts.person,
+            parts.gun,
+            parts.scythe,
+            parts.right_hand,
+            parts.left_hand,
+            parts.right_upper,
+            parts.right_fore,
+            parts.left_upper,
+            parts.left_fore,
+        ]
     }
 
     fn despawn_animals(&mut self, engine: &mut Engine) {
@@ -1075,18 +1405,14 @@ impl MicroYard {
 
     /// The animal under the crosshair, close enough to feed or gather, and its herd index.
     fn animal_aimed(&self, engine: &Engine) -> Option<(animals::AnimalKind, usize)> {
-        let parts = self.parts.as_ref()?;
+        self.parts.as_ref()?;
         if self.driving || (self.chicken_models.is_empty() && self.cow_models.is_empty()) {
             return None;
         }
         let cam = engine.camera;
         let slack = (cam.pos - self.player.pos).length();
-        let hit = engine.raycast_models(
-            cam.pos,
-            cam.forward(),
-            180.0 + slack,
-            &[parts.person, parts.gun, parts.scythe],
-        )?;
+        let held = self.held_models();
+        let hit = engine.raycast_models(cam.pos, cam.forward(), 180.0 + slack, &held)?;
         let apart = (hit.point - self.player.pos) * Vec3::new(1.0, 0.0, 1.0);
         if apart.length() > 160.0 {
             return None;
@@ -2708,5 +3034,264 @@ mod tests {
         })
         .unwrap();
         eprintln!("== flying across the yard at {speed} voxels/s, {w}x{h} ==\n{}", flying.summary());
+    }
+
+    #[test]
+    fn the_scythe_rests_in_a_two_handed_grip_with_the_blade_low() {
+        let m = scythe_hold_matrix(HoldSway::still(), 0.0);
+        let p = |x, y, z| m.transform_point3(Vec3::new(x, y, z));
+        let rear = p(13.5, 3.5, 21.5);
+        let forward = p(13.5, 3.5, 12.0);
+        let root = p(13.0, 3.5, 3.0);
+        let tip = p(1.0, 3.5, 7.0);
+        let butt = p(13.5, 3.5, 25.5);
+        assert!(tip.x < root.x - 8.0, "blade should sweep left, tip {tip:?} root {root:?}");
+        assert!(tip.y < root.y - 3.0, "blade should dip, tip {tip:?} root {root:?}");
+        assert!(root.y < forward.y, "the blade hangs below the forward hand");
+        assert!(forward.y < rear.y, "the forward hand is lower than the rear hand");
+        assert!(rear.z > forward.z, "the rear hand stays closer to the player");
+        assert!(butt.z < -16.0, "the snath butt is in the camera, {butt:?}");
+    }
+
+    #[test]
+    fn hold_sway_rocks_the_scythe_around_the_hands() {
+        let rest = scythe_hold_matrix(HoldSway::still(), 0.0);
+        let rocked = scythe_hold_matrix(hold_sway(20, 0.0), 0.0);
+        let travel = |p: Vec3| (rocked.transform_point3(p) - rest.transform_point3(p)).length();
+        let hand = travel(SCYTHE_GRIP);
+        let tip = travel(Vec3::new(1.0, 3.5, 7.0));
+        assert!(tip > hand * 1.6, "blade {tip} should out-travel the grip {hand}");
+        assert!(tip > 0.5, "the hold should be visible, blade moved {tip}");
+    }
+
+    #[test]
+    fn the_rifle_is_shouldered_with_the_muzzle_forward() {
+        let m = rifle_hold_matrix(HoldSway::still());
+        let grip = m.transform_point3(RIFLE_GRIP);
+        let muzzle = m.transform_point3(Vec3::new(1.5, 2.5, 0.5));
+        let stock = m.transform_point3(Vec3::new(1.5, 1.6, 9.6));
+        assert!(muzzle.z < grip.z - 10.0, "muzzle {muzzle:?} grip {grip:?}");
+        assert!(stock.z > grip.z, "stock should sit back toward the shoulder");
+        assert!(muzzle.y > grip.y, "the barrel should rise toward the crosshair");
+        assert!(grip.x > 4.0 && grip.y < -4.0, "the grip sits in the lower right, {grip:?}");
+    }
+
+    #[test]
+    fn third_person_arms_follow_the_fists() {
+        let feet = Vec3::ZERO;
+        let yaw = 0.2;
+        let on_axis = |bone: Mat4, voxels: i32, point: Vec3| {
+            let root = bone.transform_point3(Vec3::new(1.0, 1.0, 0.0));
+            let end = bone.transform_point3(Vec3::new(1.0, 1.0, voxels as f32));
+            let seg = end - root;
+            let t = (point - root).dot(seg) / seg.length_squared().max(1e-6);
+            let closest = root + seg * t.clamp(0.0, 1.0);
+            (closest.distance(point), t)
+        };
+        let mut rest_left = Vec3::ZERO;
+        let mut aimed_left = Vec3::ZERO;
+        for (label, pitch, sway) in [
+            ("rest", 0.0, HoldSway::still()),
+            ("aim", 0.7, HoldSway::still()),
+            ("sway", 0.0, hold_sway(42, 90.0)),
+        ] {
+            for (tool_name, kind, tool) in [
+                ("scythe", Tool::Scythe, third_person_scythe(feet, yaw, pitch, sway)),
+                ("rifle", Tool::Rifle, third_person_rifle(feet, yaw, pitch, sway)),
+            ] {
+                let (right, left) = fist_matrices(tool, kind, 42, 0.0);
+                for (is_right, hand) in [(true, right), (false, left)] {
+                    let shoulder = shoulder_world(feet, yaw, is_right);
+                    let wrist = fist_cuff(hand);
+                    let (u_len, f_len) = bone_lengths(shoulder.distance(wrist));
+                    let elbow = solve_elbow(shoulder, wrist, elbow_pole(yaw, is_right), u_len, f_len);
+                    let (u0, u1) = sink_joint(shoulder, elbow, 2.0, 3.6);
+                    let (f0, f1) = sink_joint(elbow, wrist, 3.6, 5.5);
+                    let upper = limb_matrix(u0, u1, UPPER_ARM_VOXELS);
+                    let fore = limb_matrix(f0, f1, FOREARM_VOXELS);
+                    let (gap, t) = on_axis(fore, FOREARM_VOXELS, wrist);
+                    assert!(
+                        gap < 0.2 && t > 0.65,
+                        "{label} {tool_name} forearm misses the cuff by {gap}, t {t}"
+                    );
+                    let (shoulder_gap, _) = on_axis(upper, UPPER_ARM_VOXELS, shoulder);
+                    assert!(shoulder_gap < 0.2, "{label} {tool_name} upper arm left the shoulder");
+                    let (elbow_gap, _) = on_axis(fore, FOREARM_VOXELS, elbow);
+                    assert!(elbow_gap < 0.2, "{label} {tool_name} forearm left the elbow");
+                    assert!(wrist.is_finite() && elbow.is_finite());
+                    if !is_right && tool_name == "scythe" && label == "rest" {
+                        rest_left = wrist;
+                    }
+                    if !is_right && tool_name == "scythe" && label == "aim" {
+                        aimed_left = wrist;
+                    }
+                }
+            }
+        }
+        assert!(
+            rest_left.distance(aimed_left) > 1.0,
+            "aim pitch should move the forward fist, rest {rest_left:?} aim {aimed_left:?}"
+        );
+    }
+
+    #[test]
+    fn the_elbow_eases_out_and_follows_a_unit_pole() {
+        let reach = (UPPER_ARM_VOXELS + FOREARM_VOXELS) as f32 * PERSON_SCALE;
+        let off_line = |dist: f32, pole: Vec3| {
+            let (upper, fore) = bone_lengths(dist);
+            let elbow = solve_elbow(Vec3::ZERO, Vec3::new(0.0, 0.0, -dist), pole, upper, fore);
+            Vec3::new(elbow.x, elbow.y, 0.0).length()
+        };
+        let height = |dist: f32| {
+            let (upper, fore) = bone_lengths(dist);
+            let along = (upper * upper + dist * dist - fore * fore) / (2.0 * dist);
+            (upper * upper - along * along).max(0.0).sqrt()
+        };
+        // The pole is longer than 1. The elbow still sits one law-of-cosines height off the line.
+        let pole = Vec3::new(0.35, -0.85, -1.25);
+        for dist in [20.0, 35.0, reach - 1.0, reach, reach + 4.0] {
+            let off = off_line(dist, pole);
+            assert!((off - height(dist)).abs() < 0.05, "dist {dist}: offset {off} height {}", height(dist));
+            assert!((off - off_line(dist, pole.normalize())).abs() < 0.02, "pole length moved the elbow");
+        }
+        // A pole parallel to the arm uses the fallback axis, still at unit length.
+        let parallel = Vec3::new(0.0, 0.0, -4.0);
+        let dist = 30.0;
+        assert!((off_line(dist, parallel) - height(dist)).abs() < 0.05, "fallback bend was not a unit");
+        // Across full reach the elbow slides onto the line. The old step was several body voxels.
+        let mut prev = off_line(reach - 8.0, pole);
+        let mut dist = reach - 8.0;
+        while dist < reach + 4.0 {
+            dist += 0.25;
+            let off = off_line(dist, pole);
+            assert!((off - prev).abs() < 1.0, "elbow jumped from {prev} to {off} at dist {dist}");
+            prev = off;
+        }
+        assert!(off_line(reach, pole) < 0.05, "a fully reached arm should be straight");
+    }
+
+    #[test]
+    fn a_grip_hand_has_a_hole_for_the_shaft_and_a_thumb() {
+        use voxel_engine::{IVec3, EMPTY};
+        let right = models::grip_hand(false);
+        let left = models::grip_hand(true);
+        assert_eq!(right.get(IVec3::new(3, 3, 2)), EMPTY, "the shaft hole is filled");
+        assert_ne!(right.get(IVec3::new(3, 5, 2)), EMPTY, "no fingers over the shaft");
+        assert_ne!(right.get(IVec3::new(0, 3, 3)), EMPTY, "right thumb missing");
+        assert_eq!(right.get(IVec3::new(6, 3, 3)), EMPTY, "right hand has a left thumb");
+        assert_ne!(left.get(IVec3::new(6, 3, 3)), EMPTY, "left thumb missing");
+        assert_ne!(right.get(IVec3::new(1, 3, 5)), EMPTY, "no sleeve at the wrist");
+    }
+
+    /// Pictures of the corrected grip. A small meadow, not the yard generator.
+    #[test]
+    fn weapon_hold_pictures() {
+        use voxel_engine::IVec3;
+
+        let mut engine = meadow();
+        engine.set_time_of_day(10.8);
+        engine.fog_start = 500.0;
+        engine.haze = 0.0;
+        engine.ambient = 0.55;
+        engine.show_fps = false;
+        engine.camera.near = 2.0;
+        engine.camera.far = 500.0;
+        engine.crosshair = true;
+        for z in (36..58).step_by(3) {
+            for x in (48..80).step_by(3) {
+                for y in 5..15 {
+                    let v = if y > 11 { palette::WHEAT_GOLD1 } else { palette::WHEAT_STEM1 };
+                    engine.world.set(IVec3::new(x, y, z), v);
+                }
+            }
+        }
+
+        let mut game = MicroYard::new();
+        let person = engine.add_model(&models::person());
+        let gun = engine.add_model(&models::gun());
+        let scythe = engine.add_model(&models::scythe());
+        let right_hand = engine.add_model(&models::grip_hand(false));
+        let left_hand = engine.add_model(&models::grip_hand(true));
+        let right_upper = engine.add_model(&models::arm_bone(UPPER_ARM_VOXELS));
+        let right_fore = engine.add_model(&models::arm_bone(FOREARM_VOXELS));
+        let left_upper = engine.add_model(&models::arm_bone(UPPER_ARM_VOXELS));
+        let left_fore = engine.add_model(&models::arm_bone(FOREARM_VOXELS));
+        let tractor = engine.add_model(&models::tractor());
+        let rear_w = models::wheel(true);
+        let front_w = models::wheel(false);
+        let mut wheels = [tractor; 4];
+        let mut wheel_half_grids = [Vec3::ZERO; 4];
+        for (i, &(_, rear, _)) in models::WHEELS.iter().enumerate() {
+            let grid = if rear { &rear_w } else { &front_w };
+            wheels[i] = engine.add_model(grid);
+            wheel_half_grids[i] = grid.size.as_vec3() * 0.5;
+        }
+        game.parts = Some(Parts {
+            person,
+            gun,
+            scythe,
+            right_hand,
+            left_hand,
+            right_upper,
+            right_fore,
+            left_upper,
+            left_fore,
+            tractor,
+            wheels,
+            wheel_half_grids,
+        });
+        game.player.pos = Vec3::new(64.0, 57.0, 78.0);
+        game.tick = 18;
+        game.first_person = true;
+        game.tool = Tool::Scythe;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        let save = |engine: &Engine, name: &str| {
+            let Some(img) = voxel_engine::snapshot(engine, 1280, 720) else {
+                eprintln!("no GPU; skipped {name}");
+                return;
+            };
+            voxel_engine::save_bmp(&dir.join(format!("{name}.bmp")), 1280, 720, &img).unwrap();
+        };
+
+        engine.camera.yaw = 0.0;
+        engine.camera.pitch = -0.48;
+        game.place_models(&mut engine);
+        game.place_camera(&mut engine);
+        save(&engine, "hold-scythe-fp");
+        game.tick = 42;
+        game.place_models(&mut engine);
+        save(&engine, "hold-scythe-fp-sway");
+
+        game.tick = 18;
+        game.tool = Tool::Rifle;
+        engine.camera.pitch = -0.2;
+        game.place_models(&mut engine);
+        game.place_camera(&mut engine);
+        save(&engine, "hold-rifle-fp");
+
+        // The body faces the camera yaw, so aim the character first, place the
+        // grip, then move the camera around to the front without placing again.
+        let aim = |engine: &mut Engine, from: Vec3, at: Vec3| {
+            let look = at - from;
+            engine.camera.pos = from;
+            engine.camera.yaw = (-look.x).atan2(-look.z);
+            engine.camera.pitch = look.y.atan2(Vec3::new(look.x, 0.0, look.z).length());
+        };
+        let feet = Vec3::new(64.0, 5.0, 78.0);
+        game.first_person = false;
+        game.tool = Tool::Scythe;
+        engine.camera.yaw = 0.2;
+        engine.camera.pitch = -0.15;
+        game.place_models(&mut engine);
+        aim(&mut engine, feet + Vec3::new(22.0, 44.0, -102.0), feet + Vec3::new(2.0, 50.0, -32.0));
+        save(&engine, "hold-scythe-tp");
+
+        game.tool = Tool::Rifle;
+        engine.camera.yaw = 0.2;
+        engine.camera.pitch = -0.08;
+        game.place_models(&mut engine);
+        aim(&mut engine, feet + Vec3::new(18.0, 40.0, -108.0), feet + Vec3::new(4.0, 58.0, -36.0));
+        save(&engine, "hold-rifle-tp");
     }
 }

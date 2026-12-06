@@ -4,7 +4,7 @@
 //!   exposed engine bay & pipes, boarding ladders, side mirrors, windshield wiper,
 //!   roof beacon, interior dashboard/gauges/wheel/levers/seat, rear 3-point hitch)
 //! - 4 independent chevron-treaded rubber wheel models with bolted yellow rims
-//! - Player character, rifle, and grenade models
+//! - Player character, rifle, grip, and grenade models
 
 use std::f32::consts::PI;
 
@@ -395,6 +395,7 @@ pub fn wheel(rear: bool) -> VoxelGrid {
 }
 
 /// Player character model (drawn in 3rd-person on foot).
+/// Shoulders only: the sleeves are separate bones posed onto the fists.
 pub fn person() -> VoxelGrid {
     let mut g = VoxelGrid::new(IVec3::new(10, 18, 6));
     let mut put = |x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, v: Voxel| {
@@ -405,10 +406,55 @@ pub fn person() -> VoxelGrid {
     put(2, 4, 2, 8, 2, 4, CORNFLOWER1);
     put(6, 8, 2, 8, 2, 4, CORNFLOWER1);
     put(2, 8, 7, 13, 1, 5, TRACTOR_RED1);
-    put(0, 2, 8, 13, 2, 4, TRACTOR_RED2);
-    put(8, 10, 8, 13, 2, 4, TRACTOR_RED2);
+    put(0, 2, 10, 13, 1, 4, TRACTOR_RED2);
+    put(8, 10, 10, 13, 1, 4, TRACTOR_RED2);
     put(3, 7, 13, 17, 1, 5, PLASTER2);
     put(3, 7, 16, 18, 1, 5, TIMBER1);
+    g
+}
+
+/// A straight sleeve along +Z, `len` voxels from the root to the far end.
+/// The cross section is 2×2 so it can sit inside the cuff of a grip fist.
+pub fn arm_bone(len: i32) -> VoxelGrid {
+    let len = len.max(1);
+    let mut g = VoxelGrid::new(IVec3::new(2, 2, len));
+    fill_grid(&mut g, 0, 2, 0, 2, 0, len, TRACTOR_RED2);
+    g
+}
+
+/// A fist closed on a shaft. The hole runs along +Z through the centre and is
+/// three voxels across, the same size as the scythe's snath. The cuff sits at
+/// high Z. `left` puts the thumb on the other side.
+pub fn grip_hand(left: bool) -> VoxelGrid {
+    let mut g = VoxelGrid::new(IVec3::new(7, 7, 6));
+    for z in 1..5 {
+        for y in 1..6 {
+            for x in 1..6 {
+                let in_hole = (2..5).contains(&x) && (2..5).contains(&y);
+                if in_hole {
+                    continue;
+                }
+                let v = if y >= 5 { PLASTER3 } else { PLASTER1 };
+                g.set(IVec3::new(x, y, z), v);
+            }
+        }
+    }
+    // Thumb along one side, so the block reads as a hand and not a ring.
+    let thumb_x = if left { 6 } else { 0 };
+    for z in 2..5 {
+        for y in 2..5 {
+            g.set(IVec3::new(thumb_x, y, z), if y == 4 { PLASTER3 } else { PLASTER1 });
+        }
+    }
+    // Sleeve at the wrist. The hole stays open so the shaft passes through the fist.
+    for y in 1..6 {
+        for x in 1..6 {
+            if (2..5).contains(&x) && (2..5).contains(&y) {
+                continue;
+            }
+            g.set(IVec3::new(x, y, 5), TRACTOR_RED2);
+        }
+    }
     g
 }
 
