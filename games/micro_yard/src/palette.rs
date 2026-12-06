@@ -3,9 +3,13 @@
 
 use voxel_engine::{Palette, Voxel};
 
-pub const SOFT: u8 = 1;
-pub const HARD: u8 = 2;
-pub const GROUND: u8 = 3;
+/// Wheat, flowers and crops: the scythe and the mower cut these and nothing else, and
+/// the tractor rolls through them (they are passable).
+pub const PLANT: u8 = 1;
+/// Wood, plaster, leaves and bark: bullets chip it, the tractor rams through it.
+pub const SOFT: u8 = 2;
+pub const HARD: u8 = 3;
+pub const GROUND: u8 = 4;
 
 // Ground & anchor materials (1..=20)
 pub const BEDROCK: Voxel = 1;
@@ -42,6 +46,10 @@ pub const CORNFLOWER1: Voxel = 29;
 pub const CORNFLOWER2: Voxel = 30;
 pub const DANDELION: Voxel = 31;
 pub const DAISY: Voxel = 32;
+/// Green wheat leaves and flower stems. They look like grass but are plants: grass is
+/// the ground, and ground never falls or gets mown.
+pub const WHEAT_LEAF: Voxel = 33;
+pub const FLOWER_STEM: Voxel = 34;
 
 // Tractor materials (36..=55)
 pub const TRACTOR_RED1: Voxel = 36;
@@ -254,6 +262,20 @@ pub fn setup_palette(p: &mut Palette) {
     ];
     for &(v, rgb, h) in mats {
         p.set(v, rgb, h);
+    }
+    // Plants: cut by the scythe and the mower, rolled through by the tractor.
+    let plants = (WHEAT_STEM1..=FLOWER_STEM).chain(CROP_VOXEL_FIRST..=CROP_VOXEL_LAST);
+    for v in plants {
+        let rgb = match v {
+            WHEAT_LEAF => [114, 162, 58],
+            FLOWER_STEM => [58, 102, 34],
+            _ => {
+                let c = p.color(v);
+                c.map(|f| (f * 255.0).round() as u8)
+            }
+        };
+        p.set(v, rgb, PLANT);
+        p.set_passable(v, true);
     }
     // Tilled soil is ground: a scythe cuts the plant and leaves the bed.
     p.set(TILLED, [98, 68, 40], GROUND);

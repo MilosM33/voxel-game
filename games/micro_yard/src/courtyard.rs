@@ -530,7 +530,7 @@ fn build_wheat_field(world: &mut World, x0: i32, x1: i32, z0: i32, z1: i32) {
             let dir_z = if hsh(sx, 6, sz, 26) < 0.5 { 1 } else { -1 };
 
             let stem_col = pick(&[WHEAT_STEM1, WHEAT_STEM2, WHEAT_DARK], hsh(sx, 7, sz, 27));
-            let leaf_col = pick(&[WHEAT_STEM2, GRASS4, WHEAT_STEM1], hsh(sx, 8, sz, 28));
+            let leaf_col = pick(&[WHEAT_STEM2, WHEAT_LEAF, WHEAT_STEM1], hsh(sx, 8, sz, 28));
             let ear_a = pick(&[WHEAT_GOLD1, WHEAT_GOLD2], hsh(sx, 9, sz, 29));
             let ear_b = pick(&[WHEAT_GOLD3, WHEAT_GOLD1], hsh(sx, 10, sz, 30));
 
@@ -574,7 +574,7 @@ fn build_wheat_field(world: &mut World, x0: i32, x1: i32, z0: i32, z1: i32) {
                 let fh = 18 + (hsh(sx, 12, sz, 32) * 14.0) as i32;
                 let fx = sx - 2;
                 for dy in 0..fh {
-                    world.set(IVec3::new(fx, base + dy, sz), GRASS3);
+                    world.set(IVec3::new(fx, base + dy, sz), FLOWER_STEM);
                 }
                 let fl = if hsh(sx, 13, sz, 33) < 0.62 {
                     POPPY1

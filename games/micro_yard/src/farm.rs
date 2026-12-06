@@ -76,6 +76,37 @@ impl Crop {
     }
 }
 
+/// Something that happened on the farm, for the game to tell the player about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FarmEvent {
+    /// Wild wheat was cut: this many bundles went to the barn, and as many seeds to the pouch.
+    WildWheat(u32),
+    /// A ripe plant was cut.
+    Harvest { crop: Crop, seeds: u32, food: u32 },
+    /// A plant was cut before it was ripe; its seed went back to the pouch.
+    Uprooted(Crop),
+    /// Seeds went into the ground.
+    Planted { crop: Crop, count: u32 },
+}
+
+/// Why a seed cannot go into the square under the crosshair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlantBlock {
+    NoSeeds,
+    NotSoil,
+    Taken,
+    Blocked,
+}
+
+/// What stands on a planted square.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlotInfo {
+    pub crop: Crop,
+    /// 0 when just planted, 1 when ripe.
+    pub progress: f32,
+    pub ripe: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Plot {
     kind: Crop,
@@ -97,6 +128,11 @@ pub struct Farm {
     pub revision: u32,
     /// Voxels cleared to make the last bed. The game settles these so a cut stalk falls.
     cleared: Vec<(IVec3, Voxel)>,
+    /// How fast plants grow: 1 is the pace of [`Crop::stage_seconds`].
+    pub growth_rate: f32,
+    /// Extra food every ripe plant gives.
+    pub bonus_food: u32,
+    events: Vec<FarmEvent>,
 }
 
 impl Farm {
@@ -110,7 +146,89 @@ impl Farm {
             selected: Crop::Wheat,
             revision: 0,
             cleared: Vec::new(),
+            growth_rate: 1.0,
+            bonus_food: 0,
+            events: Vec::new(),
         }
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn take_events(&mut self) -> Vec<FarmEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Planted squares that are still growing, and that are ripe.
+    pub fn counts(&self) -> (usize, usize) {
+        let ripe = self.plots.values().filter(|p| p.stage >= MATURE).count();
+        (self.plots.len() - ripe, ripe)
+    }
+
+    /// The plant on the farm square that holds `(x, z)`, if one was planted there.
+    pub fn plot_info(&self, x: i32, z: i32) -> Option<PlotInfo> {
+        let plot = self.plots.get(&cell_of(x, z))?;
+        let ripe = plot.stage >= MATURE;
+        let grown = plot.stage as f32 + (plot.age / plot.kind.stage_seconds()).min(1.0);
+        Some(PlotInfo { crop: plot.kind, progress: if ripe { 1.0 } else { grown / MATURE as f32 }, ripe })
+    }
+
+    /// Where the ripe plants stand: the middle of each one's square, on its soil.
+    pub fn ripe_spots(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.plots.values().filter(|p| p.stage >= MATURE).map(|p| IVec3::new(p.x, p.soil_y, p.z))
+    }
+
+    /// Whether the selected seed can go into the square of the soil voxel `soil`,
+    /// and where its plant would stand: the square, and the soil under its middle.
+    pub fn plant_check(&self, world: &World, soil: IVec3) -> Result<((i32, i32), IVec3), PlantBlock> {
+        if !is_soil(world.get(soil)) {
+            return Err(PlantBlock::NotSoil);
+        }
+        let cell = cell_of(soil.x, soil.z);
+        if self.plots.contains_key(&cell) {
+            return Err(PlantBlock::Taken);
+        }
+        if self.seeds[self.selected as usize] == 0 {
+            return Err(PlantBlock::NoSeeds);
+        }
+        let (x, z) = cell_center(cell);
+        let Some(soil_y) = soil_top(world, x, z, soil.y) else {
+            return Err(PlantBlock::Blocked);
+        };
+        if !column_is_open(world, x, z, soil_y) {
+            return Err(PlantBlock::Blocked);
+        }
+        Ok((cell, IVec3::new(x, soil_y, z)))
+    }
+
+    /// Plants the square of `soil` and, with `reach` above 0, the free squares up to
+    /// that many squares around it, while the seeds last. Returns how many were planted.
+    pub fn plant_patch(&mut self, world: &mut World, soil: IVec3, reach: i32) -> u32 {
+        let mut cleared = Vec::new();
+        let mut planted = 0;
+        // The square under the crosshair first, then the rings around it.
+        let mut around: Vec<(i32, i32)> =
+            (-reach..=reach).flat_map(|dz| (-reach..=reach).map(move |dx| (dx, dz))).collect();
+        around.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
+        for (dx, dz) in around {
+            let (x, z) = (soil.x + dx * CELL, soil.z + dz * CELL);
+            let at = if (dx, dz) == (0, 0) {
+                Some(soil)
+            } else {
+                soil_top(world, x, z, soil.y).map(|y| IVec3::new(x, y, z))
+            };
+            let Some(at) = at else { continue };
+            if self.plant_one(world, at) {
+                planted += 1;
+                cleared.append(&mut self.cleared);
+            } else if (dx, dz) == (0, 0) {
+                // The patch grows around a planted middle, or not at all.
+                break;
+            }
+        }
+        self.cleared = cleared;
+        if planted > 0 {
+            self.events.push(FarmEvent::Planted { crop: self.selected, count: planted });
+        }
+        planted
     }
 
     pub fn select(&mut self, crop: Crop) {
@@ -120,52 +238,24 @@ impl Farm {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn plot_count(&self) -> usize {
         self.plots.len()
     }
 
-    /// One line for the window title.
-    pub fn hud(&self) -> String {
-        let s = &self.seeds;
-        let p = &self.produce;
-        format!(
-            "plant {} [F, 3-7]  seeds W{} Pu{} To{} Po{} Ca{}  barn W{} Pu{} To{} Po{} Ca{}  growing {}",
-            self.selected.name(),
-            s[0],
-            s[1],
-            s[2],
-            s[3],
-            s[4],
-            p[0],
-            p[1],
-            p[2],
-            p[3],
-            p[4],
-            self.plots.len()
-        )
-    }
-
     /// Plants the selected seed on the soil voxel the player is looking at.
     /// The sprout is centred on that soil's farm square.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_plant(&mut self, world: &mut World, soil: IVec3) -> bool {
+        self.plant_patch(world, soil, 0) == 1
+    }
+
+    fn plant_one(&mut self, world: &mut World, soil: IVec3) -> bool {
         self.cleared.clear();
-        if self.seeds[self.selected as usize] == 0 {
-            return false;
-        }
-        if !is_soil(world.get(soil)) {
-            return false;
-        }
-        let cell = cell_of(soil.x, soil.z);
-        if self.plots.contains_key(&cell) {
-            return false;
-        }
-        let (x, z) = cell_center(cell);
-        let Some(soil_y) = soil_top(world, x, z, soil.y) else {
+        let Ok((cell, at)) = self.plant_check(world, soil) else {
             return false;
         };
-        if !column_is_open(world, x, z, soil_y) {
-            return false;
-        }
+        let (x, z, soil_y) = (at.x, at.z, at.y);
         let (wheat, cleared) = clear_soft(world, x, z, soil_y);
         self.cleared = cleared;
         self.note_wild_wheat(wheat);
@@ -201,10 +291,13 @@ impl Farm {
             let Some(plot) = self.plots.remove(&cell) else { continue };
             if plot.stage >= MATURE {
                 let (seeds, food) = plot.kind.mature_yield();
+                let food = food + self.bonus_food;
                 self.seeds[plot.kind as usize] += seeds;
                 self.produce[plot.kind as usize] += food;
+                self.events.push(FarmEvent::Harvest { crop: plot.kind, seeds, food });
             } else {
                 self.seeds[plot.kind as usize] += 1;
+                self.events.push(FarmEvent::Uprooted(plot.kind));
             }
             clear_crop(world, plot.x, plot.z, plot.soil_y);
             changed = true;
@@ -294,7 +387,7 @@ impl Farm {
             if plot.stage >= MATURE {
                 continue;
             }
-            plot.age += dt;
+            plot.age += dt * self.growth_rate;
             if plot.age >= plot.kind.stage_seconds() {
                 due.push(*cell);
             }
@@ -327,6 +420,11 @@ impl Farm {
         let bundles = (voxels / WHEAT_PER_BUNDLE).max(1);
         self.seeds[Crop::Wheat as usize] += bundles;
         self.produce[Crop::Wheat as usize] += bundles;
+        // One swing reports once, however many stalks it took.
+        match self.events.last_mut() {
+            Some(FarmEvent::WildWheat(n)) => *n += bundles,
+            _ => self.events.push(FarmEvent::WildWheat(bundles)),
+        }
         true
     }
 
@@ -357,11 +455,11 @@ fn is_soil(v: Voxel) -> bool {
 }
 
 fn is_wild_wheat(v: Voxel) -> bool {
-    matches!(v, WHEAT_STEM1 | WHEAT_STEM2 | WHEAT_GOLD1 | WHEAT_GOLD2 | WHEAT_GOLD3 | WHEAT_DARK)
+    matches!(v, WHEAT_STEM1 | WHEAT_STEM2 | WHEAT_GOLD1 | WHEAT_GOLD2 | WHEAT_GOLD3 | WHEAT_DARK | WHEAT_LEAF)
 }
 
 fn is_flower(v: Voxel) -> bool {
-    matches!(v, POPPY1 | POPPY2 | CORNFLOWER1 | CORNFLOWER2 | DANDELION | DAISY)
+    matches!(v, POPPY1 | POPPY2 | CORNFLOWER1 | CORNFLOWER2 | DANDELION | DAISY | FLOWER_STEM)
 }
 
 fn is_crop_voxel(v: Voxel) -> bool {
@@ -370,7 +468,7 @@ fn is_crop_voxel(v: Voxel) -> bool {
 
 /// Grass tufts, flowers, wild wheat and planted crops. These can be cleared to make a bed.
 fn is_soft_plant(v: Voxel) -> bool {
-    matches!(v, GRASS1 | GRASS2 | GRASS3 | GRASS4 | GRASS5 | WHEAT_STEM1..=DAISY) || is_crop_voxel(v)
+    matches!(v, GRASS1 | GRASS2 | GRASS3 | GRASS4 | GRASS5 | WHEAT_STEM1..=FLOWER_STEM) || is_crop_voxel(v)
 }
 
 fn is_cover(v: Voxel) -> bool {
@@ -656,6 +754,66 @@ mod tests {
             }
         }
         (world, soil)
+    }
+
+    #[test]
+    fn a_seed_drill_plants_the_squares_around_while_seeds_last() {
+        let (mut world, soil) = bed();
+        let mut farm = Farm::new();
+        farm.seeds[Crop::Wheat as usize] = 20;
+        assert_eq!(farm.plant_patch(&mut world, soil, 1), 9);
+        assert_eq!(farm.plot_count(), 9);
+        assert_eq!(farm.seeds[Crop::Wheat as usize], 11);
+        assert_eq!(farm.take_events(), [FarmEvent::Planted { crop: Crop::Wheat, count: 9 }]);
+        // The same patch again is taken; nothing is planted and no seed is spent.
+        assert_eq!(farm.plant_patch(&mut world, soil, 1), 0);
+        assert_eq!(farm.seeds[Crop::Wheat as usize], 11);
+
+        // Four seeds plant the middle and three of the ring.
+        let (mut world, soil) = bed();
+        let mut farm = Farm::new();
+        assert_eq!(farm.plant_patch(&mut world, soil, 1), 4);
+        assert_eq!(farm.seeds[Crop::Wheat as usize], 0);
+        assert!(farm.plot_info(soil.x, soil.z).is_some(), "the middle is planted first");
+    }
+
+    #[test]
+    fn a_square_says_why_it_cannot_be_planted_and_how_far_its_plant_is() {
+        let (mut world, soil) = bed();
+        let mut farm = Farm::new();
+        assert!(farm.plant_check(&world, soil).is_ok());
+        assert_eq!(farm.plant_check(&world, soil + IVec3::Y * 9), Err(PlantBlock::NotSoil));
+        farm.seeds[Crop::Wheat as usize] = 0;
+        assert_eq!(farm.plant_check(&world, soil), Err(PlantBlock::NoSeeds));
+        farm.select(Crop::Tomato);
+        assert!(farm.try_plant(&mut world, soil));
+        assert_eq!(farm.plant_check(&world, soil), Err(PlantBlock::Taken));
+
+        let info = farm.plot_info(soil.x, soil.z).unwrap();
+        assert_eq!((info.crop, info.ripe, info.progress), (Crop::Tomato, false, 0.0));
+        assert_eq!(farm.counts(), (1, 0));
+        // Fertiliser makes the same seconds count for more.
+        farm.growth_rate = 2.0;
+        farm.grow(&mut world, Crop::Tomato.stage_seconds() * 0.25);
+        let half = farm.plot_info(soil.x, soil.z).unwrap().progress;
+        assert!((half - 0.5 / MATURE as f32).abs() < 1e-3, "progress {half}");
+        for _ in 0..3 {
+            farm.grow(&mut world, Crop::Tomato.stage_seconds());
+        }
+        assert!(farm.plot_info(soil.x, soil.z).unwrap().ripe);
+        assert_eq!(farm.counts(), (0, 1));
+        assert_eq!(farm.ripe_spots().count(), 1);
+
+        // A rich harvest adds food to every ripe plant, and says what came in.
+        farm.take_events();
+        farm.bonus_food = 1;
+        let top = IVec3::new(plot_at(soil).0, soil.y + 5, plot_at(soil).1);
+        let v = world.get(top);
+        assert!(is_crop_voxel(v));
+        world.set(top, EMPTY);
+        farm.collect(&mut world, &[(top, v)]);
+        assert_eq!(farm.take_events(), [FarmEvent::Harvest { crop: Crop::Tomato, seeds: 2, food: 4 }]);
+        assert_eq!(farm.produce[Crop::Tomato as usize], 4);
     }
 
     /// Plants snap to the middle of their square, which may not be the voxel that was clicked.

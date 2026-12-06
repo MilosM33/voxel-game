@@ -502,6 +502,36 @@ fn fs_world(in: WorldOut) -> @location(0) vec4<f32> {
     return shade(srgb_to_linear(rgb * ao), normal, in.world_pos);
 }
 
+// ---- distant terrain: one flat-coloured face per far cell, no brick to read ----
+
+struct DistantOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) @interpolate(flat) face: u32,
+    @location(2) @interpolate(flat) voxel: u32,
+};
+
+// A far cell stands for a patch of cubes whose creases the full-detail terrain darkens
+// one by one. This evens the two out where they meet.
+const DISTANT_SHADE: f32 = 0.93;
+
+@vertex
+fn vs_distant(in: SurfaceIn) -> DistantOut {
+    var out: DistantOut;
+    let pos = vec3<f32>(in.packed.xyz);
+    out.clip = globals.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
+    out.face = in.packed.w & 7u;
+    out.voxel = in.packed.w >> 8u;
+    return out;
+}
+
+@fragment
+fn fs_distant(in: DistantOut) -> @location(0) vec4<f32> {
+    let rgb = palette.colors[in.voxel].rgb * DISTANT_SHADE;
+    return shade(srgb_to_linear(rgb), FACE_NORMAL[in.face], in.world_pos);
+}
+
 // ---- procedural sky details (stars, clouds, sun & moon discs) ----
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -716,6 +746,8 @@ struct OverlayIn {
 struct OverlayOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
+    // How much of the picture shows through: 0 for the crosshair and text.
+    @location(1) clear: f32,
 };
 
 @vertex
@@ -723,6 +755,7 @@ fn vs_overlay(in: OverlayIn) -> OverlayOut {
     var out: OverlayOut;
     out.clip = globals.view_proj * vec4<f32>(in.pos, 1.0);
     out.color = in.color;
+    out.clear = in.normal.x;
     return out;
 }
 
@@ -732,5 +765,5 @@ fn fs_overlay(in: OverlayOut) -> @location(0) vec4<f32> {
     if (globals.light_color.w > 0.5) {
         c = srgb_to_linear(c);
     }
-    return vec4<f32>(c, 1.0);
+    return vec4<f32>(c, 1.0 - clamp(in.clear, 0.0, 1.0));
 }

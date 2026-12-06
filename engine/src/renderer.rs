@@ -11,6 +11,7 @@ use glam::{IVec3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::engine::Engine;
+use crate::far::{build_far_tiles, FarMesh};
 use crate::mesher::{mesh_chunk_surface, Mesh, SurfaceMesh, SurfaceVertex, Vertex};
 use crate::palette::Palette;
 use crate::sky::Lighting;
@@ -775,6 +776,95 @@ fn light_rect(light: &Mat4, min: Vec3, max: Vec3) -> Option<TexelRect> {
     (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
 }
 
+/// One cluster column of distant terrain at low detail (see [`crate::far`]), drawn
+/// while the column's full-detail chunks are not resident.
+struct FarTile {
+    /// The level drawn up close and into the shadow map.
+    fine: FarLevel,
+    /// The level drawn near the horizon, in cells twice as large.
+    coarse: FarLevel,
+    /// Bounds of both levels.
+    min: Vec3,
+    max: Vec3,
+}
+
+/// One level of detail of a [`FarTile`].
+struct FarLevel {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    /// Triangles of face direction `f` are `face_start[f]..face_start[f + 1]`.
+    face_start: [u32; 7],
+}
+
+impl FarTile {
+    /// Triangles the face directions in `faces` have in the fine level.
+    fn triangles(&self, faces: u8) -> u64 {
+        (0..6).filter(|f| faces & (1 << f) != 0).map(|f| self.fine.face(f).len() as u64 / 3).sum()
+    }
+
+    /// Face directions that can be seen from `eye`: a +X face only from beyond the
+    /// tile's lowest x, and so on.
+    fn faces_towards(&self, eye: Vec3) -> u8 {
+        let mut mask = 0;
+        for axis in 0..3 {
+            if eye[axis] > self.min[axis] {
+                mask |= 1 << (axis * 2);
+            }
+            if eye[axis] < self.max[axis] {
+                mask |= 1 << (axis * 2 + 1);
+            }
+        }
+        mask
+    }
+}
+
+impl FarLevel {
+    fn face(&self, f: usize) -> std::ops::Range<u32> {
+        self.face_start[f]..self.face_start[f + 1]
+    }
+
+    /// Draws the face directions in `faces`; returns the triangles and draw calls.
+    fn draw(&self, pass: &mut wgpu::RenderPass, faces: u8, ranges: &mut Vec<std::ops::Range<u32>>) -> (u64, u32) {
+        ranges.clear();
+        for f in (0..6).filter(|f| faces & (1 << f) != 0) {
+            push_range(ranges, self.face(f));
+        }
+        if ranges.is_empty() {
+            return (0, 0);
+        }
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        let (mut triangles, mut calls) = (0, 0);
+        for r in ranges.drain(..) {
+            triangles += r.len() as u64 / 3;
+            calls += 1;
+            pass.draw_indexed(r, 0, 0..1);
+        }
+        (triangles, calls)
+    }
+}
+
+/// The key a far tile has in a shadow rebuild queue, next to the cluster keys: no
+/// cluster has a negative y.
+fn far_queue_key(column: (i32, i32)) -> IVec3 {
+    IVec3::new(column.0, -1, column.1)
+}
+
+/// Draws every face turned towards the light of the far `tiles`.
+fn draw_lit_far<'a>(
+    pass: &mut wgpu::RenderPass,
+    tiles: impl Iterator<Item = &'a FarTile>,
+    lit: u8,
+    stats: &mut DrawStats,
+) {
+    let mut ranges = Vec::new();
+    for t in tiles {
+        let (triangles, calls) = t.fine.draw(pass, lit, &mut ranges);
+        stats.shadow_triangles += triangles;
+        stats.draw_calls += calls;
+    }
+}
+
 /// Draws every face turned towards the light (the faces in `lit`) of `clusters`.
 fn draw_lit_clusters<'a>(
     pass: &mut wgpu::RenderPass,
@@ -808,6 +898,7 @@ fn draw_lit_clusters<'a>(
 fn redraw_shadow_rects(
     pass: &mut wgpu::RenderPass,
     clusters: &HashMap<IVec3, Cluster>,
+    far: &[&FarTile],
     rects: &[TexelRect],
     light: &Mat4,
     lit: u8,
@@ -821,6 +912,8 @@ fn redraw_shadow_rects(
     // Where each cluster can land, worked out once for all the rectangles.
     let reach: Vec<(TexelRect, &Cluster)> =
         clusters.values().filter_map(|c| light_rect(light, c.min, c.max).map(|r| (r, c))).collect();
+    let far_reach: Vec<(TexelRect, &FarTile)> =
+        far.iter().filter_map(|&t| light_rect(light, t.min, t.max).map(|r| (r, t))).collect();
     for rect in rects {
         pass.set_scissor_rect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
         pass.set_pipeline(clear);
@@ -867,6 +960,11 @@ fn redraw_shadow_rects(
                 stats.draw_calls += 1;
                 pass.draw_indexed(r, 0, 0..1);
             }
+        }
+        for &(_, t) in far_reach.iter().filter(|(r, _)| rects_overlap(r, rect)) {
+            let (triangles, calls) = t.fine.draw(pass, lit, &mut ranges);
+            stats.shadow_triangles += triangles;
+            stats.draw_calls += calls;
         }
     }
 }
@@ -954,6 +1052,7 @@ pub(crate) struct Renderer {
     sky_pipeline: wgpu::RenderPipeline,
     scene_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
+    far_pipeline: wgpu::RenderPipeline,
     haze_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -1028,6 +1127,12 @@ pub(crate) struct Renderer {
     columns: HashSet<(i32, i32)>,
     /// Camera column and load radius around which every column is resident.
     settled: Option<(i32, i32, i32)>,
+    /// Low-detail terrain per cluster column, drawn for the columns that are not in
+    /// `columns`: `None` for a column with nothing in it. A column gets its tile when a
+    /// new world is loaded, unless it is resident then; that one gets it when it is evicted.
+    far: HashMap<(i32, i32), Option<FarTile>>,
+    /// Columns whose voxels changed since their far tile was built.
+    far_dirty: HashSet<(i32, i32)>,
 }
 
 /// Names of the timed passes, in the order of [`FrameProfile::passes`].
@@ -1448,6 +1553,28 @@ impl Renderer {
             cache: None,
         });
 
+        let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("distant terrain"),
+            layout: Some(&world_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_distant"),
+                compilation_options: Default::default(),
+                buffers: &surface_buffers,
+            },
+            primitive: solid,
+            depth_stencil: depth_stencil.clone(),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_distant"),
+                compilation_options: Default::default(),
+                targets: &[Some(SCENE_FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let haze_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("haze"),
             bind_group_layouts: &[Some(&globals_layout), Some(&haze_layout)],
@@ -1496,7 +1623,11 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_overlay"),
                 compilation_options: Default::default(),
-                targets: &[Some(format.into())],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             multiview_mask: None,
             cache: None,
@@ -1515,6 +1646,7 @@ impl Renderer {
             sky_pipeline,
             scene_pipeline,
             world_pipeline,
+            far_pipeline,
             haze_pipeline,
             overlay_pipeline,
             globals,
@@ -1557,6 +1689,8 @@ impl Renderer {
             last_built: 0,
             columns: HashSet::new(),
             settled: None,
+            far: HashMap::new(),
+            far_dirty: HashSet::new(),
         }
     }
 
@@ -1746,11 +1880,83 @@ impl Renderer {
             self.voxels.reserve(&device, &queue, more, false);
             return;
         }
-        self.evict_beyond(world, eye, evict_chunks);
-        let mut chunks: Vec<IVec3> =
-            world.take_dirty(dirty_budget).into_iter().filter(|&c| self.columns.contains(&column_of(c))).collect();
+        let evicted = self.evict_beyond(world, eye, evict_chunks);
+        let dirty = world.take_dirty(dirty_budget);
+        for &c in &dirty {
+            let column = column_of(c);
+            if self.far.contains_key(&column) {
+                self.far_dirty.insert(column);
+            }
+        }
+        let mut chunks: Vec<IVec3> = dirty.into_iter().filter(|&c| self.columns.contains(&column_of(c))).collect();
         self.stream_missing(world, eye, load_chunks, stream_budget, &mut chunks);
         self.build(world, &chunks);
+
+        // Land that just lost its full detail needs a far tile at once, or it would be a
+        // hole; changed tiles that are on screen follow a few a frame. A changed tile
+        // under resident terrain waits until that terrain is evicted.
+        let mut tiles: Vec<(i32, i32)> =
+            evicted.into_iter().filter(|c| !self.far.contains_key(c) || self.far_dirty.contains(c)).collect();
+        let shown: Vec<(i32, i32)> = self
+            .far_dirty
+            .iter()
+            .copied()
+            .filter(|c| !self.columns.contains(c) && !tiles.contains(c))
+            .take(crate::app::FAR_REBUILD_PER_FRAME)
+            .collect();
+        tiles.extend(shown);
+        self.build_far(world, &tiles);
+    }
+
+    /// Builds the far tiles of `columns` from the voxels as they are now.
+    fn build_far(&mut self, world: &World, columns: &[(i32, i32)]) {
+        if columns.is_empty() {
+            return;
+        }
+        let top = world.size_chunks().y - 1;
+        for (&column, mesh) in columns.iter().zip(build_far_tiles(world, columns, CLUSTER)) {
+            self.far_dirty.remove(&column);
+            let level = |m: &FarMesh| FarLevel {
+                vertices: self.fill_buffer(None, bytemuck::cast_slice(&m.vertices), wgpu::BufferUsages::VERTEX),
+                indices: self.fill_buffer(None, bytemuck::cast_slice(&m.indices), wgpu::BufferUsages::INDEX),
+                face_start: m.face_start,
+            };
+            let corner = |c: [u16; 3]| Vec3::from(c.map(f32::from));
+            let tile = mesh.map(|[fine, coarse]| FarTile {
+                fine: level(&fine),
+                coarse: level(&coarse),
+                min: corner(fine.min).min(corner(coarse.min)),
+                max: corner(fine.max).max(corner(coarse.max)),
+            });
+            // What the old and the new tile can shade is redrawn in the shadow map.
+            let height = |t: &Option<FarTile>| t.as_ref().map_or(-1, |t| (t.max.y as i32 - 1).div_euclid(CHUNK));
+            let old = self.far.insert(column, tile);
+            let reach = height(&old.flatten()).max(height(&self.far[&column])).min(top);
+            if reach >= 0 {
+                for i in 0..CLUSTER * CLUSTER {
+                    let (x, z) = ((column.0 << CLUSTER_SHIFT) + i % CLUSTER, (column.1 << CLUSTER_SHIFT) + i / CLUSTER);
+                    self.shadow_chunks.extend([IVec3::new(x, 0, z), IVec3::new(x, reach, z)]);
+                }
+            }
+        }
+    }
+
+    /// Builds a far tile for every cluster column of `world`, when the world reaches
+    /// past the resident terrain. The resident columns get theirs too, so that walking
+    /// away from them later costs no build. A world that is resident as a whole has
+    /// no use for any.
+    fn build_far_beyond(&mut self, world: &World) {
+        let size = world.size_chunks();
+        let mut columns = Vec::new();
+        for z in 0..(size.z + CLUSTER - 1) >> CLUSTER_SHIFT {
+            for x in 0..(size.x + CLUSTER - 1) >> CLUSTER_SHIFT {
+                columns.push((x, z));
+            }
+        }
+        if columns.iter().all(|c| self.columns.contains(c)) {
+            return;
+        }
+        self.build_far(world, &columns);
     }
 
     /// Throws everything away and builds the terrain within `load_chunks` of `eye` from
@@ -1760,6 +1966,7 @@ impl Renderer {
         let mut chunks = Vec::new();
         self.stream_missing(world, eye, load_chunks, usize::MAX, &mut chunks);
         self.build(world, &chunks);
+        self.build_far_beyond(world);
         // A new world's shadow map is drawn whole; no rectangles needed.
         self.shadow_chunks.clear();
     }
@@ -1772,6 +1979,8 @@ impl Renderer {
         self.shadow_chunks.clear();
         self.columns.clear();
         self.settled = None;
+        self.far.clear();
+        self.far_dirty.clear();
         self.chunk_rendered_voxels = 0;
         self.shadow_dirty = true;
         self.rebuild = None;
@@ -1781,11 +1990,11 @@ impl Renderer {
     }
 
     /// Drops the meshes and bricks of cluster columns that have no chunk column whose
-    /// centre is within `evict_chunks` of `eye`.
-    fn evict_beyond(&mut self, world: &World, eye: Vec3, evict_chunks: i32) {
+    /// centre is within `evict_chunks` of `eye`, and returns those columns.
+    fn evict_beyond(&mut self, world: &World, eye: Vec3, evict_chunks: i32) -> Vec<(i32, i32)> {
         let stale: Vec<(i32, i32)> =
             self.columns.iter().copied().filter(|&c| !cluster_column_within(c, eye, evict_chunks)).collect();
-        for (x, z) in stale {
+        for &(x, z) in &stale {
             self.columns.remove(&(x, z));
             for y in 0..(world.size_chunks().y + CLUSTER - 1) >> CLUSTER_SHIFT {
                 let cc = IVec3::new(x, y, z);
@@ -1802,6 +2011,7 @@ impl Renderer {
                 }
             }
         }
+        stale
     }
 
     /// Queues the non-empty chunks of cluster columns that reach inside `load_chunks` and
@@ -2075,6 +2285,9 @@ impl Renderer {
             // The light drifted: draw its new shadow map over the next few frames,
             // in a fixed order (popped from the back: lowest cluster first).
             let mut queue: Vec<IVec3> = self.clusters.keys().copied().collect();
+            queue.extend(
+                self.far.iter().filter(|(c, t)| t.is_some() && !self.columns.contains(c)).map(|(&c, _)| far_queue_key(c)),
+            );
             queue.sort_unstable_by_key(|c| std::cmp::Reverse(c.to_array()));
             self.rebuild = Some(ShadowRebuild {
                 dir: lighting.shadow_dir,
@@ -2091,9 +2304,13 @@ impl Renderer {
             let lit = faces_lit(r.dir);
             let mut budget = self.rebuild_budget;
             while let Some(&cc) = r.queue.last() {
-                let tris: u64 = self.clusters.get(&cc).map_or(0, |c| {
-                    (0..6).filter(|f| lit & (1 << f) != 0).map(|f| c.face(f).len() as u64 / 3).sum()
-                });
+                let tris: u64 = if cc.y < 0 {
+                    self.far.get(&(cc.x, cc.z)).and_then(Option::as_ref).map_or(0, |t| t.triangles(lit))
+                } else {
+                    self.clusters.get(&cc).map_or(0, |c| {
+                        (0..6).filter(|f| lit & (1 << f) != 0).map(|f| c.face(f).len() as u64 / 3).sum()
+                    })
+                };
                 if !rebuild_batch.is_empty() && tris > budget {
                     break;
                 }
@@ -2197,6 +2414,19 @@ impl Renderer {
             .collect();
         visible_clusters.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        // Distant terrain: the far tiles of the columns that have no full-detail chunks.
+        let far_shown: Vec<&FarTile> = self
+            .far
+            .iter()
+            .filter(|(c, _)| !self.columns.contains(c))
+            .filter_map(|(_, t)| t.as_ref())
+            .collect();
+        let mut visible_far: Vec<(f32, &FarTile)> = far_shown
+            .iter()
+            .filter(|t| box_visible(t.min, t.max))
+            .map(|&t| (((t.min + t.max) * 0.5 - eye).length_squared(), t))
+            .collect();
+        visible_far.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
         // Terrain shadows are cached. Models are stamped on a copy when they move,
         // so the sun's slow drift and a parked tractor do not redraw the world.
@@ -2303,9 +2533,19 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             if rebuild_world {
                 draw_lit_clusters(&mut pass, self.clusters.values(), lit, &mut stats);
+                draw_lit_far(&mut pass, far_shown.iter().copied(), lit, &mut stats);
             }
             let pipelines = (&self.shadow_clear_pipeline, &self.world_shadow_pipeline, &self.globals_group);
-            redraw_shadow_rects(&mut pass, &self.clusters, &shadow_rects, &light_view_proj, lit, pipelines, &mut stats);
+            redraw_shadow_rects(
+                &mut pass,
+                &self.clusters,
+                &far_shown,
+                &shadow_rects,
+                &light_view_proj,
+                lit,
+                pipelines,
+                &mut stats,
+            );
             drop(pass);
             if rebuild_world {
                 self.shadow_dirty = false;
@@ -2335,8 +2575,22 @@ impl Renderer {
             pass.set_pipeline(&self.world_shadow_pipeline);
             pass.set_bind_group(0, globals_group, &[]);
             draw_lit_clusters(&mut pass, rebuild_batch.iter().filter_map(|cc| self.clusters.get(cc)), lit, &mut stats);
+            let far_batch = rebuild_batch
+                .iter()
+                .filter(|cc| cc.y < 0 && !self.columns.contains(&(cc.x, cc.z)))
+                .filter_map(|cc| self.far.get(&(cc.x, cc.z)).and_then(Option::as_ref));
+            draw_lit_far(&mut pass, far_batch, lit, &mut stats);
             let pipelines = (&self.shadow_clear_pipeline, &self.world_shadow_pipeline, globals_group);
-            redraw_shadow_rects(&mut pass, &self.clusters, &rebuild_rects, &r.light.0, lit, pipelines, &mut stats);
+            redraw_shadow_rects(
+                &mut pass,
+                &self.clusters,
+                &far_shown,
+                &rebuild_rects,
+                &r.light.0,
+                lit,
+                pipelines,
+                &mut stats,
+            );
         }
         if rebuild_done {
             // The new map is whole: it is the one in use from this frame on.
@@ -2462,6 +2716,21 @@ impl Renderer {
                         stats.draw_calls += 1;
                         pass.draw_indexed(r, 0, 0..1);
                     }
+                }
+            }
+            if !visible_far.is_empty() {
+                pass.set_pipeline(&self.far_pipeline);
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                pass.set_bind_group(1, &self.scene_group, &[]);
+                pass.set_bind_group(2, &self.voxels.group, &[]);
+                let coarse_from = (crate::app::FAR_COARSE_CHUNKS * CHUNK) as f32;
+                for &(_, t) in &visible_far {
+                    let centre = (t.min + t.max) * 0.5 - eye;
+                    let far_off = centre.x * centre.x + centre.z * centre.z > coarse_from * coarse_from;
+                    let level = if far_off { &t.coarse } else { &t.fine };
+                    let (triangles, calls) = level.draw(&mut pass, t.faces_towards(eye), &mut ranges);
+                    stats.visible_triangles += triangles;
+                    stats.draw_calls += calls;
                 }
             }
             pass.set_pipeline(&self.scene_pipeline);
@@ -3293,8 +3562,15 @@ mod tests {
                             .values()
                             .flat_map(|c| (0..6).filter(move |f| lit & (1 << f) != 0).map(move |f| c.face(f).len() as u64 / 3))
                             .sum();
+                        let far: u64 = renderer
+                            .far
+                            .iter()
+                            .filter(|(c, _)| !renderer.columns.contains(c))
+                            .filter_map(|(_, t)| t.as_ref())
+                            .map(|t| t.triangles(lit))
+                            .sum();
                         patched += stats.shadow_triangles;
-                        whole += full;
+                        whole += full + far;
                     }
                     // Every chunk with a mesh has a brick, and nothing else has one.
                     assert_eq!(renderer.voxels.slots.len(), renderer.chunk_meshes.len());
@@ -3794,6 +4070,12 @@ mod snapshot_tests {
         assert!(renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
         assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
         assert_eq!(world.dirty_count(), 0, "the launch backlog must not keep meshing the rest of the map");
+        // The rest of the map is there at low detail: one far tile per cluster column.
+        assert_eq!(renderer.far.len(), (chunks.x / CLUSTER * chunks.z / CLUSTER) as usize);
+        let corner_tile = renderer.far[&(0, 0)].as_ref().expect("the far corner has a tile");
+        // One layer of cubes rounds up to one far cell, and to one coarse cell of twice that.
+        assert_eq!((corner_tile.min, corner_tile.max.y), (Vec3::ZERO, 8.0));
+        assert!(corner_tile.triangles(0b111111) >= 2);
 
         let corner = Vec3::new(16.0, 20.0, 16.0);
         renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 0, usize::MAX, false);
@@ -3807,5 +4089,20 @@ mod snapshot_tests {
         renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 32, 0, false);
         assert!(renderer.chunk_meshes.contains_key(&IVec3::new(0, 0, 0)));
         assert!(!renderer.chunk_meshes.contains_key(&IVec3::new(48, 0, 48)));
+        // The far edit is not forgotten: its tile is rebuilt, a storey higher now.
+        let far_column = column_of(IVec3::new(48, 0, 48));
+        assert!(!renderer.far_dirty.contains(&far_column));
+        for y in 1..40 {
+            world.set(IVec3::new(48 * CHUNK + 4, y, 48 * CHUNK + 4), 1);
+        }
+        assert_eq!(renderer.far[&far_column].as_ref().unwrap().max.y, 8.0);
+        renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 32, 0, false);
+        assert_eq!(renderer.far[&far_column].as_ref().unwrap().max.y, 40.0);
+        // An edit under resident terrain waits: its tile is rebuilt when it is needed.
+        world.set(IVec3::new(4, 1, 4), 1);
+        renderer.retain_near(&mut world, &Palette::new(), corner, 6, 8, 32, 0, false);
+        assert!(renderer.far_dirty.contains(&(0, 0)));
+        renderer.retain_near(&mut world, &Palette::new(), centre, 6, 8, 32, usize::MAX, false);
+        assert!(!renderer.far_dirty.contains(&(0, 0)), "evicting the corner rebuilt its far tile");
     }
 }

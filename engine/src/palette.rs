@@ -10,12 +10,13 @@ pub struct Palette {
     colors: [[u8; 3]; 256],
     hardness: [u8; 256],
     anchor: [bool; 256],
+    passable: [bool; 256],
 }
 
 impl Palette {
     /// Every entry starts mid-grey with hardness 1.
     pub fn new() -> Self {
-        Self { colors: [[128; 3]; 256], hardness: [1; 256], anchor: [false; 256] }
+        Self { colors: [[128; 3]; 256], hardness: [1; 256], anchor: [false; 256], passable: [false; 256] }
     }
 
     pub fn set(&mut self, v: Voxel, rgb: [u8; 3], hardness: u8) {
@@ -40,6 +41,17 @@ impl Palette {
 
     pub fn is_anchor(&self, v: Voxel) -> bool {
         self.anchor[v as usize]
+    }
+
+    /// Marks a voxel type as a plant that vehicles roll through: wheels and hull do not
+    /// rest on it or bump into it. It is still solid for everything else (walking,
+    /// shooting, falling parts), and stays in the world until something removes it.
+    pub fn set_passable(&mut self, v: Voxel, passable: bool) {
+        self.passable[v as usize] = passable;
+    }
+
+    pub fn is_passable(&self, v: Voxel) -> bool {
+        self.passable[v as usize]
     }
 
     /// Whether something with the given power can break this voxel.

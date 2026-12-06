@@ -12,6 +12,8 @@
 
 mod courtyard;
 mod farm;
+mod hud;
+mod market;
 mod models;
 mod palette;
 
@@ -31,7 +33,7 @@ const CAMERA_ON_FOOT: f32 = 140.0;
 const CAMERA_DRIVING: f32 = 360.0;
 const CAMERA_RISE: f32 = 34.0;
 
-const BULLET_POWER: u8 = 2;
+const BULLET_POWER: u8 = palette::HARD;
 const BULLET_RADIUS: f32 = 2.6;
 const BULLET_REACH: f32 = 2400.0;
 const SHOT_GAP: f32 = 0.09;
@@ -42,7 +44,7 @@ const SCYTHE_RADIUS: f32 = 16.0;
 /// How far in front of the player a seed can be planted.
 const PLANT_REACH: f32 = 150.0;
 
-const GRENADE_POWER: u8 = 3;
+const GRENADE_POWER: u8 = palette::GROUND;
 const GRENADE_RADIUS: f32 = 30.0;
 const GRENADE_FUSE: f32 = 2.2;
 const GRENADE_GAP: f32 = 0.5;
@@ -55,7 +57,7 @@ const TRACTOR_HULL_HALF: Vec3 = Vec3::new(38.0, 46.0, 82.0);
 const TRACTOR_MASS: f32 = 1600.0;
 const WHEEL_REST: f32 = 14.0;
 const WHEEL_TRAVEL: f32 = 10.0;
-const TRACTOR_POWER: u8 = 3;
+const TRACTOR_POWER: u8 = palette::GROUND;
 const RAM_SPEED: f32 = 12.0;
 const TRACTOR_TOP_SPEED: f32 = 240.0;
 const TRACTOR_REVERSE_SPEED: f32 = 110.0;
@@ -154,8 +156,13 @@ struct MicroYard {
     wrecked: usize,
     paused_clock: bool,
     farm: farm::Farm,
-    /// Last (driving, tool, wrecked, farm revision) shown in the window title.
-    caption_key: Option<(bool, Tool, usize, u32)>,
+    market: market::Market,
+    /// Short messages on the screen, oldest first.
+    toasts: Vec<hud::Toast>,
+    show_market: bool,
+    show_help: bool,
+    /// Updates so far, for effects that come round every so often.
+    tick: u32,
 }
 
 impl MicroYard {
@@ -174,37 +181,16 @@ impl MicroYard {
             wrecked: 0,
             paused_clock: false,
             farm: farm::Farm::new(),
-            caption_key: None,
+            market: market::Market::new(),
+            toasts: Vec::new(),
+            show_market: false,
+            show_help: false,
+            tick: 0,
         }
-    }
-
-    fn refresh_title(&mut self, engine: &mut Engine) {
-        let key = (self.driving, self.tool, self.wrecked, self.farm.revision);
-        if self.caption_key == Some(key) {
-            return;
-        }
-        self.caption_key = Some(key);
-        engine.set_title(&self.title());
     }
 
     fn parts(&self) -> Parts {
         self.parts.expect("MicroYard::init has not run yet")
-    }
-
-    fn title(&self) -> String {
-        let hud = self.farm.hud();
-        if self.driving {
-            format!(
-                "Micro Yard — {hud} | {} cut | W A S D: drive & mow  Space: brake  E: get out  R: rebuild",
-                self.wrecked
-            )
-        } else {
-            let tool_name = match self.tool {
-                Tool::Scythe => "scythe harvests",
-                Tool::Rifle => "rifle",
-            };
-            format!("Micro Yard — {tool_name} | {hud} | 1/2/Q tool  E tractor  V view")
-        }
     }
 
     fn head(&self) -> Vec3 {
@@ -257,6 +243,10 @@ impl MicroYard {
         self.shot_wait = 0.0;
         self.grenade_wait = 0.0;
         self.farm = farm::Farm::new();
+        self.market = market::Market::new();
+        self.toasts.clear();
+        self.show_market = false;
+        self.show_help = false;
         engine.camera.yaw = -0.22;
         engine.camera.pitch = -0.02;
         engine.camera.near = 2.0;
@@ -265,7 +255,49 @@ impl MicroYard {
         engine.camera.far = 9000.0;
         self.place_models(engine);
         self.place_camera(engine);
-        self.refresh_title(engine);
+        engine.set_title("Micro Yard");
+        self.draw_hud(engine);
+    }
+
+    /// The farm's side of a tick: plants grow, what was cut or planted is reported,
+    /// orders the barn can fill are delivered, and the screen is written again.
+    fn run_farm(&mut self, engine: &mut Engine, dt: f32) {
+        self.tick = self.tick.wrapping_add(1);
+        self.farm.growth_rate = self.market.growth_rate();
+        self.farm.bonus_food = self.market.level(market::Upgrade::RichHarvest) as u32;
+        self.farm.grow(&mut engine.world, dt);
+        let events = self.farm.take_events();
+        self.report(&events);
+        let delivered = self.market.deliver(&mut self.farm.produce);
+        self.report_orders(&delivered);
+        self.age_toasts(dt);
+        if self.tick % 9 == 0 {
+            let eye = engine.camera.pos;
+            hud::sparkle_ripe(self, engine, eye, self.tick);
+        }
+    }
+
+    /// The market's number keys, while it is open.
+    fn shop_keys(&mut self, engine: &Engine) {
+        const KEYS: [KeyCode; 9] = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        for (i, key) in KEYS.into_iter().enumerate() {
+            if engine.input.key_pressed(key) {
+                match self.market.buy(i, &mut self.farm.seeds) {
+                    Ok(text) => self.say(text, [0.56, 0.92, 0.46]),
+                    Err(text) => self.say(text, [1.0, 0.48, 0.42]),
+                }
+            }
+        }
     }
 
     fn place_camera(&self, engine: &mut Engine) {
@@ -374,8 +406,11 @@ impl MicroYard {
         let fwd = engine.camera.forward();
         let right = engine.camera.right();
         let mut all_removed = Vec::new();
-        // Sweep 5 spheres across a horizontal arc in front of the player (power = SOFT: cuts wheat/foliage only!)
-        for step in -2i32..=2 {
+        // Sweep spheres across a horizontal arc in front of the player. Plant power: it
+        // cuts wheat, flowers and crops, never a trunk or a wall. Five of them, and two
+        // more for every level of the wide scythe.
+        let wide = 2 + self.market.level(market::Upgrade::WideScythe) as i32;
+        for step in -wide..=wide {
             let frac = step as f32 * 0.5;
             let center =
                 from + fwd * (SCYTHE_REACH * (0.72 - frac.abs() * 0.14)) + right * (frac * 36.0)
@@ -383,7 +418,7 @@ impl MicroYard {
             let cut =
                 engine
                     .world
-                    .carve_sphere(center, SCYTHE_RADIUS, palette::SOFT, &engine.palette);
+                    .carve_sphere(center, SCYTHE_RADIUS, palette::PLANT, &engine.palette);
             all_removed.extend(cut);
         }
         if all_removed.is_empty() {
@@ -416,7 +451,7 @@ impl MicroYard {
         if apart.x * apart.x + apart.z * apart.z > PLANT_REACH * PLANT_REACH {
             return false;
         }
-        if !self.farm.try_plant(&mut engine.world, hit.voxel) {
+        if self.farm.plant_patch(&mut engine.world, hit.voxel, self.market.plant_reach()) == 0 {
             return false;
         }
         let cleared = self.farm.take_cleared();
@@ -516,9 +551,10 @@ impl MicroYard {
     }
 
     fn step_tractor(&mut self, engine: &mut Engine, controls: Controls, dt: f32) -> usize {
-        // Pre-physics full-width crop mower sweep: clears soft wheat, grass tufts & wildflowers
-        // from ground level up to full wheat height BEFORE wheel raycasts or hull collisions run,
-        // so the tractor never climbs onto wheat or gets stuck (even starting from a dead standstill).
+        // The mower: cuts the plants (wheat, flowers, crops) in a box around the tractor, from
+        // the ground up to full wheat height, and only plants. The tractor's physics rolls
+        // through plants anyway; this is the harvest. Trunks, fences and walls are left to
+        // the ram, which drops whatever it cuts loose.
         let prev_speed = self.tractor.speed();
         let mut mowed_soft = Vec::new();
         if controls.throttle.abs() > 0.01 || prev_speed.abs() > 1.0 {
@@ -535,7 +571,7 @@ impl MicroYard {
                 mow_center,
                 mow_half,
                 yaw,
-                palette::SOFT,
+                palette::PLANT,
                 &engine.palette,
             );
             mowed_soft = mowed.removed;
@@ -827,28 +863,41 @@ impl Game for MicroYard {
         if engine.input.key_pressed(KeyCode::KeyV) {
             self.first_person = !self.first_person;
         }
-        if engine.input.key_pressed(KeyCode::Digit1) {
-            self.tool = Tool::Scythe;
-        } else if engine.input.key_pressed(KeyCode::Digit2) {
-            self.tool = Tool::Rifle;
-        } else         if engine.input.key_pressed(KeyCode::KeyQ) {
-            self.tool = match self.tool {
-                Tool::Scythe => Tool::Rifle,
-                Tool::Rifle => Tool::Scythe,
-            };
+        if engine.input.key_pressed(KeyCode::Tab) {
+            self.show_market = !self.show_market;
+            self.show_help = false;
         }
-        for (i, key) in [
-            KeyCode::Digit3,
-            KeyCode::Digit4,
-            KeyCode::Digit5,
-            KeyCode::Digit6,
-            KeyCode::Digit7,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if engine.input.key_pressed(key) {
-                self.farm.select(farm::Crop::from_index(i));
+        if engine.input.key_pressed(KeyCode::KeyH) {
+            self.show_help = !self.show_help;
+            self.show_market = false;
+        }
+        if self.show_market {
+            // The number keys buy while the market is open.
+            self.shop_keys(engine);
+        } else {
+            if engine.input.key_pressed(KeyCode::Digit1) {
+                self.tool = Tool::Scythe;
+            } else if engine.input.key_pressed(KeyCode::Digit2) {
+                self.tool = Tool::Rifle;
+            } else if engine.input.key_pressed(KeyCode::KeyQ) {
+                self.tool = match self.tool {
+                    Tool::Scythe => Tool::Rifle,
+                    Tool::Rifle => Tool::Scythe,
+                };
+            }
+            for (i, key) in [
+                KeyCode::Digit3,
+                KeyCode::Digit4,
+                KeyCode::Digit5,
+                KeyCode::Digit6,
+                KeyCode::Digit7,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if engine.input.key_pressed(key) {
+                    self.farm.select(farm::Crop::from_index(i));
+                }
             }
         }
         let scrub = engine.input.key_down(KeyCode::BracketRight) as i32 as f32
@@ -869,11 +918,11 @@ impl Game for MicroYard {
         } else {
             self.update_on_foot(engine, dt);
         }
-        self.farm.grow(&mut engine.world, dt);
         self.update_grenades(engine, dt);
+        self.run_farm(engine, dt);
         self.place_models(engine);
         self.place_camera(engine);
-        self.refresh_title(engine);
+        self.draw_hud(engine);
     }
 }
 
@@ -931,9 +980,8 @@ mod tests {
             eprintln!("no GPU available: skipping the crop picture");
             return;
         };
-        let path = std::path::Path::new("/opt/cursor/artifacts/ripe-crops.bmp");
-        std::fs::create_dir_all("/opt/cursor/artifacts").ok();
-        save_bmp(path, 960, 540, &img).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        save_bmp(&dir.join("ripe-crops.bmp"), 960, 540, &img).unwrap();
         assert_eq!(img.len(), 960 * 540);
         // Not a blank sky: the row has to land some coloured pixels.
         let coloured = img.iter().filter(|p| p[0] > 40 || p[1] > 40).count();
@@ -1324,6 +1372,221 @@ mod tests {
         assert!(landscape_pixels(&img) > 800, "the spawn view did not show the yard");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
         voxel_engine::save_bmp(&dir.join("micro-yard-start.bmp"), 1280, 720, &img).unwrap();
+    }
+
+    /// Driving into the wheat, the wheels stay on the soil: the stalks are mown or
+    /// rolled through, never climbed.
+    #[test]
+    fn the_tractor_drives_through_wheat_on_the_ground() {
+        let dt = 1.0 / 60.0;
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        game.driving = true;
+        // Inside the hero field, heading +X across it.
+        let ground = courtyard::terrain_y(720, 700) as f32;
+        game.tractor.place(Vec3::new(720.0, ground + BODY_ORIGIN_Y, 700.0), -PI * 0.5);
+        let mut highest = f32::MIN;
+        for _ in 0..200 {
+            game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: 0.0, brake: false }, dt);
+            engine.step_effects(dt);
+            let p = game.tractor.pos;
+            let lift = p.y - BODY_ORIGIN_Y - courtyard::terrain_y(p.x as i32, p.z as i32) as f32;
+            highest = highest.max(lift);
+        }
+        assert!(game.tractor.pos.x > 1100.0, "only got to x {}", game.tractor.pos.x);
+        assert!(highest < 3.0, "rode up {highest} cubes on the wheat");
+        assert!(game.farm.produce[farm::Crop::Wheat as usize] > 20, "mowing is still a harvest");
+    }
+
+    /// Ramming a birch cuts its trunk; the crown that was standing on it must come down,
+    /// not stay hanging in the air.
+    #[test]
+    fn a_rammed_tree_does_not_leave_its_crown_in_the_air() {
+        use voxel_engine::{find_detached, IVec3};
+        let dt = 1.0 / 60.0;
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        game.driving = true;
+        // The birch at (475, 485), straight ahead.
+        let floating = |engine: &Engine| -> std::collections::HashSet<IVec3> {
+            let mut seeds = Vec::new();
+            for y in 0..420 {
+                for z in (400..570).step_by(2) {
+                    for x in (400..550).step_by(2) {
+                        let p = IVec3::new(x, y, z);
+                        if engine.world.is_solid(p) {
+                            seeds.push(p);
+                        }
+                    }
+                }
+            }
+            find_detached(&engine.world, &engine.palette, &seeds, 250_000).into_iter().flatten().collect()
+        };
+        // Leaves the world builder leaves loose are not the tractor's doing.
+        let before = floating(&engine);
+        let ground = courtyard::terrain_y(560, 725) as f32;
+        game.tractor.place(Vec3::new(560.0, ground + BODY_ORIGIN_Y, 725.0), 85f32.atan2(240.0));
+        let trunk = IVec3::new(475, courtyard::terrain_y(475, 485) + 40, 485);
+        assert!(engine.world.is_solid(trunk));
+        for _ in 0..200 {
+            game.step_tractor(&mut engine, Controls { throttle: 1.0, steer: 0.0, brake: false }, dt);
+            engine.step_effects(dt);
+        }
+        assert!(!engine.world.is_solid(trunk), "the tractor did not cut through the trunk");
+        for _ in 0..900 {
+            engine.step_effects(dt);
+        }
+        let new: Vec<IVec3> = floating(&engine).into_iter().filter(|p| !before.contains(p)).collect();
+        assert!(new.is_empty(), "{} cubes left hanging, e.g. {:?}", new.len(), new.first());
+    }
+
+    /// A small field of grass to farm on.
+    fn meadow() -> Engine {
+        use voxel_engine::IVec3;
+        let mut engine = Engine::new(&Config {
+            title: "meadow".into(),
+            world_chunks: IVec3::new(4, 2, 4),
+            debris_cap: 64,
+        });
+        palette::setup_palette(&mut engine.palette);
+        for z in 0..128 {
+            for x in 0..128 {
+                engine.world.set(IVec3::new(x, 4, z), palette::GRASS1);
+                engine.world.set(IVec3::new(x, 3, z), palette::DIRT1);
+            }
+        }
+        engine
+    }
+
+    /// The crosshair says what F would do, the harvest fills an order by itself, and the
+    /// guide moves on to the next step.
+    #[test]
+    fn the_screen_follows_planting_harvest_and_orders() {
+        let mut engine = meadow();
+        let mut game = MicroYard::new();
+        game.player.pos = Vec3::new(64.0, 57.0, 64.0);
+        engine.camera.pitch = -1.55;
+        game.place_camera(&mut engine);
+        assert_eq!(game.market.step(), market::Step::CutWheat);
+        let prompt = game.prompt(&engine).expect("soil underfoot can be planted");
+        assert!(prompt.text.starts_with("F: PLANT WHEAT"), "{}", prompt.text);
+
+        assert!(game.plant_seed(&mut engine));
+        game.run_farm(&mut engine, 0.0);
+        assert!(game.toasts.iter().any(|t| t.text == "PLANTED 1 WHEAT"));
+        let prompt = game.prompt(&engine).expect("the sprout is under the crosshair");
+        assert!(prompt.text.starts_with("WHEAT GROWING"), "{}", prompt.text);
+
+        // With no seeds of the chosen crop the screen says where to get some.
+        game.farm.select(farm::Crop::Pumpkin);
+        game.farm.seeds[farm::Crop::Pumpkin as usize] = 0;
+        game.player.pos = Vec3::new(24.0, 57.0, 24.0);
+        game.place_camera(&mut engine);
+        let prompt = game.prompt(&engine).unwrap();
+        assert!(prompt.text.starts_with("NO PUMPKIN SEEDS"), "{}", prompt.text);
+
+        // Enough wheat in the barn delivers the wheat order and pays for it.
+        let order = game.market.orders[0];
+        game.farm.produce[farm::Crop::Wheat as usize] = order.amount + 1;
+        game.run_farm(&mut engine, 1.0 / 60.0);
+        assert_eq!(game.market.coins, order.reward);
+        assert_eq!(game.farm.produce[farm::Crop::Wheat as usize], 1);
+        assert!(game.toasts.iter().any(|t| t.text.starts_with("ORDER DELIVERED")));
+
+        // Messages go away again.
+        for _ in 0..300 {
+            game.run_farm(&mut engine, 1.0 / 60.0);
+        }
+        assert!(game.toasts.is_empty());
+        game.draw_hud(&mut engine);
+        assert!(!engine.ui.is_empty());
+    }
+
+    /// The market's number keys spend coins, and what was bought changes the farm.
+    #[test]
+    fn upgrades_change_how_the_farm_works() {
+        let mut engine = meadow();
+        let mut game = MicroYard::new();
+        game.player.pos = Vec3::new(64.0, 57.0, 64.0);
+        engine.camera.pitch = -1.55;
+        game.place_camera(&mut engine);
+        game.market.coins = 1000;
+        let drill = market::SEEDS_SOLD.len() + market::Upgrade::SeedDrill as usize;
+        let fertiliser = market::SEEDS_SOLD.len() + market::Upgrade::Fertiliser as usize;
+        game.market.buy(drill, &mut game.farm.seeds).unwrap();
+        game.market.buy(fertiliser, &mut game.farm.seeds).unwrap();
+        game.farm.seeds[farm::Crop::Wheat as usize] = 9;
+        assert!(game.plant_seed(&mut engine));
+        assert_eq!(game.farm.plot_count(), 9, "the seed drill plants the squares around too");
+        game.run_farm(&mut engine, 1.0);
+        assert!((game.farm.growth_rate - 1.4).abs() < 1e-6);
+    }
+
+    /// The screen as the player sees it at the start, and with the market open.
+    #[test]
+    fn the_hud_and_the_market_are_drawn_over_the_yard() {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        engine.camera.pitch = -0.45;
+        game.farm.produce[farm::Crop::Wheat as usize] = 7;
+        game.say("+7 WHEAT  +7 WHEAT SEEDS", hud::crop_color(farm::Crop::Wheat));
+        game.draw_hud(&mut engine);
+        let Some(with) = voxel_engine::snapshot(&engine, 1280, 720) else {
+            eprintln!("no GPU; skipped the HUD picture");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        voxel_engine::save_bmp(&dir.join("micro-yard-hud.bmp"), 1280, 720, &with).unwrap();
+        game.market.coins = 95;
+        game.show_market = true;
+        game.draw_hud(&mut engine);
+        let market = voxel_engine::snapshot(&engine, 1280, 720).unwrap();
+        voxel_engine::save_bmp(&dir.join("micro-yard-market.bmp"), 1280, 720, &market).unwrap();
+        game.show_market = false;
+        game.show_help = true;
+        game.draw_hud(&mut engine);
+        let help = voxel_engine::snapshot(&engine, 1280, 720).unwrap();
+        voxel_engine::save_bmp(&dir.join("micro-yard-help.bmp"), 1280, 720, &help).unwrap();
+
+        engine.ui.clear();
+        let bare = voxel_engine::snapshot(&engine, 1280, 720).unwrap();
+        let changed = |a: &[[u8; 4]]| a.iter().zip(&bare).filter(|(x, y)| x != y).count();
+        assert!(changed(&with) > 20_000, "the HUD changed {} pixels", changed(&with));
+        assert!(changed(&market) > 150_000, "the market changed {} pixels", changed(&market));
+        // The seed bar sits at the bottom, the middle of the screen stays clear.
+        let at = |img: &[[u8; 4]], x: usize, y: usize| img[y * 1280 + x];
+        assert_eq!(at(&with, 640, 300), at(&bare, 640, 300));
+        assert_ne!(at(&with, 640, 680), at(&bare, 640, 680));
+    }
+
+    /// From a height the yard is drawn to its far edge: full detail near the camera,
+    /// the engine's low-detail tiles beyond.
+    #[test]
+    fn the_far_side_of_the_yard_is_drawn() {
+        let mut game = MicroYard::new();
+        let mut engine = Engine::new(&config());
+        game.init(&mut engine);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-tests");
+        for (name, rise, pitch) in [("micro-yard-far-high", 420.0, -0.2), ("micro-yard-far-low", 130.0, -0.04)] {
+            engine.camera.pos = courtyard::player_start() + Vec3::Y * rise;
+            engine.camera.yaw = -PI * 0.75;
+            engine.camera.pitch = pitch;
+            let Some(img) = voxel_engine::snapshot(&engine, 1280, 720) else {
+                eprintln!("no GPU; skipped the far view");
+                return;
+            };
+            voxel_engine::save_bmp(&dir.join(format!("{name}.bmp")), 1280, 720, &img).unwrap();
+            if rise > 400.0 {
+                // The band under the horizon is land a long way past the full-detail
+                // terrain: fields and trees, not haze.
+                let band = &img[310 * 1280..400 * 1280];
+                let land = landscape_pixels(band);
+                assert!(land * 17 > band.len() / 2, "only {land} of {} samples show land", band.len() / 17);
+            }
+        }
     }
 
     fn crop_world(

@@ -18,11 +18,40 @@ cargo test --workspace
 
 ## Micro Yard
 
-A farm you can work. The scythe cuts wild wheat into grain and seeds. Press `F` to plant
-the selected seed on soil (`3` wheat, `4` pumpkin, `5` tomato, `6` potato, `7` cabbage).
-Sprouts grow through three stages until they are ripe, and cutting a ripe plant returns
-seeds plus food. The tractor mows and harvests as it drives. Land outside the view is
-not drawn, and the far plane sits past the whole farm so the treeline stays sharp.
+A farm you can work, with something to work towards. The goal at the top of the screen
+says what to do next; the panel on the left shows your coins and three open orders.
+
+1. **Cut wild wheat** with the scythe (hold the left mouse button). Every bundle is one
+   wheat for the barn and one wheat seed.
+2. **Plant**: pick a seed with `3`–`7`, look at open ground and press `F`. The line under
+   the crosshair says what `F` will do, or why it cannot.
+3. **Wait**: a plant ripens in 20 to 35 seconds. Look at it to see how far it is. Ripe
+   plants throw up golden sparks.
+4. **Harvest**: cut a ripe plant for food and more seeds than you planted. The tractor
+   mows and harvests everything it drives over.
+5. **Orders** are delivered by themselves as soon as the barn holds enough, and pay coins.
+6. **Market** (`Tab`): coins buy seed bags and upgrades — fertiliser, a wider scythe, a
+   seed drill that plants a whole patch at once, a richer harvest — and in the end the
+   Farm of the Year trophy.
+
+| Input | Action |
+|---|---|
+| Click | Grab the mouse (Escape lets go) |
+| Mouse, W A S D, Space | Look, walk, jump |
+| Hold left button | Swing the scythe, or fire the rifle |
+| `1` `2` or Q | Scythe, rifle |
+| `3`–`7` | Pick a seed: wheat, pumpkin, tomato, potato, cabbage |
+| F | Plant the seed where you look |
+| E | Climb into the tractor when next to it, or out |
+| Tab | Open or close the market; `1`–`9` buy while it is open |
+| H | Help |
+| Right button or G | Throw a grenade |
+| V | First or third person |
+| `[` / `]`, T | Rewind / fast-forward time of day, stop the clock |
+| R | Start a new farm |
+
+The yard is 4096 cubes on a side and all of it is on screen: full detail around the
+camera, low-detail terrain from there to the far fence.
 
 ## Wreck Yard
 
@@ -77,7 +106,9 @@ rock needs a bomb, and you have ten. Progress is shown in the window title.
   - `engine.rs` — `Engine`, the `Game` trait, models, `settle`, day/night clock.
   - `sky.rs` — sun and moon paths, atmosphere transmittance, sky lighting and auto-exposure.
   - `renderer.rs`, `shader.wgsl`, `app.rs` — drawing (shadows, sky LUT, HDR beams, overlay) and the window loop.
-- `games/wreck_yard/`, `games/crystal_dig/` — the demo games.
+  - `far.rs` — low-detail terrain for the distance: one small mesh per 128×128 column of the world, in cells of 4 and of 8 cubes.
+  - `ui.rs` — panels and pixel text drawn over the picture (`engine.ui`).
+- `games/micro_yard/`, `games/wreck_yard/`, `games/crystal_dig/` — the demo games.
 - `docs/superpowers/` — the design and the build plan.
 
 ## Writing a game
@@ -134,6 +165,15 @@ The frames-per-second number in the top-left corner is on by default; set `engin
   `engine.day_length` to real seconds per day runs the clock automatically.
   `engine.clouds` (0..1), `engine.exposure`, `engine.ambient`, `engine.haze` and
   `engine.haze_range` control clouds, brightness, sky fill and volumetric light shafts.
+
+- **Distance.** Full-detail terrain is kept within `MESH_LOAD_CHUNKS` (36 chunks) of the
+  camera. Past that the world is drawn from low-detail tiles that take a few thousand
+  triangles each and no voxel memory, so set `camera.far` and `fog_start` as far as the
+  map goes. Edits far from the camera show up in their tile a frame or two later.
+- **Screen.** Clear `engine.ui` and fill it again in `update`: `ui.rect` for a panel,
+  `ui.text` for a line of pixel text. Positions are in units of 1/720 of the screen
+  height, measured from an anchor such as `UiPos::new(0.5, 1.0, 0.0, -40.0)` (the middle
+  of the bottom edge, 40 units up).
 
 Game rules can be tested without a window: build an `Engine` with `Engine::new`, call your
 `update`, and check the world. `voxel_engine::snapshot` renders a picture offscreen.

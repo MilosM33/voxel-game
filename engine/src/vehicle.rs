@@ -424,7 +424,7 @@ impl Vehicle {
                     && self.wheels.iter().map(|w| w.steer).eq(sleep.checked.1.iter().copied())
             };
             let shifted = check && !unchanged() && {
-                let (support, hull_contacts) = self.support(world);
+                let (support, hull_contacts) = self.support(world, palette);
                 hull_contacts != sleep.hull_contacts
                     || support.iter().zip(&sleep.support).any(|(a, b)| a != b && !((a - b).abs() < 1e-3))
             };
@@ -448,12 +448,12 @@ impl Vehicle {
         let removed = self.ram(world, palette, dt);
         for i in 0..self.wheels.len() {
             let mut ground = std::mem::take(&mut self.wheels[i].ground);
-            self.scan(world, i, &mut ground);
+            self.scan(world, palette, i, &mut ground);
             self.wheels[i].ground = ground;
         }
         let h = dt / SUBSTEPS as f32;
         for _ in 0..SUBSTEPS {
-            self.substep(world, throttle, controls.brake, gravity, h);
+            self.substep(world, palette, throttle, controls.brake, gravity, h);
         }
         self.spin *= 1.0 - (ANGULAR_DAMPING * dt).min(1.0);
         if self.hull_contacts > 0 && !self.wheels.iter().any(|w| w.grounded) {
@@ -495,7 +495,7 @@ impl Vehicle {
                         wheel.roll_rate = 0.0;
                     }
                 }
-                let (support, hull_contacts) = self.support(world);
+                let (support, hull_contacts) = self.support(world, palette);
                 let checked = (world.edit_stamp(), self.wheels.iter().map(|w| w.steer).collect());
                 self.sleep = Some(Sleep {
                     pos: self.pos,
@@ -524,11 +524,11 @@ impl Vehicle {
 
     /// What holds the vehicle up in its present pose: how much room each wheel has
     /// (infinite when it finds no ground) and how many hull points are inside the world.
-    fn support(&self, world: &World) -> (Vec<f32>, usize) {
+    fn support(&self, world: &World, palette: &Palette) -> (Vec<f32>, usize) {
         let mut ground = Vec::new();
         let support = (0..self.wheels.len())
             .map(|i| {
-                self.scan(world, i, &mut ground);
+                self.scan(world, palette, i, &mut ground);
                 self.room(i, &ground).0
             })
             .collect();
@@ -538,7 +538,7 @@ impl Vehicle {
             .iter()
             .filter(|patch| self.patch_may_touch(world, turn, patch))
             .flat_map(|patch| &patch.points)
-            .filter(|&&i| world.is_solid((self.pos + self.rot * self.hull_points[i as usize].0).floor().as_ivec3()))
+            .filter(|&&i| blocks(world, palette, (self.pos + self.rot * self.hull_points[i as usize].0).floor().as_ivec3()))
             .count();
         (support, hull)
     }
@@ -558,7 +558,7 @@ impl Vehicle {
 
     /// Finds the ground under the whole footprint of wheel `i`: where rays cast down
     /// the body's own vertical, spread over the tread, first meet the world.
-    fn scan(&self, world: &World, i: usize, ground: &mut Vec<Vec3>) {
+    fn scan(&self, world: &World, palette: &Palette, i: usize, ground: &mut Vec<Vec3>) {
         ground.clear();
         let spec = &self.spec.wheels[i];
         let wheel = &self.wheels[i];
@@ -571,7 +571,7 @@ impl Vehicle {
         let reach = spec.rest + spec.travel + spec.radius - start + PROBE_MARGIN;
         for &(across, along) in &wheel.probes {
             let origin = mount + side * across + forward * along + down * start;
-            if let Some(distance) = first_solid(world, origin, down, reach) {
+            if let Some(distance) = first_solid(world, palette, origin, down, reach) {
                 ground.push(origin + down * distance);
             }
         }
@@ -620,7 +620,7 @@ impl Vehicle {
         self.spin += inv_inertia * r.cross(impulse);
     }
 
-    fn substep(&mut self, world: &World, throttle: f32, brake: bool, gravity: f32, h: f32) {
+    fn substep(&mut self, world: &World, palette: &Palette, throttle: f32, brake: bool, gravity: f32, h: f32) {
         let inv_inertia = self.inv_inertia_world();
         let mass = self.spec.mass;
         let up = self.rot * Vec3::Y;
@@ -744,7 +744,7 @@ impl Vehicle {
         self.pos += self.vel * h;
         self.rot = (Quat::from_scaled_axis(self.spin * h) * self.rot).normalize();
 
-        self.collide_hull(world);
+        self.collide_hull(world, palette);
 
         // Lift bottomed-out wheels back onto the ground.
         let inv_inertia = self.inv_inertia_world();
@@ -780,7 +780,8 @@ impl Vehicle {
     }
 
     /// Hull points inside solid cubes are stopped and pushed back out, with friction.
-    fn collide_hull(&mut self, world: &World) {
+    /// Plants ([`Palette::is_passable`]) are not in the way.
+    fn collide_hull(&mut self, world: &World, palette: &Palette) {
         // (hull point, offset from the body origin, way out, depth)
         let mut contacts: Vec<(u32, Vec3, Vec3, f32)> = Vec::new();
         let turn = Mat3::from_quat(self.rot);
@@ -791,7 +792,7 @@ impl Vehicle {
             let r = turn * local;
             let p = self.pos + r;
             let cell = p.floor().as_ivec3();
-            if !world.is_solid(cell) {
+            if !blocks(world, palette, cell) {
                 continue;
             }
             // The way out is through the nearest face of the cube that has air behind it
@@ -803,7 +804,7 @@ impl Vehicle {
             for (axis, dir) in [(0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)] {
                 let mut side = IVec3::ZERO;
                 side[axis] = dir;
-                if world.is_solid(cell + side) {
+                if blocks(world, palette, cell + side) {
                     continue;
                 }
                 let depth = if dir > 0 { 1.0 - inside[axis] } else { inside[axis] };
@@ -1038,18 +1039,24 @@ fn cardinal_patch(n: Vec3) -> usize {
     axis * 2 + (n[axis] < 0.0) as usize
 }
 
-/// Distance along a ray (`dir` of length 1) to the first solid cube, if there is one
-/// within `max`. A ray that starts inside a solid cube returns `Some(0.0)` so the wheel
+/// Whether a cube holds the vehicle up or stops it: anything solid but a plant.
+fn blocks(world: &World, palette: &Palette, cell: IVec3) -> bool {
+    let v = world.get(cell);
+    v != EMPTY && !palette.is_passable(v)
+}
+
+/// Distance along a ray (`dir` of length 1) to the first solid cube that is not a plant
+/// ([`Palette::is_passable`]), if there is one within `max`. A ray that starts inside a solid cube returns `Some(0.0)` so the wheel
 /// registers full compression instead of losing ground contact. This is
 /// [`crate::raycast`] without the parts a probe does not need: hundreds are cast per tick.
-fn first_solid(world: &World, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+fn first_solid(world: &World, palette: &Palette, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
     // Nothing is solid outside the world, and far outside it numbers stop being exact.
     let room = Vec3::splat(max.max(0.0) + 1.0);
     if !(origin.cmpge(-room).all() && origin.cmple(world.size().as_vec3() + room).all()) {
         return None;
     }
     let mut cell = origin.floor().as_ivec3();
-    if world.is_solid(cell) {
+    if blocks(world, palette, cell) {
         return Some(0.0);
     }
     let mut next = [f32::INFINITY; 3];
@@ -1140,7 +1147,7 @@ fn first_solid(world: &World, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> 
             brick = b;
             brick_empty = world.brick_is_empty(b);
         }
-        if !brick_empty && world.is_solid(cell) {
+        if !brick_empty && blocks(world, palette, cell) {
             return Some(distance);
         }
     }
@@ -1217,6 +1224,9 @@ mod tests {
     const DIRT: Voxel = 2;
     const BRICK: Voxel = 3;
     const STEEL: Voxel = 4;
+    /// A plant the tractor rolls through. Unbreakable here, so ramming cannot clear it
+    /// out of the way and only passing through it gets the tractor across.
+    const STALK: Voxel = 5;
     /// Body origin above the ground when standing on its wheels.
     const RIDE: f32 = 13.0;
 
@@ -1226,6 +1236,8 @@ mod tests {
         p.set(DIRT, [120, 90, 50], 2);
         p.set(BRICK, [170, 70, 50], 3);
         p.set(STEEL, [200, 200, 210], UNBREAKABLE);
+        p.set(STALK, [220, 190, 80], UNBREAKABLE);
+        p.set_passable(STALK, true);
         p
     }
 
@@ -1419,7 +1431,7 @@ mod tests {
             };
             let max = unit() * 80.0;
             let want = reference_first_solid(&w, origin, dir, max);
-            let got = first_solid(&w, origin, dir, max);
+            let got = first_solid(&w, &palette(), origin, dir, max);
             assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{origin} {dir} {max}");
             if want.is_some() {
                 hits += 1;
@@ -1452,7 +1464,7 @@ mod tests {
                 .iter()
                 .filter(|&&(p, _)| w.is_solid((v.pos + v.rot * p).floor().as_ivec3()))
                 .count();
-            assert_eq!(v.support(&w).1, plain);
+            assert_eq!(v.support(&w, &palette()).1, plain);
             touching += (plain > 0) as usize;
         }
         assert!(touching > 50, "{touching}");
@@ -1505,6 +1517,33 @@ mod tests {
             assert!((bottom - GROUND as f32).abs() < 0.3, "wheel {i} bottom at {bottom}");
         }
         assert!((v.pos.y - (GROUND as f32 + RIDE)).abs() < 0.3, "rides at {}", v.pos.y);
+    }
+
+    /// Tall stalks are not ground: the wheels roll through them on the soil underneath
+    /// and the hull does not ride up on them.
+    #[test]
+    fn drives_through_a_field_of_plants_on_the_ground_beneath() {
+        let mut w = flat(3, 12);
+        let size = w.size();
+        for z in (120..300).step_by(3) {
+            for x in (2..size.x - 2).step_by(3) {
+                for y in GROUND..GROUND + 30 {
+                    w.set(IVec3::new(x, y, z), STALK);
+                }
+            }
+        }
+        let mut v = parked(48.0, 340.0, 0.0);
+        run(&mut v, &mut w, IDLE, 30);
+        let mut highest = f32::MIN;
+        for tick in 0..420 {
+            run(&mut v, &mut w, GAS, 1);
+            highest = highest.max(v.pos.y);
+            assert!(pitch_deg(&v).abs() < 4.0 && roll_deg(&v).abs() < 4.0, "tick {tick}: leaning");
+        }
+        let ride = GROUND as f32 + RIDE;
+        assert!(highest < ride + 1.0, "rode up to {highest} on the stalks (level ride {ride})");
+        assert!(v.pos.z < 110.0, "only got to z {} through the field", v.pos.z);
+        assert!(w.is_solid(IVec3::new(47, GROUND, 150)), "the stalks themselves are left to the game");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::collapse::find_detached;
 use crate::raycast::raycast_grid;
 use crate::rigid::RigidBody;
 use crate::sky::sun_and_moon_dirs;
+use crate::ui::Ui;
 use crate::world::{Voxel, World, EMPTY};
 
 /// Length of one game update in seconds (60 per second).
@@ -213,6 +214,8 @@ pub struct Engine {
     pub crosshair: bool,
     /// Whether to draw the frames-per-second number in the top-left corner of the screen.
     pub show_fps: bool,
+    /// Panels and text drawn over the picture. A game clears and refills it in `update`.
+    pub ui: Ui,
     fps: f32,
     rendered_chunk_voxels: usize,
     /// Seconds elapsed in `step_effects`, used to drift clouds smoothly.
@@ -250,6 +253,7 @@ impl Engine {
             fog_start: 0.0,
             crosshair: true,
             show_fps: true,
+            ui: Ui::default(),
             fps: 0.0,
             rendered_chunk_voxels: 0,
             elapsed: 0.0,
@@ -624,10 +628,28 @@ impl Engine {
         if self.crosshair {
             self.append_crosshair(&mut mesh);
         }
+        self.append_ui(&mut mesh, width, height);
         if self.show_fps {
             self.append_fps(&mut mesh, width, height);
         }
         mesh
+    }
+
+    /// The game's panels and text, one rectangle each. A see-through one carries how
+    /// much it lets through in its normal's x, which only the overlay pass reads.
+    fn append_ui(&self, mesh: &mut Mesh, width: u32, height: u32) {
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+        // One pixel as a fraction of half the view height.
+        let pixel = 2.0 / h;
+        for q in self.ui.quads(width, height) {
+            let centre = (((q.min.0 + q.max.0) * 0.5 - w * 0.5) * pixel, (h * 0.5 - (q.min.1 + q.max.1) * 0.5) * pixel);
+            let half = ((q.max.0 - q.min.0) * 0.5 * pixel, (q.max.1 - q.min.1) * 0.5 * pixel);
+            let first = mesh.vertices.len();
+            self.append_overlay(mesh, centre, half, q.color);
+            for v in &mut mesh.vertices[first..] {
+                v.normal[0] = 1.0 - q.alpha;
+            }
+        }
     }
 
     /// The small things that change every frame, as one mesh in world coordinates:

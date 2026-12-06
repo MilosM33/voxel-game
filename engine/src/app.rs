@@ -25,6 +25,12 @@ pub(crate) const MESH_LOAD_CHUNKS: i32 = 36;
 /// A chunk already on the GPU is kept a little farther than the load radius,
 /// so walking along the border does not rebuild it every frame.
 pub(crate) const MESH_EVICT_CHUNKS: i32 = 44;
+/// Low-detail tiles of distant terrain rebuilt per frame after the land in them changed
+/// (a crop grew, a blast landed) while they were on screen.
+pub(crate) const FAR_REBUILD_PER_FRAME: usize = 2;
+/// Past this many chunks from the camera a low-detail tile is drawn at its coarser
+/// level: its cells are then only a few pixels wide.
+pub(crate) const FAR_COARSE_CHUNKS: i32 = 72;
 
 /// Everything that exists only while there is a window.
 struct Screen {
