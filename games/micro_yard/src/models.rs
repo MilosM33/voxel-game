@@ -395,25 +395,30 @@ pub fn wheel(rear: bool) -> VoxelGrid {
 }
 
 /// Player character model (drawn in 3rd-person on foot).
-/// The grid is deeper than the body so the forearms can reach a tool held in front.
-/// Low Z is the direction the character faces.
+/// Shoulders only: the sleeves are separate bones posed onto the fists.
 pub fn person() -> VoxelGrid {
-    let mut g = VoxelGrid::new(IVec3::new(10, 18, 10));
+    let mut g = VoxelGrid::new(IVec3::new(10, 18, 6));
     let mut put = |x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, v: Voxel| {
         fill_grid(&mut g, x0, x1, y0, y1, z0, z1, v);
     };
-    put(2, 4, 0, 2, 3, 7, TIMBER2);
-    put(6, 8, 0, 2, 3, 7, TIMBER2);
-    put(2, 4, 2, 8, 4, 6, CORNFLOWER1);
-    put(6, 8, 2, 8, 4, 6, CORNFLOWER1);
-    put(2, 8, 7, 13, 3, 7, TRACTOR_RED1);
-    // Upper arms at the shoulders, forearms forward to meet the grip.
-    put(0, 2, 10, 13, 4, 7, TRACTOR_RED2);
-    put(1, 4, 8, 11, 0, 4, TRACTOR_RED2);
-    put(8, 10, 10, 13, 4, 7, TRACTOR_RED2);
-    put(6, 9, 8, 11, 0, 4, TRACTOR_RED2);
-    put(3, 7, 13, 17, 3, 7, PLASTER2);
-    put(3, 7, 16, 18, 3, 7, TIMBER1);
+    put(2, 4, 0, 2, 1, 5, TIMBER2);
+    put(6, 8, 0, 2, 1, 5, TIMBER2);
+    put(2, 4, 2, 8, 2, 4, CORNFLOWER1);
+    put(6, 8, 2, 8, 2, 4, CORNFLOWER1);
+    put(2, 8, 7, 13, 1, 5, TRACTOR_RED1);
+    put(0, 2, 10, 13, 1, 4, TRACTOR_RED2);
+    put(8, 10, 10, 13, 1, 4, TRACTOR_RED2);
+    put(3, 7, 13, 17, 1, 5, PLASTER2);
+    put(3, 7, 16, 18, 1, 5, TIMBER1);
+    g
+}
+
+/// A straight sleeve along +Z, `len` voxels from the root to the far end.
+/// The cross section is 2×2 so it can sit inside the cuff of a grip fist.
+pub fn arm_bone(len: i32) -> VoxelGrid {
+    let len = len.max(1);
+    let mut g = VoxelGrid::new(IVec3::new(2, 2, len));
+    fill_grid(&mut g, 0, 2, 0, 2, 0, len, TRACTOR_RED2);
     g
 }
 
